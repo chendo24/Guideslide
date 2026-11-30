@@ -228,10 +228,13 @@ body.recording-mode { background: var(--bg-surface); }
 .topbar-left { flex: 1; }
 
 .brand-mark {
-  width: 30px; height: 30px; border-radius: 8px;
-  background: var(--ink-primary); color: var(--ink-inverse);
+  width: 30px; height: 30px;
   display: grid; place-items: center; flex-shrink: 0;
 }
+.brand-logo-img { width: 30px; height: 30px; display: block; }
+.brand-mark .logo-dark { display: none; }
+:root[data-theme="dark"] .brand-mark .logo-light { display: none; }
+:root[data-theme="dark"] .brand-mark .logo-dark { display: block; }
 
 .seg-nav {
   display: inline-flex; background: var(--bg-inset);

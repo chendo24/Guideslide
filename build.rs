@@ -2,14 +2,30 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-/// On GNU / LLVM-MinGW Windows targets, `webview2-com-sys` dynamically links `WebView2Loader.dll`,
-/// so copy it next to `guideslide.exe` automatically.
-/// On MSVC (`x86_64-pc-windows-msvc`), `WebView2LoaderStatic.lib` is statically linked directly
-/// inside `guideslide.exe`, producing a true single-file standalone executable with zero DLLs.
+/// Embeds the official GuideSlide Windows `.ico` & PE version metadata into `Guideslide.exe`
+/// (works on both MSVC `rc.exe` and LLVM-MinGW `windres.exe`), and copies `WebView2Loader.dll`
+/// next to the binary on non-MSVC Windows targets.
 fn main() {
     #[cfg(windows)]
     {
         println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=assets/guideslide.ico");
+
+        // 1. Embed Windows executable icon & metadata
+        let ico_path = PathBuf::from("assets/guideslide.ico");
+        if ico_path.exists() {
+            let mut res = winresource::WindowsResource::new();
+            res.set_icon("assets/guideslide.ico");
+            res.set("ProductName", "GuideSlide");
+            res.set("FileDescription", "GuideSlide — Lokale Windows Handleiding Studio");
+            res.set("OriginalFilename", "Guideslide.exe");
+            res.set("LegalCopyright", "GuideSlide");
+            if let Err(e) = res.compile() {
+                println!("cargo:warning=Kon Windows-icoon resource niet inbouwen: {e}");
+            }
+        }
+
+        // 2. Copy WebView2Loader.dll only on non-MSVC targets (MSVC statically links WebView2LoaderStatic.lib)
         let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
         if target_env == "msvc" {
             return;

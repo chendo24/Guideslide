@@ -1,4 +1,12 @@
-# Guideslide (v0.3.0)
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/guideslide-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/guideslide-logo.svg">
+    <img alt="GuideSlide" src="assets/guideslide-logo.svg" height="44">
+  </picture>
+</p>
+
+# GuideSlide (v0.3.0)
 
 **Lokale, supersnelle Windows handleiding-studio in Rust + native WebView2 UI.**
 

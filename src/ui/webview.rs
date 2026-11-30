@@ -22,13 +22,25 @@ use std::thread;
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Window, WindowBuilder};
+use tao::window::{Icon, Window, WindowBuilder};
 use wry::http::{header::CONTENT_TYPE, Response, StatusCode};
 use wry::WebViewBuilder;
 
 const INDEX_HTML: &str = include_str!("frontend/index.html");
 const STYLES_CSS: &str = include_str!("frontend/styles.css");
 const APP_JS: &str = include_str!("frontend/app.js");
+const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/guideslide-icon-256.png");
+const FAVICON_SVG: &str = include_str!("../../assets/favicon.svg");
+const LOGO_ICON_SVG: &str = include_str!("../../assets/guideslide-icon.svg");
+const LOGO_ICON_BLUE_SVG: &str = include_str!("../../assets/guideslide-icon-blue.svg");
+const LOGO_FULL_SVG: &str = include_str!("../../assets/guideslide-logo.svg");
+const LOGO_FULL_DARK_SVG: &str = include_str!("../../assets/guideslide-logo-dark.svg");
+
+fn load_window_icon() -> Option<Icon> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Icon::from_rgba(img.into_raw(), w, h).ok()
+}
 
 struct SharedState {
     project: Project,
@@ -109,7 +121,8 @@ pub fn run_app() -> Result<(), String> {
     let proxy = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
-        .with_title("Guideslide — Handleiding Studio")
+        .with_title("GuideSlide — Handleiding Studio")
+        .with_window_icon(load_window_icon())
         .with_inner_size(LogicalSize::new(1420.0, 880.0))
         .with_min_inner_size(LogicalSize::new(420.0, 62.0))
         .build(&event_loop)
@@ -282,6 +295,26 @@ fn handle_protocol(
         "/app.js" => Response::builder()
             .header(CONTENT_TYPE, "application/javascript; charset=utf-8")
             .body(Cow::Borrowed(APP_JS.as_bytes()))
+            .unwrap(),
+        "/favicon.svg" => Response::builder()
+            .header(CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+            .body(Cow::Borrowed(FAVICON_SVG.as_bytes()))
+            .unwrap(),
+        "/logo-icon.svg" => Response::builder()
+            .header(CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+            .body(Cow::Borrowed(LOGO_ICON_SVG.as_bytes()))
+            .unwrap(),
+        "/logo-icon-blue.svg" => Response::builder()
+            .header(CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+            .body(Cow::Borrowed(LOGO_ICON_BLUE_SVG.as_bytes()))
+            .unwrap(),
+        "/logo-full.svg" => Response::builder()
+            .header(CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+            .body(Cow::Borrowed(LOGO_FULL_SVG.as_bytes()))
+            .unwrap(),
+        "/logo-full-dark.svg" => Response::builder()
+            .header(CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+            .body(Cow::Borrowed(LOGO_FULL_DARK_SVG.as_bytes()))
             .unwrap(),
         p if p.starts_with("/api/shot/") => {
             let step_id = p.trim_start_matches("/api/shot/");

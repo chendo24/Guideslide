@@ -93,12 +93,14 @@ pub fn export_interactive_html(
     let intro_esc = html_escape(&project.introduction);
     let brand_esc = html_escape(&project.branding.company_name);
     let date_esc = project.updated_at.format("%d-%m-%Y").to_string();
+    let favicon_b64 = B64.encode(include_bytes!("../../assets/favicon.svg"));
 
     let html = format!(
         r##"<!DOCTYPE html>
 <html lang="nl">
 <head>
 <meta charset="UTF-8">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,{favicon_b64}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="dark light">
 <title>{title_esc} — {brand_esc}</title>
