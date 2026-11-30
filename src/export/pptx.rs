@@ -1,0 +1,1353 @@
+use crate::model::{Project, Step};
+use crate::render::{render_step_image, FontSet};
+use image::codecs::png::PngEncoder;
+use image::ImageEncoder;
+use std::fs::File;
+use std::io::{Cursor, Write};
+use std::path::Path;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+const SLIDE_W_EMU: i64 = 12_192_000; // 13.333 in (16:9 widescreen)
+const SLIDE_H_EMU: i64 = 6_858_000; // 7.5 in
+
+/// Exports the guide to a 100% ECMA-376 / Microsoft PowerPoint spec-compliant,
+/// editable 16:9 PowerPoint (.pptx) file with native shapes for click rings, badges,
+/// element highlight boxes, and clean editable text cards.
+pub fn export_pptx(
+    project: &Project,
+    project_dir: &Path,
+    output_path: &Path,
+) -> Result<(), String> {
+    let file = File::create(output_path)
+        .map_err(|e| format!("Kon PowerPoint bestand niet aanmaken: {e}"))?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let fonts = FontSet::load();
+    let total_slides = project.steps.len() + 2; // Cover + Steps + Outro
+    let accent_hex = rgb_hex(project.branding.accent_color);
+
+    // 1. [Content_Types].xml
+    let mut ct_slides = String::new();
+    for i in 1..=total_slides {
+        ct_slides.push_str(&format!(
+            r#"  <Override PartName="/ppt/slides/slide{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>"#
+        ));
+        ct_slides.push('\n');
+    }
+    let content_types = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Default Extension="jpeg" ContentType="image/jpeg"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/presProps.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presProps+xml"/>
+  <Override PartName="/ppt/viewProps.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.viewProps+xml"/>
+  <Override PartName="/ppt/tableStyles.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+  <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
+{ct_slides}</Types>"#
+    );
+    write_zip_str(&mut zip, "[Content_Types].xml", &content_types, opts)?;
+
+    // 2. _rels/.rels
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
+</Relationships>"#;
+    write_zip_str(&mut zip, "_rels/.rels", root_rels, opts)?;
+
+    // 3. docProps/core.xml & docProps/app.xml
+    let iso_now = project.updated_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let core_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+                   xmlns:dc="http://purl.org/dc/elements/1.1/"
+                   xmlns:dcterms="http://purl.org/dc/terms/"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dc:title>{}</dc:title>
+  <dc:creator>{}</dc:creator>
+  <dcterms:created xsi:type="dcterms:W3CDTF">{iso_now}</dcterms:created>
+  <dcterms:modified xsi:type="dcterms:W3CDTF">{iso_now}</dcterms:modified>
+</cp:coreProperties>"#,
+        xml_escape(&project.title),
+        xml_escape(&project.branding.company_name),
+    );
+    write_zip_str(&mut zip, "docProps/core.xml", &core_xml, opts)?;
+
+    let app_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+  <Application>Guideslide</Application>
+  <Slides>{total_slides}</Slides>
+  <PresentationFormat>Widescreen</PresentationFormat>
+</Properties>"#
+    );
+    write_zip_str(&mut zip, "docProps/app.xml", &app_xml, opts)?;
+
+    // 4. ppt/presentation.xml & ppt/_rels/presentation.xml.rels
+    let mut sld_id_list = String::new();
+    let mut pres_rels = String::from(
+        r#"  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/presProps" Target="presProps.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/viewProps" Target="viewProps.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableStyles" Target="tableStyles.xml"/>
+"#,
+    );
+    for i in 1..=total_slides {
+        let rid = i + 4;
+        let sid = 255 + i;
+        sld_id_list.push_str(&format!(
+            r#"    <p:sldId id="{sid}" r:id="rId{rid}"/>"#
+        ));
+        sld_id_list.push('\n');
+        pres_rels.push_str(&format!(
+            r#"  <Relationship Id="rId{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide{i}.xml"/>"#
+        ));
+        pres_rels.push('\n');
+    }
+
+    let presentation_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                saveSubsetFonts="1">
+  <p:sldMasterIdLst>
+    <p:sldMasterId id="2147483648" r:id="rId1"/>
+  </p:sldMasterIdLst>
+  <p:sldIdLst>
+{sld_id_list}  </p:sldIdLst>
+  <p:sldSz cx="{SLIDE_W_EMU}" cy="{SLIDE_H_EMU}"/>
+  <p:notesSz cx="{SLIDE_H_EMU}" cy="{SLIDE_W_EMU}"/>
+  <p:defaultTextStyle>
+    <a:defPPr><a:defRPr lang="nl-NL"/></a:defPPr>
+    <a:lvl1pPr marL="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1">
+      <a:defRPr sz="1800" kern="1200">
+        <a:solidFill><a:schemeClr val="tx1"/></a:solidFill>
+        <a:latin typeface="+mn-lt"/>
+        <a:ea typeface="+mn-ea"/>
+        <a:cs typeface="+mn-cs"/>
+      </a:defRPr>
+    </a:lvl1pPr>
+  </p:defaultTextStyle>
+</p:presentation>"#
+    );
+    write_zip_str(&mut zip, "ppt/presentation.xml", &presentation_xml, opts)?;
+
+    let pres_rels_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+{pres_rels}</Relationships>"#
+    );
+    write_zip_str(
+        &mut zip,
+        "ppt/_rels/presentation.xml.rels",
+        &pres_rels_xml,
+        opts,
+    )?;
+
+    // 5. Presentation properties, view properties, table styles
+    write_zip_str(&mut zip, "ppt/presProps.xml", PRES_PROPS_XML, opts)?;
+    write_zip_str(&mut zip, "ppt/viewProps.xml", VIEW_PROPS_XML, opts)?;
+    write_zip_str(&mut zip, "ppt/tableStyles.xml", TABLE_STYLES_XML, opts)?;
+
+    // 6. Spec-compliant SlideMaster (with ../ relative targets and <p:txStyles>!), SlideLayout, Theme
+    write_zip_str(
+        &mut zip,
+        "ppt/slideMasters/slideMaster1.xml",
+        SLIDE_MASTER_XML,
+        opts,
+    )?;
+    write_zip_str(
+        &mut zip,
+        "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+        SLIDE_MASTER_RELS_XML,
+        opts,
+    )?;
+    write_zip_str(
+        &mut zip,
+        "ppt/slideLayouts/slideLayout1.xml",
+        SLIDE_LAYOUT_XML,
+        opts,
+    )?;
+    write_zip_str(
+        &mut zip,
+        "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+        SLIDE_LAYOUT_RELS_XML,
+        opts,
+    )?;
+    write_zip_str(
+        &mut zip,
+        "ppt/theme/theme1.xml",
+        &theme_xml(&accent_hex),
+        opts,
+    )?;
+
+    // 7. Slide 1: Cover Slide
+    let cover_xml = build_cover_slide_xml(project, &accent_hex);
+    write_zip_str(&mut zip, "ppt/slides/slide1.xml", &cover_xml, opts)?;
+    write_zip_str(
+        &mut zip,
+        "ppt/slides/_rels/slide1.xml.rels",
+        SLIDE_BASE_RELS_XML,
+        opts,
+    )?;
+
+    // 8. Step Slides
+    for (idx, step) in project.steps.iter().enumerate() {
+        let slide_num = idx + 2;
+        let step_num = idx + 1;
+
+        let mut img_info: Option<(u32, u32, Option<(f32, f32)>, Option<crate::model::NormRect>)> =
+            None;
+
+        if let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) {
+            if let Ok(dyn_img) = image::open(&shot_path) {
+                let rgba = dyn_img.to_rgba8();
+                let rendered = render_step_image(
+                    &rgba,
+                    step,
+                    step_num,
+                    &project.branding,
+                    &fonts,
+                    false,
+                );
+                let mut png_bytes = Vec::new();
+                {
+                    let enc = PngEncoder::new(Cursor::new(&mut png_bytes));
+                    enc.write_image(
+                        rendered.image.as_raw(),
+                        rendered.image.width(),
+                        rendered.image.height(),
+                        image::ExtendedColorType::Rgba8,
+                    )
+                    .map_err(|e| format!("PNG encoding fout voor PPTX: {e}"))?;
+                }
+                let media_path = format!("ppt/media/step_{step_num}.png");
+                zip.start_file(&media_path, opts)
+                    .map_err(|e| e.to_string())?;
+                zip.write_all(&png_bytes).map_err(|e| e.to_string())?;
+
+                img_info = Some((
+                    rendered.image.width(),
+                    rendered.image.height(),
+                    rendered.click_pos,
+                    rendered.element_rect,
+                ));
+            }
+        }
+
+        let slide_xml = build_step_slide_xml(
+            project,
+            step,
+            step_num,
+            project.steps.len(),
+            &accent_hex,
+            img_info,
+        );
+        write_zip_str(
+            &mut zip,
+            &format!("ppt/slides/slide{slide_num}.xml"),
+            &slide_xml,
+            opts,
+        )?;
+
+        let rels_xml = if img_info.is_some() {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/step_{step_num}.png"/>
+</Relationships>"#
+            )
+        } else {
+            SLIDE_BASE_RELS_XML.to_string()
+        };
+        write_zip_str(
+            &mut zip,
+            &format!("ppt/slides/_rels/slide{slide_num}.xml.rels"),
+            &rels_xml,
+            opts,
+        )?;
+    }
+
+    // 9. Final Outro Slide
+    let outro_num = total_slides;
+    let outro_xml = build_outro_slide_xml(project, &accent_hex);
+    write_zip_str(
+        &mut zip,
+        &format!("ppt/slides/slide{outro_num}.xml"),
+        &outro_xml,
+        opts,
+    )?;
+    write_zip_str(
+        &mut zip,
+        &format!("ppt/slides/_rels/slide{outro_num}.xml.rels"),
+        SLIDE_BASE_RELS_XML,
+        opts,
+    )?;
+
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn build_cover_slide_xml(project: &Project, accent: &str) -> String {
+    let date_str = project.updated_at.format("%d-%m-%Y").to_string();
+    let company = if project.branding.company_name.trim().is_empty() {
+        "Guideslide"
+    } else {
+        project.branding.company_name.trim()
+    };
+    let meta = format!("{company}  •  {} stappen  •  {date_str}", project.steps.len());
+
+    let mut shapes = String::new();
+    shapes.push_str(&rect_shape(2, "BG", 0, 0, SLIDE_W_EMU, SLIDE_H_EMU, "090B12", None, 0));
+    shapes.push_str(&rect_shape(3, "AccentBar", 0, 0, 200_000, SLIDE_H_EMU, accent, None, 0));
+    shapes.push_str(&round_rect_text(
+        4,
+        "Badge",
+        920_000,
+        1_080_000,
+        2_500_000,
+        440_000,
+        accent,
+        "FFFFFF",
+        "HANDLEIDING",
+        1300,
+        true,
+        "ctr",
+    ));
+    shapes.push_str(&text_box(
+        5,
+        "Title",
+        920_000,
+        1_780_000,
+        10_300_000,
+        1_450_000,
+        &project.title,
+        3800,
+        true,
+        "FFFFFF",
+        "l",
+    ));
+    shapes.push_str(&text_box(
+        6,
+        "Subtitle",
+        920_000,
+        3_280_000,
+        10_000_000,
+        620_000,
+        &project.subtitle,
+        1900,
+        false,
+        "94A3B8",
+        "l",
+    ));
+    shapes.push_str(&text_box(
+        7,
+        "Intro",
+        920_000,
+        4_120_000,
+        9_700_000,
+        1_380_000,
+        &project.introduction,
+        1450,
+        false,
+        "CBD5E1",
+        "l",
+    ));
+    shapes.push_str(&text_box(
+        8,
+        "Meta",
+        920_000,
+        5_960_000,
+        10_000_000,
+        420_000,
+        &meta,
+        1250,
+        false,
+        "64748B",
+        "l",
+    ));
+
+    wrap_slide_xml(&shapes)
+}
+
+fn build_step_slide_xml(
+    project: &Project,
+    step: &Step,
+    step_num: usize,
+    total_steps: usize,
+    accent: &str,
+    img_info: Option<(u32, u32, Option<(f32, f32)>, Option<crate::model::NormRect>)>,
+) -> String {
+    let mut shapes = String::new();
+    let mut next_id = 2u32;
+
+    // Clean light canvas
+    shapes.push_str(&rect_shape(
+        next_id,
+        "SlideBG",
+        0,
+        0,
+        SLIDE_W_EMU,
+        SLIDE_H_EMU,
+        "F8FAFC",
+        None,
+        0,
+    ));
+    next_id += 1;
+
+    // Top white header bar + bottom divider
+    shapes.push_str(&rect_shape(
+        next_id,
+        "HeaderBG",
+        0,
+        0,
+        SLIDE_W_EMU,
+        900_000,
+        "FFFFFF",
+        None,
+        0,
+    ));
+    next_id += 1;
+    shapes.push_str(&rect_shape(
+        next_id,
+        "HeaderLine",
+        0,
+        900_000,
+        SLIDE_W_EMU,
+        16_000,
+        "E2E8F0",
+        None,
+        0,
+    ));
+    next_id += 1;
+
+    // Step pill
+    shapes.push_str(&round_rect_text(
+        next_id,
+        "StepPill",
+        380_000,
+        215_000,
+        1_300_000,
+        460_000,
+        accent,
+        "FFFFFF",
+        &format!("STAP {step_num}"),
+        1350,
+        true,
+        "ctr",
+    ));
+    next_id += 1;
+
+    // Step title
+    shapes.push_str(&text_box_centered_v(
+        next_id,
+        "StepTitle",
+        1_840_000,
+        160_000,
+        8_450_000,
+        580_000,
+        &step.title,
+        2100,
+        true,
+        "0F172A",
+        "l",
+    ));
+    next_id += 1;
+
+    // Progress counter top-right
+    shapes.push_str(&text_box_centered_v(
+        next_id,
+        "Progress",
+        10_400_000,
+        215_000,
+        1_410_000,
+        460_000,
+        &format!("{step_num} / {total_steps}"),
+        1350,
+        true,
+        "64748B",
+        "r",
+    ));
+    next_id += 1;
+
+    // Screenshot area (left 70%)
+    let area_x: i64 = 380_000;
+    let area_y: i64 = 1_140_000;
+    let area_w: i64 = 8_160_000;
+    let area_h: i64 = 5_160_000;
+
+    if let Some((iw, ih, click_pos, elem_rect)) = img_info {
+        let img_aspect = iw as f64 / ih.max(1) as f64;
+        let box_aspect = area_w as f64 / area_h as f64;
+        let (pic_w, pic_h) = if img_aspect > box_aspect {
+            let pw = area_w;
+            let ph = ((area_w as f64) / img_aspect).round() as i64;
+            (pw, ph)
+        } else {
+            let ph = area_h;
+            let pw = ((area_h as f64) * img_aspect).round() as i64;
+            (pw, ph)
+        };
+        let pic_x = area_x + (area_w - pic_w) / 2;
+        let pic_y = area_y + (area_h - pic_h) / 2;
+
+        // Crisp image border card
+        shapes.push_str(&rect_shape(
+            next_id,
+            "ImgFrame",
+            pic_x - 16_000,
+            pic_y - 16_000,
+            pic_w + 32_000,
+            pic_h + 32_000,
+            "FFFFFF",
+            Some("CBD5E1"),
+            12_700,
+        ));
+        next_id += 1;
+
+        // Picture referencing rId2
+        shapes.push_str(&picture_shape(
+            next_id,
+            "Screenshot",
+            "rId2",
+            pic_x,
+            pic_y,
+            pic_w,
+            pic_h,
+        ));
+        next_id += 1;
+
+        // Native editable element highlight box
+        if step.show_element_highlight {
+            if let Some(er) = elem_rect {
+                let ex = (pic_x + (er.x as f64 * pic_w as f64).round() as i64).max(pic_x);
+                let ey = (pic_y + (er.y as f64 * pic_h as f64).round() as i64).max(pic_y);
+                let ew = ((er.w as f64 * pic_w as f64).round() as i64)
+                    .clamp(70_000, (pic_x + pic_w - ex).max(70_000));
+                let eh = ((er.h as f64 * pic_h as f64).round() as i64)
+                    .clamp(50_000, (pic_y + pic_h - ey).max(50_000));
+                shapes.push_str(&transparent_highlight_rect(
+                    next_id,
+                    "HighlightBox",
+                    ex,
+                    ey,
+                    ew,
+                    eh,
+                    accent,
+                ));
+                next_id += 1;
+            }
+        }
+
+        // Native editable click ring (white outer halo + accent ring!) + step number badge
+        if step.show_click_indicator {
+            if let Some((cx_n, cy_n)) = click_pos {
+                let outer_r = 185_000i64;
+                let cx = (pic_x + (cx_n as f64 * pic_w as f64).round() as i64)
+                    .clamp(pic_x + outer_r, (pic_x + pic_w - outer_r).max(pic_x + outer_r));
+                let cy = (pic_y + (cy_n as f64 * pic_h as f64).round() as i64)
+                    .clamp(pic_y + outer_r, (pic_y + pic_h - outer_r).max(pic_y + outer_r));
+
+                // White contrast halo so click ring stands out on dark & light UIs
+                shapes.push_str(&halo_ring_ellipse(
+                    next_id,
+                    "ClickHalo",
+                    cx - outer_r - 18_000,
+                    cy - outer_r - 18_000,
+                    (outer_r + 18_000) * 2,
+                    (outer_r + 18_000) * 2,
+                ));
+                next_id += 1;
+
+                shapes.push_str(&click_ring_ellipse(
+                    next_id,
+                    "ClickRing",
+                    cx - outer_r,
+                    cy - outer_r,
+                    outer_r * 2,
+                    outer_r * 2,
+                    accent,
+                ));
+                next_id += 1;
+
+                if project.branding.show_step_numbers {
+                    let badge_d = 240_000i64;
+                    let bx = (if cx + outer_r + badge_d < pic_x + pic_w {
+                        cx + 115_000
+                    } else {
+                        cx - 115_000 - badge_d
+                    })
+                    .clamp(pic_x + 20_000, (pic_x + pic_w - badge_d - 20_000).max(pic_x + 20_000));
+                    let by = (if cy - outer_r - badge_d > pic_y {
+                        cy - 200_000
+                    } else {
+                        cy + 85_000
+                    })
+                    .clamp(pic_y + 20_000, (pic_y + pic_h - badge_d - 20_000).max(pic_y + 20_000));
+
+                    shapes.push_str(&badge_ellipse(
+                        next_id,
+                        "StepBadge",
+                        bx,
+                        by,
+                        badge_d,
+                        badge_d,
+                        accent,
+                        &step_num.to_string(),
+                    ));
+                    next_id += 1;
+                }
+            }
+        }
+    }
+
+    // Right instruction card (editable)
+    let card_x = 8_820_000i64;
+    let card_y = 1_140_000i64;
+    let card_w = 2_990_000i64;
+    let card_h = 5_160_000i64;
+
+    shapes.push_str(&round_rect_shape(
+        next_id,
+        "InfoCard",
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        "FFFFFF",
+        Some("E2E8F0"),
+        12_700,
+    ));
+    next_id += 1;
+
+    // Action badge
+    let kind_hex = rgb_hex(step.kind.badge_color());
+    shapes.push_str(&round_rect_text(
+        next_id,
+        "ActionBadge",
+        card_x + 220_000,
+        card_y + 240_000,
+        1_250_000,
+        350_000,
+        &kind_hex,
+        "FFFFFF",
+        step.kind.label_nl(),
+        1100,
+        true,
+        "ctr",
+    ));
+    next_id += 1;
+
+    shapes.push_str(&text_box(
+        next_id,
+        "DescHeading",
+        card_x + 220_000,
+        card_y + 740_000,
+        card_w - 440_000,
+        300_000,
+        "UITLEG",
+        1050,
+        true,
+        "64748B",
+        "l",
+    ));
+    next_id += 1;
+
+    shapes.push_str(&text_box(
+        next_id,
+        "DescBody",
+        card_x + 220_000,
+        card_y + 1_040_000,
+        card_w - 440_000,
+        2_180_000,
+        &step.description,
+        1450,
+        false,
+        "1E293B",
+        "l",
+    ));
+    next_id += 1;
+
+    if !step.tip.trim().is_empty() {
+        shapes.push_str(&round_rect_shape(
+            next_id,
+            "TipBG",
+            card_x + 200_000,
+            card_y + 3_320_000,
+            card_w - 400_000,
+            1_240_000,
+            "FEF3C7",
+            Some("F59E0B"),
+            12_700,
+        ));
+        next_id += 1;
+        shapes.push_str(&text_box(
+            next_id,
+            "TipText",
+            card_x + 300_000,
+            card_y + 3_420_000,
+            card_w - 600_000,
+            1_040_000,
+            &format!("Tip: {}", step.tip.trim()),
+            1200,
+            false,
+            "92400E",
+            "l",
+        ));
+        next_id += 1;
+    }
+
+    if !step.ui_info.app_name.is_empty() || !step.ui_info.name.is_empty() {
+        let mut meta = String::new();
+        if !step.ui_info.app_name.is_empty() {
+            meta.push_str(&format!("App: {}", step.ui_info.app_name));
+        }
+        if !step.ui_info.name.is_empty() {
+            if !meta.is_empty() {
+                meta.push('\n');
+            }
+            meta.push_str(&format!("Element: {}", step.ui_info.name));
+        }
+        shapes.push_str(&text_box(
+            next_id,
+            "UiMeta",
+            card_x + 220_000,
+            card_y + 4_620_000,
+            card_w - 440_000,
+            460_000,
+            &meta,
+            1000,
+            false,
+            "64748B",
+            "l",
+        ));
+        next_id += 1;
+    }
+
+    shapes.push_str(&text_box(
+        next_id,
+        "Footer",
+        380_000,
+        6_460_000,
+        11_430_000,
+        300_000,
+        &format!("{}  •  {}", project.title, project.branding.company_name),
+        1050,
+        false,
+        "94A3B8",
+        "l",
+    ));
+
+    wrap_slide_xml(&shapes)
+}
+
+fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
+    let mut shapes = String::new();
+    shapes.push_str(&rect_shape(2, "BG", 0, 0, SLIDE_W_EMU, SLIDE_H_EMU, "090B12", None, 0));
+    shapes.push_str(&rect_shape(3, "AccentTop", 0, 0, SLIDE_W_EMU, 130_000, accent, None, 0));
+    shapes.push_str(&text_box(
+        4,
+        "DoneTitle",
+        1_200_000,
+        2_250_000,
+        9_800_000,
+        1_000_000,
+        "Klaar! Alle stappen voltooid",
+        3600,
+        true,
+        "FFFFFF",
+        "ctr",
+    ));
+    shapes.push_str(&text_box(
+        5,
+        "DoneSub",
+        1_600_000,
+        3_420_000,
+        9_000_000,
+        800_000,
+        &format!(
+            "Je hebt alle {} stappen van '{}' doorlopen.",
+            project.steps.len(),
+            project.title
+        ),
+        1800,
+        false,
+        "CBD5E1",
+        "ctr",
+    ));
+    shapes.push_str(&text_box(
+        6,
+        "Brand",
+        1_600_000,
+        5_620_000,
+        9_000_000,
+        450_000,
+        &format!("Gemaakt met {}", project.branding.company_name),
+        1300,
+        false,
+        "64748B",
+        "ctr",
+    ));
+    wrap_slide_xml(&shapes)
+}
+
+fn wrap_slide_xml(shapes: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr>
+        <p:cNvPr id="1" name=""/>
+        <p:cNvGrpSpPr/>
+        <p:nvPr/>
+      </p:nvGrpSpPr>
+      <p:grpSpPr>
+        <a:xfrm>
+          <a:off x="0" y="0"/>
+          <a:ext cx="0" cy="0"/>
+          <a:chOff x="0" y="0"/>
+          <a:chExt cx="0" cy="0"/>
+        </a:xfrm>
+      </p:grpSpPr>
+{shapes}
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+</p:sld>"#
+    )
+}
+
+fn rect_shape(
+    id: u32,
+    name: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+    fill_hex: &str,
+    stroke_hex: Option<&str>,
+    stroke_w: i64,
+) -> String {
+    let ln = match stroke_hex {
+        Some(sh) => format!(
+            r#"<a:ln w="{stroke_w}"><a:solidFill><a:srgbClr val="{sh}"/></a:solidFill></a:ln>"#
+        ),
+        None => r#"<a:ln><a:noFill/></a:ln>"#.to_string(),
+    };
+    format!(
+        r#"      <p:sp>
+        <p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:solidFill><a:srgbClr val="{fill_hex}"/></a:solidFill>
+          {ln}
+        </p:spPr>
+      </p:sp>
+"#
+    )
+}
+
+fn round_rect_shape(
+    id: u32,
+    name: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+    fill_hex: &str,
+    stroke_hex: Option<&str>,
+    stroke_w: i64,
+) -> String {
+    let ln = match stroke_hex {
+        Some(sh) => format!(
+            r#"<a:ln w="{stroke_w}"><a:solidFill><a:srgbClr val="{sh}"/></a:solidFill></a:ln>"#
+        ),
+        None => r#"<a:ln><a:noFill/></a:ln>"#.to_string(),
+    };
+    format!(
+        r#"      <p:sp>
+        <p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
+          <a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 5000"/></a:avLst></a:prstGeom>
+          <a:solidFill><a:srgbClr val="{fill_hex}"/></a:solidFill>
+          {ln}
+        </p:spPr>
+      </p:sp>
+"#
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn round_rect_text(
+    id: u32,
+    name: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+    fill_hex: &str,
+    text_hex: &str,
+    text: &str,
+    sz: u32,
+    bold: bool,
+    align: &str,
+) -> String {
+    let b = if bold { "1" } else { "0" };
+    let esc = xml_escape(text);
+    format!(
+        r#"      <p:sp>
+        <p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
+          <a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 35000"/></a:avLst></a:prstGeom>
+          <a:solidFill><a:srgbClr val="{fill_hex}"/></a:solidFill>
+          <a:ln><a:noFill/></a:ln>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="none" anchor="ctr" lIns="45720" rIns="45720" tIns="22860" bIns="22860"/>
+          <a:lstStyle/>
+          <a:p><a:pPr algn="{align}"/><a:r><a:rPr lang="nl-NL" sz="{sz}" b="{b}" dirty="0"><a:solidFill><a:srgbClr val="{text_hex}"/></a:solidFill><a:latin typeface="Segoe UI"/></a:rPr><a:t>{esc}</a:t></a:r><a:endParaRPr lang="nl-NL" sz="{sz}"/></a:p>
+        </p:txBody>
+      </p:sp>
+"#
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_box(
+    id: u32,
+    name: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+    text: &str,
+    sz: u32,
+    bold: bool,
+    color_hex: &str,
+    align: &str,
+) -> String {
+    text_box_with_anchor(id, name, x, y, cx, cy, text, sz, bold, color_hex, align, "t")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_box_centered_v(
+    id: u32,
+    name: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+    text: &str,
+    sz: u32,
+    bold: bool,
+    color_hex: &str,
+    align: &str,
+) -> String {
+    text_box_with_anchor(id, name, x, y, cx, cy, text, sz, bold, color_hex, align, "ctr")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_box_with_anchor(
+    id: u32,
+    name: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+    text: &str,
+    sz: u32,
+    bold: bool,
+    color_hex: &str,
+    align: &str,
+    anchor: &str,
+) -> String {
+    let b = if bold { "1" } else { "0" };
+    let mut paras = String::new();
+    for line in text.split('\n') {
+        let esc = xml_escape(line);
+        if esc.is_empty() {
+            paras.push_str(&format!(
+                r#"<a:p><a:pPr algn="{align}"/><a:endParaRPr lang="nl-NL" sz="{sz}"/></a:p>"#
+            ));
+        } else {
+            paras.push_str(&format!(
+                r#"<a:p><a:pPr algn="{align}"><a:lnSpc><a:spcPct val="122000"/></a:lnSpc></a:pPr><a:r><a:rPr lang="nl-NL" sz="{sz}" b="{b}" dirty="0"><a:solidFill><a:srgbClr val="{color_hex}"/></a:solidFill><a:latin typeface="Segoe UI"/></a:rPr><a:t>{esc}</a:t></a:r><a:endParaRPr lang="nl-NL" sz="{sz}"/></a:p>"#
+            ));
+        }
+    }
+    format!(
+        r#"      <p:sp>
+        <p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:noFill/>
+          <a:ln><a:noFill/></a:ln>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square" anchor="{anchor}" lIns="36000" rIns="36000" tIns="24000" bIns="24000"/>
+          <a:lstStyle/>
+          {paras}
+        </p:txBody>
+      </p:sp>
+"#
+    )
+}
+
+fn picture_shape(
+    id: u32,
+    name: &str,
+    rid: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+) -> String {
+    format!(
+        r#"      <p:pic>
+        <p:nvPicPr>
+          <p:cNvPr id="{id}" name="{name}"/>
+          <p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>
+          <p:nvPr/>
+        </p:nvPicPr>
+        <p:blipFill>
+          <a:blip r:embed="{rid}"/>
+          <a:stretch><a:fillRect/></a:stretch>
+        </p:blipFill>
+        <p:spPr>
+          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        </p:spPr>
+      </p:pic>
+"#
+    )
+}
+
+fn transparent_highlight_rect(
+    id: u32,
+    name: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+    accent: &str,
+) -> String {
+    format!(
+        r#"      <p:sp>
+        <p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
+          <a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 12000"/></a:avLst></a:prstGeom>
+          <a:solidFill><a:srgbClr val="{accent}"><a:alpha val="15000"/></a:srgbClr></a:solidFill>
+          <a:ln w="25400"><a:solidFill><a:srgbClr val="{accent}"/></a:solidFill></a:ln>
+        </p:spPr>
+      </p:sp>
+"#
+    )
+}
+
+fn halo_ring_ellipse(id: u32, name: &str, x: i64, y: i64, cx: i64, cy: i64) -> String {
+    format!(
+        r#"      <p:sp>
+        <p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
+          <a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>
+          <a:noFill/>
+          <a:ln w="44450"><a:solidFill><a:srgbClr val="FFFFFF"><a:alpha val="92000"/></a:srgbClr></a:solidFill></a:ln>
+        </p:spPr>
+      </p:sp>
+"#
+    )
+}
+
+fn click_ring_ellipse(
+    id: u32,
+    name: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+    accent: &str,
+) -> String {
+    format!(
+        r#"      <p:sp>
+        <p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
+          <a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>
+          <a:solidFill><a:srgbClr val="{accent}"><a:alpha val="22000"/></a:srgbClr></a:solidFill>
+          <a:ln w="34925"><a:solidFill><a:srgbClr val="{accent}"/></a:solidFill></a:ln>
+        </p:spPr>
+      </p:sp>
+"#
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn badge_ellipse(
+    id: u32,
+    name: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+    accent: &str,
+    label: &str,
+) -> String {
+    let esc = xml_escape(label);
+    format!(
+        r#"      <p:sp>
+        <p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
+          <a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>
+          <a:solidFill><a:srgbClr val="{accent}"/></a:solidFill>
+          <a:ln w="22860"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr anchor="ctr" lIns="0" rIns="0" tIns="0" bIns="0"/>
+          <a:lstStyle/>
+          <a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="nl-NL" sz="1250" b="1" dirty="0"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:latin typeface="Segoe UI"/></a:rPr><a:t>{esc}</a:t></a:r><a:endParaRPr lang="nl-NL" sz="1250"/></a:p>
+        </p:txBody>
+      </p:sp>
+"#
+    )
+}
+
+fn rgb_hex(c: [u8; 3]) -> String {
+    format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn write_zip_str(
+    zip: &mut ZipWriter<File>,
+    name: &str,
+    content: &str,
+    opts: SimpleFileOptions,
+) -> Result<(), String> {
+    zip.start_file(name, opts).map_err(|e| e.to_string())?;
+    zip.write_all(content.as_bytes()).map_err(|e| e.to_string())
+}
+
+const PRES_PROPS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentationPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                  xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#;
+
+const VIEW_PROPS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:viewPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+          xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:normalViewPr><p:restoredLeft sz="15620"/><p:restoredTop sz="94660"/></p:normalViewPr>
+  <p:slideViewPr><p:cSldViewPr><p:cViewPr varScale="1"><p:scale><a:sx n="100" d="100"/><a:sy n="100" d="100"/></p:scale><p:origin x="0" y="0"/></p:cViewPr></p:cSldViewPr></p:slideViewPr>
+  <p:gridSpacing cx="72008" cy="72008"/>
+</p:viewPr>"#;
+
+const TABLE_STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"/>"#;
+
+const SLIDE_BASE_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+const SLIDE_MASTER_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+  <p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>
+  <p:txStyles>
+    <p:titleStyle>
+      <a:lvl1pPr algn="l"><a:defRPr sz="3600"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mj-lt"/></a:defRPr></a:lvl1pPr>
+    </p:titleStyle>
+    <p:bodyStyle>
+      <a:lvl1pPr algn="l"><a:defRPr sz="1800"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/></a:defRPr></a:lvl1pPr>
+    </p:bodyStyle>
+    <p:otherStyle>
+      <a:defPPr><a:defRPr lang="nl-NL"/></a:defPPr>
+    </p:otherStyle>
+  </p:txStyles>
+</p:sldMaster>"#;
+
+const SLIDE_MASTER_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+
+const SLIDE_LAYOUT_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank" preserve="1">
+  <p:cSld name="Blank">
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+</p:sldLayout>"#;
+
+const SLIDE_LAYOUT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+
+fn theme_xml(accent: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Guideslide">
+  <a:themeElements>
+    <a:clrScheme name="Guideslide">
+      <a:dk1><a:srgbClr val="0F172A"/></a:dk1>
+      <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="334155"/></a:dk2>
+      <a:lt2><a:srgbClr val="F8FAFC"/></a:lt2>
+      <a:accent1><a:srgbClr val="{accent}"/></a:accent1>
+      <a:accent2><a:srgbClr val="059669"/></a:accent2>
+      <a:accent3><a:srgbClr val="D97706"/></a:accent3>
+      <a:accent4><a:srgbClr val="7C3AED"/></a:accent4>
+      <a:accent5><a:srgbClr val="0E7490"/></a:accent5>
+      <a:accent6><a:srgbClr val="E11D48"/></a:accent6>
+      <a:hlink><a:srgbClr val="{accent}"/></a:hlink>
+      <a:folHlink><a:srgbClr val="7C3AED"/></a:folHlink>
+    </a:clrScheme>
+    <a:fontScheme name="Guideslide">
+      <a:majorFont><a:latin typeface="Segoe UI"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>
+      <a:minorFont><a:latin typeface="Segoe UI"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>
+    </a:fontScheme>
+    <a:fmtScheme name="Guideslide">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:fillStyleLst>
+      <a:lnStyleLst>
+        <a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+        <a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+        <a:ln w="28575"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+      </a:lnStyleLst>
+      <a:effectStyleLst>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+      </a:effectStyleLst>
+      <a:bgFillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:bgFillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::BrandingConfig;
+    use crate::sample;
+    use std::collections::HashSet;
+    use std::io::Read;
+
+    #[test]
+    fn pptx_all_rels_targets_exist_in_archive() {
+        let tmp = std::env::temp_dir().join("guideslide_pptx_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proj = sample::create_demo_project(&tmp, BrandingConfig::default()).unwrap();
+        let out = tmp.join("test.pptx");
+        export_pptx(&proj, &tmp, &out).unwrap();
+
+        let file = File::open(&out).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut all_names = HashSet::new();
+        for i in 0..archive.len() {
+            all_names.insert(archive.by_index(i).unwrap().name().to_string());
+        }
+
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().to_string();
+            if !name.ends_with(".rels") {
+                continue;
+            }
+            let mut xml = String::new();
+            entry.read_to_string(&mut xml).unwrap();
+
+            // Determine owner folder of this .rels file
+            let rels_dir = if name == "_rels/.rels" {
+                String::new()
+            } else {
+                // e.g. "ppt/slideMasters/_rels/slideMaster1.xml.rels" -> "ppt/slideMasters"
+                name.split("/_rels/").next().unwrap_or("").to_string()
+            };
+
+            let mut rest = xml.as_str();
+            while let Some(pos) = rest.find("Target=\"") {
+                rest = &rest[pos + 8..];
+                let end = rest.find('"').unwrap();
+                let target = &rest[..end];
+                let resolved = resolve_ooxml_path(&rels_dir, target);
+                assert!(
+                    all_names.contains(&resolved),
+                    "Broken OOXML relationship in {name}: target '{target}' resolved to '{resolved}' which is missing from PPTX!"
+                );
+                rest = &rest[end + 1..];
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn resolve_ooxml_path(base_dir: &str, rel_target: &str) -> String {
+        let mut parts: Vec<&str> = if base_dir.is_empty() {
+            Vec::new()
+        } else {
+            base_dir.split('/').collect()
+        };
+        for seg in rel_target.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        parts.join("/")
+    }
+}

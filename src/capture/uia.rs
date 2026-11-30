@@ -1,0 +1,308 @@
+use crate::capture::screen::{friendly_process_name, window_info_at, MonitorRect};
+use crate::model::{NormRect, UiElementInfo};
+
+#[cfg(windows)]
+pub struct UiaInspector {
+    automation: Option<windows::Win32::UI::Accessibility::IUIAutomation>,
+    com_initialized: bool,
+}
+
+#[cfg(windows)]
+impl UiaInspector {
+    /// Must be created on the dedicated capture worker thread (initializes COM STA).
+    pub fn new() -> Self {
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Accessibility::CUIAutomation;
+
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let automation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+            Self {
+                automation,
+                com_initialized: com_ok,
+            }
+        }
+    }
+
+    /// Inspects the Windows UI element at screen coordinates (x, y).
+    /// Walks up to 4 ancestor nodes if the immediate hit element is an unnamed icon/text inside a button.
+    pub fn inspect_at(&self, x: i32, y: i32, monitor: MonitorRect) -> UiElementInfo {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::Accessibility::{IUIAutomationElement, UIA_CONTROLTYPE_ID};
+
+        let (win_app, win_title, win_rect) = window_info_at(x, y, monitor);
+        let mut info = UiElementInfo {
+            app_name: win_app,
+            window_title: win_title,
+            window_rect: win_rect,
+            ..Default::default()
+        };
+
+        let Some(ref uia) = self.automation else {
+            return info;
+        };
+
+        unsafe {
+            let Ok(elem) = uia.ElementFromPoint(POINT { x, y }) else {
+                return info;
+            };
+
+            // Read initial element properties
+            let mut best_elem: IUIAutomationElement = elem.clone();
+            let mut best_name = read_name(&elem);
+            let mut best_ctrl_id = elem
+                .CurrentControlType()
+                .unwrap_or(UIA_CONTROLTYPE_ID(0));
+            let mut is_password = elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+
+            // Walk up control view ancestors when clicking an unnamed child (e.g. SVG/image inside a Button)
+            if best_name.is_empty() || !is_interactive_control(best_ctrl_id.0) {
+                if let Ok(walker) = uia.ControlViewWalker() {
+                    let mut cur = elem.clone();
+                    for _ in 0..6 {
+                        let Ok(parent) = walker.GetParentElement(&cur) else {
+                            break;
+                        };
+                        let p_ctrl = parent
+                            .CurrentControlType()
+                            .unwrap_or(UIA_CONTROLTYPE_ID(0));
+                        let mut p_name = read_name(&parent);
+                        if p_name.is_empty() {
+                            p_name = parent
+                                .CurrentHelpText()
+                                .map(|b| b.to_string())
+                                .unwrap_or_default();
+                        }
+                        let p_pw = parent
+                            .CurrentIsPassword()
+                            .map(|b| b.as_bool())
+                            .unwrap_or(false);
+                        if p_pw {
+                            is_password = true;
+                        }
+
+                        // Stop climbing if we hit Window top-level container
+                        if p_ctrl.0 == 50032 {
+                            break;
+                        }
+
+                        let p_interactive = is_interactive_control(p_ctrl.0);
+                        if p_interactive && (!p_name.is_empty() || best_name.is_empty()) {
+                            best_elem = parent.clone();
+                            best_ctrl_id = p_ctrl;
+                            if !p_name.is_empty() {
+                                best_name = p_name;
+                                break;
+                            }
+                        } else if best_name.is_empty() && !p_name.is_empty() && p_ctrl.0 != 50033 {
+                            best_elem = parent.clone();
+                            best_ctrl_id = p_ctrl;
+                            best_name = p_name;
+                        }
+
+                        cur = parent;
+                    }
+                }
+            }
+
+            info.name = sanitize_uia_name(&best_name);
+            info.control_type = control_type_name(best_ctrl_id.0).to_string();
+            info.is_password = is_password || looks_like_password_field(&info.name);
+
+            if info.app_name.is_empty() {
+                if let Ok(pid) = best_elem.CurrentProcessId() {
+                    info.app_name = friendly_process_name(pid as u32);
+                }
+            }
+
+            if let Ok(rect) = best_elem.CurrentBoundingRectangle() {
+                let bw = rect.right - rect.left;
+                let bh = rect.bottom - rect.top;
+                // Ignore gigantic bounding boxes (>80% of monitor) that are really containers
+                let max_w = (monitor.width as f32 * 0.80) as i32;
+                let max_h = (monitor.height as f32 * 0.80) as i32;
+                if bw > 4 && bh > 4 && (bw < max_w || bh < max_h) {
+                    info.element_rect = NormRect::from_pixels(
+                        rect.left - monitor.left,
+                        rect.top - monitor.top,
+                        bw,
+                        bh,
+                        monitor.width as u32,
+                        monitor.height as u32,
+                    );
+                }
+            }
+        }
+
+        info
+    }
+
+    /// Inspects the currently keyboard-focused UI element (used when user starts typing)
+    pub fn inspect_focused(&self, monitor: MonitorRect) -> UiElementInfo {
+        use windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID;
+
+        let mut info = UiElementInfo::default();
+        let Some(ref uia) = self.automation else {
+            return info;
+        };
+
+        unsafe {
+            let Ok(elem) = uia.GetFocusedElement() else {
+                return info;
+            };
+            let name = read_name(&elem);
+            let ctrl = elem
+                .CurrentControlType()
+                .unwrap_or(UIA_CONTROLTYPE_ID(0));
+            let is_pw = elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+
+            info.name = sanitize_uia_name(&name);
+            info.control_type = control_type_name(ctrl.0).to_string();
+            info.is_password = is_pw || looks_like_password_field(&info.name);
+
+            if let Ok(pid) = elem.CurrentProcessId() {
+                info.app_name = friendly_process_name(pid as u32);
+            }
+            if let Ok(rect) = elem.CurrentBoundingRectangle() {
+                let bw = rect.right - rect.left;
+                let bh = rect.bottom - rect.top;
+                if bw > 4 && bh > 4 {
+                    info.element_rect = NormRect::from_pixels(
+                        rect.left - monitor.left,
+                        rect.top - monitor.top,
+                        bw,
+                        bh,
+                        monitor.width as u32,
+                        monitor.height as u32,
+                    );
+                }
+            }
+        }
+
+        info
+    }
+}
+
+#[cfg(windows)]
+impl Drop for UiaInspector {
+    fn drop(&mut self) {
+        self.automation = None;
+        if self.com_initialized {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn read_name(elem: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> String {
+    elem.CurrentName()
+        .map(|bstr| bstr.to_string())
+        .unwrap_or_default()
+}
+
+fn sanitize_uia_name(raw: &str) -> String {
+    let mut cleaned = raw
+        .replace('\r', " ")
+        .replace('\n', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    // Strip Chromium/Edge/Brave noisy browser tab suffixes
+    for noisy in [
+        " - Geheugengebruik",
+        " - Memory usage",
+        " - Audio wordt afgespeeld",
+        " - Audio playing",
+        " - Gedempt",
+        " - Muted",
+    ] {
+        if let Some(idx) = cleaned.find(noisy) {
+            cleaned.truncate(idx);
+        }
+    }
+    let cleaned = cleaned.trim().to_string();
+
+    // Cap overly verbose web ARIA labels cleanly
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() > 64 {
+        chars[..64].iter().collect()
+    } else {
+        cleaned
+    }
+}
+
+fn looks_like_password_field(name: &str) -> bool {
+    let l = name.to_lowercase();
+    l.contains("wachtwoord")
+        || l.contains("password")
+        || l.contains("pincode")
+        || l.contains("passcode")
+        || l.contains("secret")
+}
+
+fn is_interactive_control(id: i32) -> bool {
+    matches!(
+        id,
+        50000 // Button
+        | 50002 // CheckBox
+        | 50003 // ComboBox
+        | 50004 // Edit
+        | 50005 // Hyperlink
+        | 50007 // ListItem
+        | 50011 // MenuItem
+        | 50013 // RadioButton
+        | 50019 // TabItem
+        | 50024 // TreeItem
+        | 50029 // DataItem
+        | 50031 // SplitButton
+    )
+}
+
+fn control_type_name(id: i32) -> &'static str {
+    match id {
+        50000 => "Button",
+        50001 => "Calendar",
+        50002 => "CheckBox",
+        50003 => "ComboBox",
+        50004 => "Edit",
+        50005 => "Hyperlink",
+        50006 => "Image",
+        50007 => "ListItem",
+        50008 => "List",
+        50009 => "Menu",
+        50010 => "MenuBar",
+        50011 => "MenuItem",
+        50012 => "ProgressBar",
+        50013 => "RadioButton",
+        50014 => "ScrollBar",
+        50015 => "Slider",
+        50016 => "Spinner",
+        50017 => "StatusBar",
+        50018 => "Tab",
+        50019 => "TabItem",
+        50020 => "Text",
+        50021 => "ToolBar",
+        50022 => "ToolTip",
+        50023 => "Tree",
+        50024 => "TreeItem",
+        50025 => "Custom",
+        50026 => "Group",
+        50027 => "Thumb",
+        50028 => "DataGrid",
+        50029 => "DataItem",
+        50030 => "Document",
+        50031 => "SplitButton",
+        50032 => "Window",
+        50033 => "Pane",
+        50034 => "Header",
+        50035 => "HeaderItem",
+        50036 => "Table",
+        50037 => "TitleBar",
+        _ => "",
+    }
+}

@@ -1,0 +1,326 @@
+use image::RgbaImage;
+use std::mem::size_of;
+
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug)]
+pub struct CapturedScreen {
+    pub image: RgbaImage,
+    pub monitor: MonitorRect,
+}
+
+#[cfg(windows)]
+pub fn enable_per_monitor_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enable_per_monitor_dpi_awareness() {}
+
+#[cfg(windows)]
+pub fn get_monitor_rect_at(x: i32, y: i32) -> MonitorRect {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            let r = info.rcMonitor;
+            return MonitorRect {
+                left: r.left,
+                top: r.top,
+                width: (r.right - r.left).max(1),
+                height: (r.bottom - r.top).max(1),
+            };
+        }
+        MonitorRect {
+            left: 0,
+            top: 0,
+            width: GetSystemMetrics(SM_CXSCREEN).max(1),
+            height: GetSystemMetrics(SM_CYSCREEN).max(1),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn capture_monitor_at(x: i32, y: i32) -> Result<CapturedScreen, String> {
+    let monitor = get_monitor_rect_at(x, y);
+    capture_rect(monitor)
+}
+
+#[cfg(windows)]
+pub fn capture_primary_monitor() -> Result<CapturedScreen, String> {
+    capture_monitor_at(0, 0)
+}
+
+#[cfg(windows)]
+pub fn capture_rect(monitor: MonitorRect) -> Result<CapturedScreen, String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
+        DIB_RGB_COLORS, SRCCOPY,
+    };
+
+    let w = monitor.width;
+    let h = monitor.height;
+    if w <= 0 || h <= 0 {
+        return Err("Ongeldige schermresolutie.".to_string());
+    }
+
+    unsafe {
+        let hdc_screen = GetDC(HWND::default());
+        if hdc_screen.is_invalid() {
+            return Err("GetDC mislukt.".to_string());
+        }
+
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        if hdc_mem.is_invalid() {
+            ReleaseDC(HWND::default(), hdc_screen);
+            return Err("CreateCompatibleDC mislukt.".to_string());
+        }
+
+        let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
+        if hbm.is_invalid() {
+            let _ = DeleteDC(hdc_mem);
+            ReleaseDC(HWND::default(), hdc_screen);
+            return Err("CreateCompatibleBitmap mislukt.".to_string());
+        }
+
+        let old_obj = SelectObject(hdc_mem, hbm);
+        let blt_ok = BitBlt(
+            hdc_mem,
+            0,
+            0,
+            w,
+            h,
+            hdc_screen,
+            monitor.left,
+            monitor.top,
+            SRCCOPY | CAPTUREBLT,
+        );
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        let lines = if blt_ok.is_ok() {
+            GetDIBits(
+                hdc_mem,
+                hbm,
+                0,
+                h as u32,
+                Some(buf.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+
+        SelectObject(hdc_mem, old_obj);
+        let _ = DeleteObject(hbm);
+        let _ = DeleteDC(hdc_mem);
+        ReleaseDC(HWND::default(), hdc_screen);
+
+        if lines == 0 {
+            return Err("Schermopname (GetDIBits) mislukt.".to_string());
+        }
+
+        // Convert BGRA -> RGBA in place
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+
+        let image = RgbaImage::from_raw(w as u32, h as u32, buf)
+            .ok_or_else(|| "Kon RgbaImage niet opbouwen.".to_string())?;
+
+        Ok(CapturedScreen { image, monitor })
+    }
+}
+
+/// Returns process ID of the TOP-LEVEL root window under screen point (x, y).
+/// Using GA_ROOT is critical for WebView2 apps because WebView2 child HWNDs run in
+/// msedgewebview2.exe while the top-level window belongs to our own Guideslide PID!
+#[cfg(windows)]
+pub fn window_pid_at(x: i32, y: i32) -> u32 {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT, GA_ROOTOWNER,
+    };
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.0.is_null() {
+            return 0;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if !root.0.is_null() {
+            root
+        } else {
+            let owner = GetAncestor(hwnd, GA_ROOTOWNER);
+            if !owner.0.is_null() { owner } else { hwnd }
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        pid
+    }
+}
+
+/// Returns process ID of the currently focused foreground window
+#[cfg(windows)]
+pub fn foreground_window_pid() -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return 0;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid
+    }
+}
+
+/// Returns root window title, process name, and bounding rect on the given monitor
+#[cfg(windows)]
+pub fn window_info_at(
+    x: i32,
+    y: i32,
+    monitor: MonitorRect,
+) -> (String, String, Option<crate::model::NormRect>) {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint,
+        GA_ROOT,
+    };
+
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.0.is_null() {
+            return (String::new(), String::new(), None);
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if !root.0.is_null() { root } else { hwnd };
+
+        let mut title_buf = [0u16; 512];
+        let len = GetWindowTextW(target, &mut title_buf);
+        let title = String::from_utf16_lossy(&title_buf[..len as usize])
+            .trim()
+            .to_string();
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        let app_name = friendly_process_name(pid);
+
+        let mut rect = RECT::default();
+        let norm_rect = if GetWindowRect(target, &mut rect).is_ok() {
+            crate::model::NormRect::from_pixels(
+                rect.left - monitor.left,
+                rect.top - monitor.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                monitor.width as u32,
+                monitor.height as u32,
+            )
+        } else {
+            None
+        };
+
+        (app_name, title, norm_rect)
+    }
+}
+
+#[cfg(windows)]
+pub fn friendly_process_name(pid: u32) -> String {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return String::new();
+    }
+
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+
+        if !ok || size == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..size as usize]);
+        let stem = std::path::Path::new(&full)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        match stem.as_str() {
+            "msedge" => "Microsoft Edge".to_string(),
+            "chrome" => "Google Chrome".to_string(),
+            "firefox" => "Mozilla Firefox".to_string(),
+            "brave" => "Brave Browser".to_string(),
+            "excel" => "Microsoft Excel".to_string(),
+            "winword" => "Microsoft Word".to_string(),
+            "powerpnt" => "Microsoft PowerPoint".to_string(),
+            "outlook" | "olk" => "Microsoft Outlook".to_string(),
+            "ms-teams" | "teams" => "Microsoft Teams".to_string(),
+            "explorer" => "Windows Verkenner".to_string(),
+            "notepad" => "Kladblok".to_string(),
+            "code" => "Visual Studio Code".to_string(),
+            "saplogon" => "SAP".to_string(),
+            "" => String::new(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+        }
+    }
+}

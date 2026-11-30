@@ -1,0 +1,725 @@
+<!DOCTYPE html>
+<html lang="nl" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Guideslide</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <!-- FRAMELESS FLOATING RECORDER BAR (CleanShot / Craft warm light pill) -->
+  <div id="recorderPill" class="recorder-pill" hidden>
+    <button type="button" class="drag-grip" id="dragGrip" title="Sleep om te verplaatsen" aria-label="Sleep opnamebalk">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/></svg>
+    </button>
+
+    <div class="rec-status">
+      <span class="rec-dot" id="recDot"></span>
+      <span class="rec-label" id="recLabel">Opname</span>
+    </div>
+
+    <span class="rec-counter" id="recCounter">0 stappen</span>
+    <span class="rec-last" id="recLast">Klik op het scherm om stappen vast te leggen</span>
+
+    <div class="rec-actions">
+      <button type="button" class="pill-btn" id="btnRecShot" title="Handmatige screenshot">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
+      </button>
+      <button type="button" class="pill-btn" id="btnRecPause" title="Pauze / Hervat">
+        <svg id="iconPause" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+        <svg id="iconResume" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" hidden><polygon points="6 4 20 12 6 20 6 4"/></svg>
+      </button>
+      <button type="button" class="pill-btn stop" id="btnRecStop">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="18" height="18" rx="4"/></svg>
+        <span>Stop</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- MAIN CRAFT-STYLE STUDIO SHELL -->
+  <div id="studioShell" class="studio-shell">
+    <!-- CALM TOP BAR -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mark" title="Guideslide">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="12" cy="12" r="3"/></svg>
+        </div>
+
+        <nav class="seg-nav" aria-label="Weergave">
+          <button type="button" class="seg-btn" id="navLibrary" data-view="library">
+            <span>Bibliotheek</span>
+            <span class="count-chip" id="libCountChip">0</span>
+          </button>
+          <button type="button" class="seg-btn active" id="navEditor" data-view="editor">
+            <span>Editor</span>
+          </button>
+        </nav>
+
+        <span class="top-sep"></span>
+
+        <input
+          type="text"
+          id="headerTitleInput"
+          class="header-title-input"
+          placeholder="Titel van handleiding…"
+          aria-label="Titel van handleiding"
+        >
+      </div>
+
+      <div class="topbar-right">
+        <button type="button" class="btn btn-record" id="btnRecord" title="Start nieuwe opname">
+          <span class="rec-mini-dot"></span>
+          <span>Opnemen</span>
+        </button>
+
+        <button type="button" class="btn btn-surface" id="btnSaveNow" title="Opslaan (Ctrl+S)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+          <span>Opslaan</span>
+        </button>
+
+        <div class="ai-group">
+          <button type="button" class="btn btn-surface" id="btnAiPrimary" title="Tekst verbeteren met lokale AI of API">
+            <span class="ai-status-dot" id="aiStatusDot"></span>
+            <span id="aiPrimaryLabel">Lokale AI ophalen</span>
+          </button>
+          <button type="button" class="btn btn-surface btn-icon-sm" id="btnOfflinePolish" title="Direct opschonen zonder AI (0 MB offline)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20 15 9"/><path d="m14 4 6 6"/><path d="M9 4v2"/><path d="M4 9h2"/><path d="M19 14v2"/></svg>
+          </button>
+        </div>
+
+        <button type="button" class="btn btn-ink" id="btnOpenExport">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>Exporteren</span>
+        </button>
+
+        <span class="top-sep"></span>
+
+        <button type="button" class="btn btn-quiet theme-pill" id="btnThemeToggle" title="Schakel tussen Licht en Donker">
+          <svg id="iconSun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" hidden><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg id="iconMoon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          <span id="themeToggleLabel">Donker</span>
+        </button>
+
+        <button type="button" class="btn btn-quiet btn-icon" id="btnOpenSettings" title="Instellingen" aria-label="Instellingen">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- LIBRARY VIEW (Craft Document Gallery) -->
+    <section id="libraryView" class="library-view scroller" hidden>
+      <div class="library-inner">
+        <div class="library-head">
+          <div>
+            <h1 class="editorial-h1">Handleidingen</h1>
+            <p class="sub-copy">Lokaal opgeslagen op jouw computer.</p>
+          </div>
+          <div class="library-controls">
+            <div class="search-box">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input type="search" id="libSearch" placeholder="Zoeken…">
+            </div>
+            <button type="button" class="btn btn-record" id="btnLibNewRecord">
+              <span class="rec-mini-dot"></span>
+              <span>Nieuwe opname</span>
+            </button>
+            <button type="button" class="btn btn-surface" id="btnLibNewEmpty">Lege handleiding</button>
+            <button type="button" class="btn btn-quiet" id="btnLibLoadDemo">Voorbeeld</button>
+            <button type="button" class="btn btn-quiet" id="btnLibOpenFile">Open bestand…</button>
+          </div>
+        </div>
+
+        <!-- Subtle Craft-style inline notice if Local AI isn't downloaded yet -->
+        <div id="libAiBanner" class="quiet-notice" hidden>
+          <div class="quiet-notice-body">
+            <strong>Lokale schrijfhulp nog niet geïnstalleerd</strong>
+            <span>Download eenmalig het kleine lokale model (~398 MB) om stappen automatisch in helder Nederlands te herschrijven.</span>
+          </div>
+          <button type="button" class="btn btn-surface" id="btnBannerInstallAi">Download model</button>
+        </div>
+
+        <div id="libraryGrid" class="library-grid"></div>
+      </div>
+    </section>
+
+    <!-- STUDIO EDITOR VIEW (Craft Warm 3-Pane Workspace) -->
+    <main id="editorView" class="editor-grid">
+      <!-- LEFT SIDEBAR: FILMSTRIP -->
+      <aside class="sidebar-left">
+        <button type="button" class="overview-card" id="btnSelectOverview">
+          <div class="overview-kicker">Voorblad</div>
+          <div class="overview-title" id="sidebarGuideTitle">Handleiding</div>
+          <div class="overview-meta" id="sidebarGuideMeta">0 stappen</div>
+        </button>
+
+        <div class="sidebar-section-head">
+          <span class="section-label">Stappen <span class="mono-muted" id="stepCountLabel">0</span></span>
+          <div class="sidebar-head-actions">
+            <button type="button" class="micro-btn" id="btnAddNote" title="Tekst-tussenstap toevoegen">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+              <span>Notitie</span>
+            </button>
+            <button type="button" class="micro-btn danger" id="btnClearAll" title="Alle stappen wissen">
+              <span>Wissen</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="stepList" class="step-list scroller"></div>
+      </aside>
+
+      <!-- CENTER CANVAS (Calm Paper Stage) -->
+      <section class="stage-area">
+        <div class="stage-toolbar-wrap">
+          <div class="stage-toolbar" id="stageToolbar">
+            <div class="seg-mini">
+              <button type="button" class="seg-mini-btn active" id="toolMoveClick" data-tool="move">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/></svg>
+                <span>Klikpunt</span>
+              </button>
+              <button type="button" class="seg-mini-btn" id="toolDrawBlur" data-tool="blur">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="3" stroke-dasharray="3 3"/><path d="M9 9h6v6H9z"/></svg>
+                <span>Blur</span>
+              </button>
+            </div>
+
+            <span class="toolbar-sep"></span>
+
+            <div class="seg-mini" id="cropGroup">
+              <button type="button" class="seg-mini-btn" data-crop="FullScreen">Volledig</button>
+              <button type="button" class="seg-mini-btn" data-crop="ActiveWindow">Venster</button>
+              <button type="button" class="seg-mini-btn" data-crop="SmartZoom">Zoom</button>
+            </div>
+
+            <div class="zoom-control" id="zoomControl">
+              <input type="range" id="zoomSlider" min="1.0" max="3.0" step="0.05" value="1.55" aria-label="Zoomniveau">
+              <span class="mono-val" id="zoomVal">1.55×</span>
+            </div>
+
+            <button type="button" class="micro-btn danger" id="btnClearBlurs" hidden>
+              <span>Wis blurs (<span id="blurCount">0</span>)</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="stage-canvas-wrap" id="stageCanvasWrap">
+          <!-- Empty state -->
+          <div class="empty-stage" id="emptyStage" hidden>
+            <h2 class="editorial-h2">Begin een nieuwe handleiding</h2>
+            <p>Klik op <strong>Opnemen</strong> en doorloop je normale stappen op Windows. Guideslide maakt automatisch scherpe screenshots en herkent knoppen en invoervelden.</p>
+            <div class="empty-actions">
+              <button type="button" class="btn btn-record" id="btnEmptyRecord">
+                <span class="rec-mini-dot"></span>
+                <span>Start opname</span>
+              </button>
+              <button type="button" class="btn btn-surface" id="btnEmptyDemo">Voorbeeld laden</button>
+            </div>
+          </div>
+
+          <!-- Cover Page Preview -->
+          <div class="overview-stage-card" id="overviewStageCard" hidden>
+            <div class="ov-accent-line" id="ovAccentLine"></div>
+            <span class="ov-kicker" id="ovBrandPill">HANDLEIDING</span>
+            <h1 class="editorial-h1" id="ovPreviewTitle">Titel</h1>
+            <p class="ov-sub" id="ovPreviewSub">Ondertitel</p>
+            <p class="ov-intro" id="ovPreviewIntro">Inleiding</p>
+            <div class="ov-footer" id="ovPreviewFooter">0 stappen</div>
+          </div>
+
+          <!-- Note-only slide preview -->
+          <div class="note-stage-card" id="noteStageCard" hidden>
+            <span class="ov-kicker">TUSSENSTAP</span>
+            <h2 class="editorial-h2" id="notePreviewTitle">Tussenstap</h2>
+            <p class="ov-intro" id="notePreviewDesc">Uitleg…</p>
+          </div>
+
+          <!-- Interactive Screenshot Sheet -->
+          <div class="shot-viewport" id="shotViewport" hidden>
+            <div class="shot-crop-mask" id="shotCropMask">
+              <img id="stageImage" alt="Stap screenshot" draggable="false">
+              <div id="blurLayer" class="overlay-layer"></div>
+              <div id="dragBlurPreview" class="drag-blur-preview" hidden></div>
+              <div id="elementHighlight" class="element-highlight" hidden></div>
+              <div id="clickMarker" class="click-marker" hidden>
+                <span class="click-badge" id="clickBadge">1</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="stage-footer">
+          <span class="stage-hint" id="stageHint">Klik op de afbeelding om het klikpunt te verplaatsen.</span>
+          <div class="stepper-pill" id="stepperPill">
+            <button type="button" class="step-nav-btn" id="btnPrevStep" title="Vorige stap (Alt+←)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+            </button>
+            <span class="mono-val" id="stepperText">1 / 1</span>
+            <button type="button" class="step-nav-btn" id="btnNextStep" title="Volgende stap (Alt+→)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT INSPECTOR -->
+      <aside class="sidebar-right scroller">
+        <div id="overviewInspector" class="inspector-content" hidden>
+          <div class="inspector-head">
+            <h2>Voorblad &amp; Inleiding</h2>
+          </div>
+          <div class="field-group">
+            <label for="ovTitleInput">Titel</label>
+            <input type="text" id="ovTitleInput" class="input">
+          </div>
+          <div class="field-group">
+            <label for="ovSubInput">Ondertitel</label>
+            <input type="text" id="ovSubInput" class="input">
+          </div>
+          <div class="field-group">
+            <label for="ovIntroInput">Inleiding</label>
+            <textarea id="ovIntroInput" class="textarea" rows="5"></textarea>
+          </div>
+        </div>
+
+        <div id="stepInspector" class="inspector-content" hidden>
+          <div class="inspector-head">
+            <div class="insp-title-row">
+              <span class="insp-step-num" id="inspStepNum">1</span>
+              <h2 id="inspStepHeading">Stap 1</h2>
+            </div>
+            <select id="inspKind" class="select-sm" aria-label="Type actie">
+              <option value="LeftClick">Klik</option>
+              <option value="RightClick">Rechtsklik</option>
+              <option value="DoubleClick">Dubbelklik</option>
+              <option value="TypeText">Typen</option>
+              <option value="Shortcut">Sneltoets</option>
+              <option value="ManualNote">Notitie</option>
+            </select>
+          </div>
+
+          <div id="misclickAlert" class="misclick-alert" hidden>
+            <div>
+              <strong>Mogelijke mis-klik</strong>
+              <p>Lijkt op een dubbele klik op dezelfde plek.</p>
+            </div>
+            <button type="button" class="micro-btn" id="btnDismissMisclick">Negeer</button>
+          </div>
+
+          <div class="field-group">
+            <label for="inspTitle">Titel</label>
+            <input type="text" id="inspTitle" class="input" placeholder="Bijv. Klik op 'Opslaan'">
+          </div>
+
+          <div class="field-group">
+            <label for="inspDesc">Uitleg</label>
+            <textarea id="inspDesc" class="textarea" rows="4" placeholder="Leg kort uit wat de gebruiker doet…"></textarea>
+          </div>
+
+          <div class="field-group">
+            <label for="inspTip">Tip of notitie <span class="label-opt">optioneel</span></label>
+            <textarea id="inspTip" class="textarea tip-input" rows="2" placeholder="Bijv. Controleer eerst de datum…"></textarea>
+          </div>
+
+          <div id="typedGroup" class="field-group" hidden>
+            <label for="inspTyped">Ingevoerde tekst</label>
+            <input type="text" id="inspTyped" class="input mono-font">
+            <label class="toggle-row">
+              <input type="checkbox" id="inspMaskTyped">
+              <span>Verberg invoer in exports</span>
+            </label>
+          </div>
+
+          <div class="insp-divider"></div>
+
+          <div class="field-group">
+            <span class="section-label">Weergave &amp; Video</span>
+            <label class="toggle-row">
+              <input type="checkbox" id="inspShowClick">
+              <span>Klik-cirkel &amp; nummer tonen</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="inspShowHighlight">
+              <span>Knop-kader tonen</span>
+            </label>
+            <div class="slider-row">
+              <span>MP4 duur</span>
+              <input type="range" id="inspDuration" min="2.0" max="10.0" step="0.5" value="4.0">
+              <span class="mono-val" id="inspDurationVal">4.0s</span>
+            </div>
+          </div>
+
+          <div class="insp-divider"></div>
+
+          <div class="uia-card">
+            <div class="uia-card-head">
+              <span>Herkend element</span>
+            </div>
+            <div class="uia-rows">
+              <div class="uia-row"><span>App</span><strong id="uiaApp">—</strong></div>
+              <div class="uia-row"><span>Naam</span><strong id="uiaName">—</strong></div>
+              <div class="uia-row"><span>Type</span><strong id="uiaType">—</strong></div>
+            </div>
+            <div id="uiaPasswordBadge" class="pw-badge" hidden>Wachtwoordveld afgeschermd</div>
+            <button type="button" class="btn btn-surface btn-full" id="btnVisionStep">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              <span>Analyseer knop met Vision</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- FLOATING PROGRESS PILL -->
+  <div id="progressPill" class="progress-pill" hidden>
+    <div class="spinner"></div>
+    <div class="progress-pill-body">
+      <div class="progress-pill-text" id="progressText">Bezig…</div>
+      <div class="progress-track">
+        <div class="progress-bar-fill" id="progressBarFill"></div>
+      </div>
+    </div>
+    <span class="mono-val" id="progressPct">0%</span>
+  </div>
+
+  <!-- TOASTS -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <!-- EXPORT MODAL -->
+  <dialog id="exportDialog" closedby="any" aria-labelledby="exportDialogTitle">
+    <div class="modal-shell modal-lg">
+      <div class="modal-head">
+        <div>
+          <h2 id="exportDialogTitle">Exporteren</h2>
+          <p class="modal-sub">Kies kwaliteit, optioneel eigen huisstijl-sjabloon en bestandsformaat.</p>
+        </div>
+        <button type="button" class="btn btn-quiet btn-icon" data-close-dialog="exportDialog" aria-label="Sluiten">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="quality-panel">
+          <div class="quality-block">
+            <span class="section-label">MP4 Video kwaliteit</span>
+            <div class="quality-cards" id="mp4QualityCards">
+              <button type="button" class="q-card" data-mp4q="Standard720p">
+                <strong>720p HD</strong>
+                <span>30 fps • Compact</span>
+              </button>
+              <button type="button" class="q-card active" data-mp4q="FullHd1080p">
+                <strong>1080p Full HD</strong>
+                <span>30 fps • 10 Mbps</span>
+              </button>
+              <button type="button" class="q-card" data-mp4q="Ultra1080p60">
+                <strong>1080p Ultra</strong>
+                <span>60 fps • 16 Mbps</span>
+              </button>
+              <button type="button" class="q-card" data-mp4q="Qhd1440p">
+                <strong>1440p 2K</strong>
+                <span>Haarscherp • 20 Mbps</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="quality-block">
+            <span class="section-label">Afbeeldingskwaliteit (Word, PDF &amp; HTML)</span>
+            <div class="seg-mini full-w" id="imgQualitySeg">
+              <button type="button" class="seg-mini-btn" data-imgq="78">Compact (78%)</button>
+              <button type="button" class="seg-mini-btn active" data-imgq="92">Hoog (92%)</button>
+              <button type="button" class="seg-mini-btn" data-imgq="97">Maximaal (97%)</button>
+            </div>
+          </div>
+
+          <div class="brand-strip">
+            <div class="brand-strip-info">
+              <strong id="exportTemplateStatus">Standaard opmaak actief</strong>
+              <span>Importeer een Word-, PowerPoint- of PDF-huisstijl voor eigen logo en briefpapier.</span>
+            </div>
+            <button type="button" class="btn btn-surface" id="btnExportImportBrand">Huisstijl kiezen…</button>
+          </div>
+        </div>
+
+        <div class="export-grid">
+          <button type="button" class="export-card" id="btnDoExportDocx">
+            <div class="export-icon docx">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M8 13l1.5 5 2-4 2 4 1.5-5"/></svg>
+            </div>
+            <div class="export-info">
+              <strong>Word (.docx)</strong>
+              <span id="docxCardDesc">Bewerkbaar Word-document met stappen, screenshots en optionele sjabloon-injectie.</span>
+            </div>
+          </button>
+
+          <button type="button" class="export-card" id="btnDoExportPdf">
+            <div class="export-icon pdf">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            </div>
+            <div class="export-info">
+              <strong>PDF (.pdf)</strong>
+              <span>A4-handleiding met voorblad, genummerde screenshots en paginanummers.</span>
+            </div>
+          </button>
+
+          <button type="button" class="export-card" id="btnDoExportPptx">
+            <div class="export-icon pptx">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            </div>
+            <div class="export-info">
+              <strong>PowerPoint (.pptx)</strong>
+              <span>16:9 slides met los bewerkbare klik-cirkels, kaders en tekstvakken.</span>
+            </div>
+          </button>
+
+          <button type="button" class="export-card" id="btnDoExportMp4">
+            <div class="export-icon mp4">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+            </div>
+            <div class="export-info">
+              <strong>MP4 Video (.mp4)</strong>
+              <span>Geanimeerde H.264 walkthrough met zoom, klik-rimpel en ondertiteling.</span>
+            </div>
+          </button>
+
+          <button type="button" class="export-card" id="btnDoExportHtml">
+            <div class="export-icon html">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            </div>
+            <div class="export-info">
+              <strong>Web Handleiding (.html)</strong>
+              <span>Eén deelbaar bestand met Slide-weergave, Alle-stappen overzicht en Print-modus.</span>
+            </div>
+          </button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- SETTINGS MODAL -->
+  <dialog id="settingsDialog" closedby="any" aria-labelledby="settingsDialogTitle">
+    <div class="modal-shell modal-lg">
+      <div class="modal-head">
+        <div>
+          <h2 id="settingsDialogTitle">Instellingen</h2>
+          <p class="modal-sub">Huisstijl, lokale schrijfhulp en opnamevoorkeuren.</p>
+        </div>
+        <button type="button" class="btn btn-quiet btn-icon" data-close-dialog="settingsDialog" aria-label="Sluiten">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-tabs" id="settingsTabs">
+        <button type="button" class="modal-tab active" data-stab="branding">Huisstijl &amp; Sjabloon</button>
+        <button type="button" class="modal-tab" data-stab="ai">Lokale AI &amp; API</button>
+        <button type="button" class="modal-tab" data-stab="recording">Opname</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- TAB: BRANDING (first tab — feels like a real Craft document tool!) -->
+        <div id="stab-branding" class="stab-panel">
+          <div class="brand-import-card">
+            <div class="brand-import-top">
+              <div>
+                <strong>Huisstijl &amp; sjabloon importeren</strong>
+                <p class="muted-text">Kies een bestaand <strong>Word (.docx)</strong>, <strong>PowerPoint (.pptx)</strong>, <strong>PDF</strong> of <strong>logo</strong>. Kleur, lettertype en logo worden overgenomen — en bij een Word-sjabloon blijft jouw eigen briefpapier behouden.</p>
+              </div>
+              <div class="brand-logo-preview" id="brandLogoPreview" hidden>
+                <img id="brandLogoImg" alt="Geïmporteerd logo">
+              </div>
+            </div>
+            <div class="brand-import-actions">
+              <button type="button" class="btn btn-ink" id="btnSettingsImportBrand">Bestand kiezen (.docx / .pptx / .pdf / logo)</button>
+              <button type="button" class="btn btn-quiet" id="btnSettingsClearBrand" hidden>Herstel standaard</button>
+            </div>
+            <div class="brand-active-badge" id="brandTemplateBadge" hidden></div>
+          </div>
+
+          <div class="field-group">
+            <label for="setCompany">Bedrijfs- of teamnaam op exports</label>
+            <input type="text" id="setCompany" class="input">
+          </div>
+
+          <div class="field-group">
+            <label>Accentkleur (klik-cirkels, badges &amp; headers)</label>
+            <div class="swatch-row" id="accentSwatches">
+              <button type="button" class="swatch" data-color="#1c1917" style="background:#1c1917" aria-label="Inktzwart"></button>
+              <button type="button" class="swatch" data-color="#2563eb" style="background:#2563eb" aria-label="Blauw"></button>
+              <button type="button" class="swatch" data-color="#0f766e" style="background:#0f766e" aria-label="Zeegroen"></button>
+              <button type="button" class="swatch" data-color="#b45309" style="background:#b45309" aria-label="Oker"></button>
+              <button type="button" class="swatch" data-color="#be123c" style="background:#be123c" aria-label="Bordeaux"></button>
+              <button type="button" class="swatch" data-color="#4f46e5" style="background:#4f46e5" aria-label="Indigo"></button>
+              <input type="color" id="setAccentCustom" class="color-picker" aria-label="Eigen kleur">
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="setIndicatorStyle">Stijl van klik-markering</label>
+            <select id="setIndicatorStyle" class="input">
+              <option value="CircleAndBadge">Cirkel + nummer-badge</option>
+              <option value="HighlightBox">Strak kader + punt</option>
+              <option value="TargetRing">Doelwit-ring</option>
+            </select>
+          </div>
+
+          <label class="toggle-row">
+            <input type="checkbox" id="setShowNumbers">
+            <span>Toon stapnummer naast elke klik-cirkel</span>
+          </label>
+        </div>
+
+        <!-- TAB: AI -->
+        <div id="stab-ai" class="stab-panel" hidden>
+          <div class="provider-grid" id="providerGrid">
+            <button type="button" class="provider-card" data-provider="BuiltInLocal">
+              <strong>Ingebouwd</strong>
+              <span>100% lokaal, gratis</span>
+            </button>
+            <button type="button" class="provider-card" data-provider="OllamaLocal">
+              <strong>Ollama</strong>
+              <span>Eigen lokale server</span>
+            </button>
+            <button type="button" class="provider-card" data-provider="GeminiApi">
+              <strong>Gemini API</strong>
+              <span>Snel + Vision</span>
+            </button>
+            <button type="button" class="provider-card" data-provider="OpenAiCompatible">
+              <strong>OpenAI / Custom</strong>
+              <span>API key</span>
+            </button>
+          </div>
+
+          <div id="panelBuiltInLocal" class="provider-detail">
+            <div class="builtin-hero">
+              <div class="builtin-status-row">
+                <span class="ai-pill-status" id="settingsAiBadge">Nog niet gedownload</span>
+              </div>
+              <p class="muted-text">Kies een compact model dat eenmalig op jouw schijf wordt opgeslagen en lokaal op je CPU draait:</p>
+              <div class="preset-list">
+                <label class="preset-card">
+                  <input type="radio" name="builtinPreset" value="Qwen05B">
+                  <div>
+                    <strong>Qwen 2.5 0.5B — Compact &amp; snel</strong>
+                    <span>~398 MB • Geschikt voor elke laptop</span>
+                  </div>
+                </label>
+                <label class="preset-card">
+                  <input type="radio" name="builtinPreset" value="Qwen15B">
+                  <div>
+                    <strong>Qwen 2.5 1.5B — Beste Nederlands</strong>
+                    <span>~986 MB • Natuurlijkere formuleringen en tips</span>
+                  </div>
+                </label>
+              </div>
+              <button type="button" class="btn btn-ink" id="btnSettingsInstallAi">
+                <span id="btnSettingsInstallAiText">Download lokaal model</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="panelOllamaLocal" class="provider-detail" hidden>
+            <div class="field-group">
+              <label for="setOllamaUrl">Ollama URL</label>
+              <input type="text" id="setOllamaUrl" class="input" placeholder="http://localhost:11434">
+            </div>
+            <div class="field-group">
+              <label for="setOllamaModel">Modelnaam</label>
+              <div class="inline-row">
+                <input type="text" id="setOllamaModel" class="input" placeholder="gemma3:4b">
+                <button type="button" class="btn btn-surface" id="btnFetchOllama">Zoek modellen</button>
+              </div>
+              <div id="ollamaChips" class="chip-row"></div>
+            </div>
+          </div>
+
+          <div id="panelGeminiApi" class="provider-detail" hidden>
+            <div class="field-group">
+              <label for="setGeminiKey">Google Gemini API Key</label>
+              <input type="password" id="setGeminiKey" class="input" placeholder="AIza…">
+            </div>
+            <div class="field-group">
+              <label for="setGeminiModel">Model</label>
+              <input type="text" id="setGeminiModel" class="input" placeholder="gemini-2.5-flash-lite">
+            </div>
+          </div>
+
+          <div id="panelOpenAiCompatible" class="provider-detail" hidden>
+            <div class="field-group">
+              <label for="setOaiUrl">API Base URL</label>
+              <input type="text" id="setOaiUrl" class="input" placeholder="https://api.openai.com">
+            </div>
+            <div class="field-group">
+              <label for="setOaiKey">API Key</label>
+              <input type="password" id="setOaiKey" class="input" placeholder="sk-…">
+            </div>
+            <div class="field-group">
+              <label for="setOaiModel">Modelnaam</label>
+              <input type="text" id="setOaiModel" class="input" placeholder="gpt-4o-mini">
+            </div>
+          </div>
+
+          <div class="field-group" style="margin-top:10px">
+            <label for="setAiTone">Schrijfstijl &amp; taal</label>
+            <input type="text" id="setAiTone" class="input" placeholder="Helder, vriendelijk en stap-voor-stap Nederlands">
+          </div>
+        </div>
+
+        <!-- TAB: RECORDING -->
+        <div id="stab-recording" class="stab-panel" hidden>
+          <div class="field-group">
+            <label for="setDefCrop">Standaard uitsnede</label>
+            <select id="setDefCrop" class="input">
+              <option value="SmartZoom">Smart Zoom (rond klikpunt)</option>
+              <option value="ActiveWindow">Actief venster</option>
+              <option value="FullScreen">Hele scherm</option>
+            </select>
+          </div>
+          <div class="slider-row">
+            <span>Standaard zoom</span>
+            <input type="range" id="setDefZoom" min="1.0" max="2.5" step="0.05" value="1.55">
+            <span class="mono-val" id="setDefZoomVal">1.55×</span>
+          </div>
+          <div class="slider-row">
+            <span>Standaard MP4 duur</span>
+            <input type="range" id="setDefDur" min="2.0" max="8.0" step="0.5" value="4.0">
+            <span class="mono-val" id="setDefDurVal">4.0s</span>
+          </div>
+          <label class="toggle-row">
+            <input type="checkbox" id="setAutoBlurPw">
+            <span>Wachtwoordvelden automatisch blurren en nooit loggen</span>
+          </label>
+          <label class="toggle-row">
+            <input type="checkbox" id="setCaptureShortcuts">
+            <span>Sneltoetsen (Ctrl+S, Ctrl+C, enz.) vastleggen</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn btn-ink" id="btnSaveSettings">Opslaan &amp; Sluiten</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- CONFIRM DIALOG -->
+  <dialog id="confirmDialog" closedby="any" aria-labelledby="confirmTitle">
+    <div class="modal-shell modal-sm">
+      <div class="modal-head">
+        <h2 id="confirmTitle">Bevestigen</h2>
+        <button type="button" class="btn btn-quiet btn-icon" data-close-dialog="confirmDialog" aria-label="Sluiten">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmMessage" class="muted-text"></p>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-quiet" data-close-dialog="confirmDialog">Annuleren</button>
+        <button type="button" class="btn btn-danger" id="btnConfirmOk">Verwijderen</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

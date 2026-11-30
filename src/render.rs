@@ -1,0 +1,649 @@
+use crate::model::{BrandingConfig, CropMode, IndicatorStyle, NormRect, Step};
+use fontdue::{Font, FontSettings};
+use image::{imageops, Rgba, RgbaImage};
+use std::fs;
+use std::path::Path;
+
+pub struct FontSet {
+    pub regular: Option<Font>,
+    pub bold: Option<Font>,
+}
+
+impl FontSet {
+    pub fn load() -> Self {
+        let regular = load_first_font(&[
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            r"C:\Windows\Fonts\calibri.ttf",
+            r"C:\Windows\Fonts\tahoma.ttf",
+        ]);
+        let bold = load_first_font(&[
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+            r"C:\Windows\Fonts\calibrib.ttf",
+            r"C:\Windows\Fonts\tahomabd.ttf",
+        ])
+        .or_else(|| {
+            load_first_font(&[
+                r"C:\Windows\Fonts\segoeui.ttf",
+                r"C:\Windows\Fonts\arial.ttf",
+            ])
+        });
+        Self { regular, bold }
+    }
+
+    pub fn pick(&self, bold: bool) -> Option<&Font> {
+        if bold {
+            self.bold.as_ref().or(self.regular.as_ref())
+        } else {
+            self.regular.as_ref().or(self.bold.as_ref())
+        }
+    }
+}
+
+fn load_first_font(paths: &[&str]) -> Option<Font> {
+    for p in paths {
+        if Path::new(p).exists() {
+            if let Ok(bytes) = fs::read(p) {
+                if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+                    return Some(font);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CropBox {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl CropBox {
+    pub fn map_point(&self, nx: f32, ny: f32, orig_w: u32, orig_h: u32) -> (f32, f32) {
+        let px = nx * orig_w as f32;
+        let py = ny * orig_h as f32;
+        let cx = ((px - self.x as f32) / self.w.max(1) as f32).clamp(0.0, 1.0);
+        let cy = ((py - self.y as f32) / self.h.max(1) as f32).clamp(0.0, 1.0);
+        (cx, cy)
+    }
+
+    pub fn map_rect(&self, r: NormRect, orig_w: u32, orig_h: u32) -> Option<NormRect> {
+        let x0 = (r.x * orig_w as f32 - self.x as f32) / self.w.max(1) as f32;
+        let y0 = (r.y * orig_h as f32 - self.y as f32) / self.h.max(1) as f32;
+        let x1 = ((r.x + r.w) * orig_w as f32 - self.x as f32) / self.w.max(1) as f32;
+        let y1 = ((r.y + r.h) * orig_h as f32 - self.y as f32) / self.h.max(1) as f32;
+
+        let cx0 = x0.clamp(0.0, 1.0);
+        let cy0 = y0.clamp(0.0, 1.0);
+        let cx1 = x1.clamp(0.0, 1.0);
+        let cy1 = y1.clamp(0.0, 1.0);
+        let cw = cx1 - cx0;
+        let ch = cy1 - cy0;
+        if cw < 0.004 || ch < 0.004 {
+            return None;
+        }
+        Some(NormRect {
+            x: cx0,
+            y: cy0,
+            w: cw,
+            h: ch,
+        })
+    }
+}
+
+pub fn compute_crop_box(step: &Step, img_w: u32, img_h: u32) -> CropBox {
+    let full = CropBox {
+        x: 0,
+        y: 0,
+        w: img_w.max(1),
+        h: img_h.max(1),
+    };
+
+    match step.crop_mode {
+        CropMode::FullScreen => full,
+        CropMode::ActiveWindow => {
+            if let Some(wr) = step.ui_info.window_rect {
+                let x = (wr.x * img_w as f32).round().max(0.0) as u32;
+                let y = (wr.y * img_h as f32).round().max(0.0) as u32;
+                let w = ((wr.w * img_w as f32).round() as u32)
+                    .max(120)
+                    .min(img_w.saturating_sub(x));
+                let h = ((wr.h * img_h as f32).round() as u32)
+                    .max(90)
+                    .min(img_h.saturating_sub(y));
+                if w >= 120 && h >= 90 {
+                    return CropBox { x, y, w, h };
+                }
+            }
+            full
+        }
+        CropMode::SmartZoom => {
+            let zoom = step.zoom_level.clamp(1.0, 3.5);
+            if zoom <= 1.02 {
+                return full;
+            }
+            let (cx, cy) = step
+                .click_pos
+                .or_else(|| step.ui_info.element_rect.map(|r| r.center()))
+                .unwrap_or((0.5, 0.5));
+            let cw = ((img_w as f32 / zoom).round() as u32).clamp(240.min(img_w), img_w);
+            let ch = ((img_h as f32 / zoom).round() as u32).clamp(160.min(img_h), img_h);
+
+            let center_x = (cx * img_w as f32).round() as i32;
+            let center_y = (cy * img_h as f32).round() as i32;
+            let max_x = (img_w - cw) as i32;
+            let max_y = (img_h - ch) as i32;
+            let x = (center_x - (cw as i32) / 2).clamp(0, max_x) as u32;
+            let y = (center_y - (ch as i32) / 2).clamp(0, max_y) as u32;
+            CropBox { x, y, w: cw, h: ch }
+        }
+    }
+}
+
+pub struct RenderedStepImage {
+    pub image: RgbaImage,
+    pub click_pos: Option<(f32, f32)>,
+    pub element_rect: Option<NormRect>,
+}
+
+/// Applies genuine privacy blur, crops according to CropMode/SmartZoom,
+/// and optionally renders click indicator + element highlight + step number badge.
+pub fn render_step_image(
+    source: &RgbaImage,
+    step: &Step,
+    step_number: usize,
+    branding: &BrandingConfig,
+    fonts: &FontSet,
+    include_annotations: bool,
+) -> RenderedStepImage {
+    let orig_w = source.width();
+    let orig_h = source.height();
+
+    // 1. Apply genuine destructive privacy blur rects onto a copy before cropping
+    let mut blurred = source.clone();
+    for br in &step.blur_rects {
+        let bx = (br.x * orig_w as f32).round() as u32;
+        let by = (br.y * orig_h as f32).round() as u32;
+        let bw = (br.w * orig_w as f32).round() as u32;
+        let bh = (br.h * orig_h as f32).round() as u32;
+        apply_privacy_blur(&mut blurred, bx, by, bw, bh);
+    }
+
+    // 2. Crop according to SmartZoom / ActiveWindow / FullScreen
+    let crop = compute_crop_box(step, orig_w, orig_h);
+    let mut out = if crop.x == 0 && crop.y == 0 && crop.w == orig_w && crop.h == orig_h {
+        blurred
+    } else {
+        imageops::crop_imm(&blurred, crop.x, crop.y, crop.w, crop.h).to_image()
+    };
+
+    // 3. Map click_pos and element_rect into the cropped image coordinate system
+    let mapped_click = step
+        .click_pos
+        .map(|(nx, ny)| crop.map_point(nx, ny, orig_w, orig_h));
+    let mapped_elem = step
+        .ui_info
+        .element_rect
+        .and_then(|r| crop.map_rect(r, orig_w, orig_h));
+
+    // 4. Draw visual annotations if requested
+    if include_annotations {
+        draw_step_annotations(
+            &mut out,
+            step,
+            step_number,
+            mapped_click,
+            mapped_elem,
+            branding,
+            fonts,
+            1.0,
+        );
+    }
+
+    RenderedStepImage {
+        image: out,
+        click_pos: mapped_click,
+        element_rect: mapped_elem,
+    }
+}
+
+/// Renders click indicator, highlight box, and step badge onto an image.
+/// `ripple_phase` in `0.0..=1.0` can be animated during MP4 generation!
+pub fn draw_step_annotations(
+    img: &mut RgbaImage,
+    step: &Step,
+    step_number: usize,
+    mapped_click: Option<(f32, f32)>,
+    mapped_elem: Option<NormRect>,
+    branding: &BrandingConfig,
+    fonts: &FontSet,
+    ripple_phase: f32,
+) {
+    let w = img.width() as f32;
+    let h = img.height() as f32;
+    let scale = (w.min(h) / 720.0).clamp(0.65, 2.2);
+    let [ar, ag, ab] = branding.accent_color;
+
+    // Element highlight rectangle
+    if step.show_element_highlight {
+        if let Some(er) = mapped_elem {
+            let pad = (4.0 * scale).round() as i32;
+            let rx = (er.x * w).round() as i32 - pad;
+            let ry = (er.y * h).round() as i32 - pad;
+            let rw = (er.w * w).round() as i32 + pad * 2;
+            let rh = (er.h * h).round() as i32 + pad * 2;
+
+            draw_filled_rect(img, rx, ry, rw, rh, Rgba([ar, ag, ab, 32]));
+            let border = (3.0 * scale).round().max(2.0) as i32;
+            draw_rect_outline(img, rx, ry, rw, rh, border, Rgba([ar, ag, ab, 235]));
+        }
+    }
+
+    // Click indicator + step number badge
+    if step.show_click_indicator {
+        if let Some((cx_n, cy_n)) = mapped_click {
+            let cx = cx_n * w;
+            let cy = cy_n * h;
+
+            match branding.indicator_style {
+                IndicatorStyle::CircleAndBadge => {
+                    // Expanding soft ripple ring
+                    let ripple_r = (22.0 + 26.0 * ripple_phase) * scale;
+                    let ripple_alpha = ((1.0 - ripple_phase * 0.55) * 120.0).clamp(25.0, 140.0) as u8;
+                    draw_ring_aa(img, cx, cy, ripple_r, 3.0 * scale, Rgba([ar, ag, ab, ripple_alpha]));
+
+                    // Translucent inner spotlight
+                    draw_filled_circle_aa(img, cx, cy, 22.0 * scale, Rgba([ar, ag, ab, 65]));
+                    // Crisp white outer ring + accent ring
+                    draw_ring_aa(img, cx, cy, 22.0 * scale, 5.0 * scale, Rgba([255, 255, 255, 240]));
+                    draw_ring_aa(img, cx, cy, 20.0 * scale, 3.2 * scale, Rgba([ar, ag, ab, 255]));
+                    // Center dot
+                    draw_filled_circle_aa(img, cx, cy, 5.0 * scale, Rgba([ar, ag, ab, 255]));
+                }
+                IndicatorStyle::HighlightBox => {
+                    let ring_r = (16.0 + 18.0 * ripple_phase) * scale;
+                    draw_ring_aa(img, cx, cy, ring_r, 3.5 * scale, Rgba([ar, ag, ab, 210]));
+                    draw_filled_circle_aa(img, cx, cy, 6.0 * scale, Rgba([255, 255, 255, 245]));
+                    draw_filled_circle_aa(img, cx, cy, 4.0 * scale, Rgba([ar, ag, ab, 255]));
+                }
+                IndicatorStyle::TargetRing => {
+                    let outer = (28.0 + 10.0 * ripple_phase) * scale;
+                    draw_ring_aa(img, cx, cy, outer, 3.0 * scale, Rgba([ar, ag, ab, 180]));
+                    draw_ring_aa(img, cx, cy, 15.0 * scale, 3.5 * scale, Rgba([255, 255, 255, 245]));
+                    draw_ring_aa(img, cx, cy, 14.0 * scale, 2.5 * scale, Rgba([ar, ag, ab, 255]));
+                    // Crosshair ticks
+                    let len = (10.0 * scale) as i32;
+                    let off = (18.0 * scale) as i32;
+                    let thick = (2.5 * scale).max(2.0) as i32;
+                    let icx = cx.round() as i32;
+                    let icy = cy.round() as i32;
+                    draw_filled_rect(img, icx - off - len, icy - thick / 2, len, thick, Rgba([ar, ag, ab, 240]));
+                    draw_filled_rect(img, icx + off, icy - thick / 2, len, thick, Rgba([ar, ag, ab, 240]));
+                    draw_filled_rect(img, icx - thick / 2, icy - off - len, thick, len, Rgba([ar, ag, ab, 240]));
+                    draw_filled_rect(img, icx - thick / 2, icy + off, thick, len, Rgba([ar, ag, ab, 240]));
+                }
+            }
+
+            if branding.show_step_numbers && step_number > 0 {
+                let badge_r = 16.0 * scale;
+                let margin = badge_r + 6.0 * scale;
+                // Place badge neatly near click circle, ALWAYS clamped inside the frame
+                let bx = (if cx + 36.0 * scale < w - margin {
+                    cx + 26.0 * scale
+                } else {
+                    cx - 26.0 * scale
+                })
+                .clamp(margin, (w - margin).max(margin));
+                let by = (if cy - 34.0 * scale > margin {
+                    cy - 24.0 * scale
+                } else {
+                    cy + 26.0 * scale
+                })
+                .clamp(margin, (h - margin).max(margin));
+
+                // Drop shadow
+                draw_filled_circle_aa(img, bx + 1.5 * scale, by + 2.5 * scale, badge_r + 2.0 * scale, Rgba([15, 23, 42, 90]));
+                // White ring + accent badge
+                draw_filled_circle_aa(img, bx, by, badge_r + 2.5 * scale, Rgba([255, 255, 255, 255]));
+                draw_filled_circle_aa(img, bx, by, badge_r, Rgba([ar, ag, ab, 255]));
+
+                let num_txt = step_number.to_string();
+                let font_px = if step_number >= 10 {
+                    15.5 * scale
+                } else {
+                    18.0 * scale
+                };
+                let tw = measure_text_width(fonts, true, font_px, &num_txt);
+                let tx = (bx - tw * 0.5).round() as i32;
+                let ty = (by - font_px * 0.54).round() as i32;
+                draw_text_rgba(
+                    img,
+                    fonts,
+                    true,
+                    font_px,
+                    tx,
+                    ty,
+                    &num_txt,
+                    Rgba([255, 255, 255, 255]),
+                );
+            }
+        }
+    }
+}
+
+/// Genuine irreversible privacy pixelation + box blur on a rectangular region.
+pub fn apply_privacy_blur(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32) {
+    let img_w = img.width();
+    let img_h = img.height();
+    let x0 = x.min(img_w);
+    let y0 = y.min(img_h);
+    let x1 = x.saturating_add(w).min(img_w);
+    let y1 = y.saturating_add(h).min(img_h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let block = ((x1 - x0).min(y1 - y0) / 3).clamp(8, 18);
+
+    // Mosaic pixelation destroys fine text strokes completely
+    let mut by = y0;
+    while by < y1 {
+        let bh = (y1 - by).min(block);
+        let mut bx = x0;
+        while bx < x1 {
+            let bw = (x1 - bx).min(block);
+            let mut r_sum = 0u64;
+            let mut g_sum = 0u64;
+            let mut b_sum = 0u64;
+            let mut count = 0u64;
+            for py in by..by + bh {
+                for px in bx..bx + bw {
+                    let p = img.get_pixel(px, py);
+                    r_sum += p[0] as u64;
+                    g_sum += p[1] as u64;
+                    b_sum += p[2] as u64;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let avg = Rgba([
+                    (r_sum / count) as u8,
+                    (g_sum / count) as u8,
+                    (b_sum / count) as u8,
+                    255,
+                ]);
+                for py in by..by + bh {
+                    for px in bx..bx + bw {
+                        img.put_pixel(px, py, avg);
+                    }
+                }
+            }
+            bx += block;
+        }
+        by += block;
+    }
+}
+
+#[inline]
+pub fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, src: Rgba<u8>) {
+    if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 {
+        return;
+    }
+    let a = src[3] as u32;
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        img.put_pixel(x as u32, y as u32, src);
+        return;
+    }
+    let dst = img.get_pixel(x as u32, y as u32);
+    let inv = 255 - a;
+    let r = ((src[0] as u32 * a + dst[0] as u32 * inv) / 255) as u8;
+    let g = ((src[1] as u32 * a + dst[1] as u32 * inv) / 255) as u8;
+    let b = ((src[2] as u32 * a + dst[2] as u32 * inv) / 255) as u8;
+    img.put_pixel(x as u32, y as u32, Rgba([r, g, b, 255]));
+}
+
+pub fn draw_filled_rect(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, color: Rgba<u8>) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(img.width() as i32);
+    let y1 = (y + h).min(img.height() as i32);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            blend_pixel(img, px, py, color);
+        }
+    }
+}
+
+pub fn draw_rect_outline(
+    img: &mut RgbaImage,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    thickness: i32,
+    color: Rgba<u8>,
+) {
+    let t = thickness.max(1);
+    draw_filled_rect(img, x, y, w, t, color);
+    draw_filled_rect(img, x, y + h - t, w, t, color);
+    draw_filled_rect(img, x, y + t, t, (h - 2 * t).max(0), color);
+    draw_filled_rect(img, x + w - t, y + t, t, (h - 2 * t).max(0), color);
+}
+
+pub fn draw_filled_circle_aa(img: &mut RgbaImage, cx: f32, cy: f32, radius: f32, color: Rgba<u8>) {
+    let min_x = (cx - radius - 1.5).floor() as i32;
+    let max_x = (cx + radius + 1.5).ceil() as i32;
+    let min_y = (cy - radius - 1.5).floor() as i32;
+    let max_y = (cy + radius + 1.5).ceil() as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let dx = px as f32 + 0.5 - cx;
+            let dy = py as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let a = ((color[3] as f32) * cov).round() as u8;
+                blend_pixel(img, px, py, Rgba([color[0], color[1], color[2], a]));
+            }
+        }
+    }
+}
+
+pub fn draw_ring_aa(
+    img: &mut RgbaImage,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    thickness: f32,
+    color: Rgba<u8>,
+) {
+    let half = thickness * 0.5;
+    let outer = radius + half;
+    let min_x = (cx - outer - 1.5).floor() as i32;
+    let max_x = (cx + outer + 1.5).ceil() as i32;
+    let min_y = (cy - outer - 1.5).floor() as i32;
+    let max_y = (cy + outer + 1.5).ceil() as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let dx = px as f32 + 0.5 - cx;
+            let dy = py as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let d = (dist - radius).abs();
+            let cov = (half + 0.6 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let a = ((color[3] as f32) * cov).round() as u8;
+                blend_pixel(img, px, py, Rgba([color[0], color[1], color[2], a]));
+            }
+        }
+    }
+}
+
+pub fn measure_text_width(fonts: &FontSet, bold: bool, size: f32, text: &str) -> f32 {
+    let Some(font) = fonts.pick(bold) else {
+        return text.chars().count() as f32 * size * 0.55;
+    };
+    let mut width = 0.0f32;
+    for ch in text.chars() {
+        let metrics = font.metrics(ch, size);
+        width += metrics.advance_width;
+    }
+    width
+}
+
+pub fn draw_text_rgba(
+    img: &mut RgbaImage,
+    fonts: &FontSet,
+    bold: bool,
+    size: f32,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: Rgba<u8>,
+) {
+    let Some(font) = fonts.pick(bold) else {
+        return;
+    };
+    let ascent = font
+        .horizontal_line_metrics(size)
+        .map(|m| m.ascent)
+        .unwrap_or(size * 0.8);
+    let baseline = y as f32 + ascent;
+    let mut cursor_x = x as f32;
+
+    for ch in text.chars() {
+        let (metrics, bitmap) = font.rasterize(ch, size);
+        let gx0 = (cursor_x + metrics.xmin as f32).round() as i32;
+        let gy0 = (baseline - metrics.ymin as f32 - metrics.height as f32).round() as i32;
+
+        for gy in 0..metrics.height {
+            for gx in 0..metrics.width {
+                let cov = bitmap[gy * metrics.width + gx];
+                if cov > 0 {
+                    let a = ((color[3] as u32 * cov as u32) / 255) as u8;
+                    blend_pixel(
+                        img,
+                        gx0 + gx as i32,
+                        gy0 + gy as i32,
+                        Rgba([color[0], color[1], color[2], a]),
+                    );
+                }
+            }
+        }
+        cursor_x += metrics.advance_width;
+    }
+}
+
+pub fn wrap_text_lines(fonts: &FontSet, bold: bool, size: f32, text: &str, max_width: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        let mut current = String::new();
+        for word in para.split_whitespace() {
+            let candidate = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            if measure_text_width(fonts, bold, size, &candidate) <= max_width || current.is_empty()
+            {
+                current = candidate;
+            } else {
+                lines.push(current);
+                current = word.to_string();
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+pub fn draw_wrapped_text_rgba(
+    img: &mut RgbaImage,
+    fonts: &FontSet,
+    bold: bool,
+    size: f32,
+    x: i32,
+    y: i32,
+    max_width: f32,
+    max_lines: usize,
+    text: &str,
+    color: Rgba<u8>,
+) -> i32 {
+    let lines = wrap_text_lines(fonts, bold, size, text, max_width);
+    let line_h = (size * 1.32).round() as i32;
+    let mut cy = y;
+    for (i, line) in lines.iter().take(max_lines).enumerate() {
+        let mut to_draw = line.clone();
+        if i + 1 == max_lines && lines.len() > max_lines {
+            to_draw.push('…');
+        }
+        draw_text_rgba(img, fonts, bold, size, x, cy, &to_draw, color);
+        cy += line_h;
+    }
+    cy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CropMode, NormRect, Step};
+
+    #[test]
+    fn smart_zoom_keeps_click_inside_crop_and_maps_back() {
+        let mut step = Step::new_manual("Test", "Desc");
+        step.crop_mode = CropMode::SmartZoom;
+        step.zoom_level = 2.0;
+        step.click_pos = Some((0.85, 0.2));
+
+        let crop = compute_crop_box(&step, 1920, 1080);
+        assert_eq!(crop.w, 960);
+        assert_eq!(crop.h, 540);
+        assert!(crop.x + crop.w <= 1920);
+        assert!(crop.y + crop.h <= 1080);
+
+        let (mx, my) = crop.map_point(0.85, 0.2, 1920, 1080);
+        assert!(mx > 0.1 && mx < 0.99);
+        assert!(my > 0.1 && my < 0.99);
+    }
+
+    #[test]
+    fn privacy_blur_alters_distinct_pixels() {
+        let mut img = RgbaImage::from_pixel(100, 100, Rgba([255, 255, 255, 255]));
+        // Draw sharp black stripe inside target region
+        for y in 20..40 {
+            for x in 20..60 {
+                if (x + y) % 2 == 0 {
+                    img.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+                }
+            }
+        }
+        apply_privacy_blur(&mut img, 20, 20, 40, 20);
+        // After mosaic averaging, checkerboard black/white pixels become grey (~127)
+        let mid = img.get_pixel(30, 30);
+        assert!(mid[0] > 80 && mid[0] < 180, "expected blurred grey, got {:?}", mid);
+    }
+
+    #[test]
+    fn norm_rect_clamps_safely() {
+        let r = NormRect::from_pixels(-50, 10, 200, 100, 1000, 500).unwrap();
+        assert_eq!(r.x, 0.0);
+        assert!((r.w - 0.15).abs() < 0.01);
+    }
+}
+

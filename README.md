@@ -1,0 +1,54 @@
+# Guideslide (v0.3.0)
+
+**Lokale, supersnelle Windows handleiding-studio in Rust + native WebView2 UI.**
+
+Maak strakke, stapsgewijze handleidingen door op **Opnemen** te klikken en je normale stappen uit te voeren in elke Windows-app (browser, Excel, ERP, desktop-software). Guideslide legt kliks, typen en sneltoetsen automatisch vast met **Windows UI Automation**, slaat al je handleidingen op in een ingebouwde **Bibliotheek**, en exporteert volledig lokaal naar **Word (.docx)**, **PDF**, **bewerkbare PowerPoint (.pptx)**, **1080p/1440p H.264 MP4** en **Web Handleiding (.html)**.
+
+---
+
+## Belangrijkste functies
+
+- **Craft-geïnspireerde Studio UI (Lichte modus als standaard + Donkere modus)**: Warme papier-en-inkt uitstraling (`#F3F1EC` canvas, witte documentkaarten, heldere hiërarchie zonder drukke gradiënten of AI-effecten), directe **Licht / Donker** schakelaar in de bovenbalk, drag-and-drop stappenlijst met miniatuur-thumbnails, 60fps interactief canvas (klikpunt verplaatsen & privacy blur tekenen) en **Alles wissen** met bevestiging.
+- **Zwevende Mini-Opnamebalk (Frameless Pill)**: Verandert tijdens het opnemen in een compact, versleepbaar *always-on-top* opnamebalkje boven de taakbalk (negeert kliks op zichzelf via `GA_ROOT` PID-detectie).
+- **Ingebouwde Handleidingen Bibliotheek**: Alle handleidingen worden automatisch lokaal opgeslagen in `Documenten\Guideslide-Projecten\`, inclusief zoekfunctie, cover-previews, dupliceren en verwijderen.
+- **All-in-One Lokale AI**:
+  - **1-Klik Ingebouwde Lokale AI**: Haalt eenmalig `llama-server` (Windows x64) + **Qwen 2.5 0.5B (~398 MB)** of **Qwen 2.5 1.5B (~986 MB)** binnen zonder Ollama of API key.
+  - **Snel opschonen (0 MB offline)** werkt direct zonder download.
+  - Ondersteunt ook eigen **Ollama**, **Google Gemini API** (inclusief Vision per stap) en **OpenAI-compatibele API's**.
+- **Huisstijl & Sjabloon Importeren**:
+  - Importeer direct vanuit een bestaand **Word (.docx)**, **PowerPoint (.pptx)**, **PDF (.pdf)** of **logo (.png/.jpg)**.
+  - Haalt automatisch je **accentkleur, lettertype en bedrijfslogo** op.
+  - Bij het importeren van een **Word-sjabloon (.docx)** injecteert Guideslide bij Word-export jouw volledige handleiding rechtstreeks in dat sjabloon — met 100% behoud van jouw eigen koptekst, voettekst, marges en briefpapier.
+- **5 Lokale Exports met Kwaliteitskeuze (geen Office of FFmpeg nodig)**:
+  1. **Word Document (`.docx`)** — Bewerkbaar Word-document (standaard of direct in jouw eigen `.docx` sjabloon).
+  2. **PDF (`.pdf`)** — Strakke A4-handleiding met voorblad, geïmporteerd bedrijfslogo, tip-blokken en paginanummers.
+  3. **PowerPoint (`.pptx`)** — ECMA-376 spec-compliant 16:9 presentatie met bewerkbare vormen voor klik-cirkels, knop-kaders en tekstvakken.
+  4. **MP4 Video (`.mp4`)** — Native Windows Media Foundation H.264 walkthrough met keuze uit **720p HD**, **1080p Full HD (10 Mbps)**, **1080p Ultra 60fps (16 Mbps)** en **1440p 2K Haarscherp (20 Mbps)**.
+  5. **Web Handleiding (`.html`)** — Zelfstandig deelbaar bestand met Slide-weergave, Alle-stappen overzicht, licht/donker thema en Print-modus.
+
+---
+
+## Direct gebruiken (Windows x64 Release)
+
+Download de nieuwste `Guideslide-v0.3.0-windows-x64.zip` onder **Releases**, pak beide bestanden (`guideslide.exe` en `WebView2Loader.dll`) uit in dezelfde map en start `guideslide.exe`.
+
+> Vereist Windows 10/11 (x64) met Microsoft Edge WebView2 Runtime (standaard aanwezig op Windows 11 en up-to-date Windows 10).
+
+---
+
+## Zelf bouwen vanuit broncode
+
+Vereist Rust (`stable-x86_64-pc-windows-gnullvm` + LLVM-MinGW, of MSVC toolchain).
+
+```powershell
+# Start de geoptimaliseerde Windows-app
+.\start-guideslide.ps1
+
+# Of rechtstreeks bouwen (build.rs kopieert WebView2Loader.dll automatisch mee)
+cargo build --release
+# Output: target\release\guideslide.exe + target\release\WebView2Loader.dll
+
+# Alle unit tests + end-to-end export self-test (PDF, DOCX, PPTX, MP4 1080p, HTML)
+cargo test
+.\target\release\guideslide.exe --test-exports .\voorbeeld-exports
+```

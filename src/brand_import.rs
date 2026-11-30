@@ -1,0 +1,475 @@
+use crate::model::BrandingConfig;
+use image::GenericImageView;
+use serde::Serialize;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BrandImportResult {
+    pub summary: String,
+    pub accent_color: Option<[u8; 3]>,
+    pub font_name: Option<String>,
+    pub logo_imported: bool,
+    pub docx_template_attached: bool,
+    pub source_name: String,
+}
+
+pub fn brand_assets_dir() -> PathBuf {
+    let dir = directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
+        .map(|d| d.data_local_dir().join("brand"))
+        .unwrap_or_else(|| PathBuf::from("brand"));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// Imports company brand identity (accent color, font, logo, and for .docx the full letterhead template!)
+/// directly from an existing Word (.docx), PowerPoint (.pptx), PDF (.pdf), or Logo image (.png/.jpg).
+pub fn import_brand_from_file(
+    source_path: &Path,
+    branding: &mut BrandingConfig,
+) -> Result<BrandImportResult, String> {
+    if !source_path.exists() {
+        return Err("Het gekozen bestand bestaat niet.".to_string());
+    }
+    let ext = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let source_name = source_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("huisstijl")
+        .to_string();
+
+    let assets_dir = brand_assets_dir();
+
+    match ext.as_str() {
+        "docx" => import_from_docx(source_path, &source_name, &assets_dir, branding),
+        "pptx" => import_from_pptx(source_path, &source_name, &assets_dir, branding),
+        "pdf" => import_from_pdf(source_path, &source_name, &assets_dir, branding),
+        "png" | "jpg" | "jpeg" => import_from_logo_image(source_path, &source_name, &assets_dir, branding),
+        other => Err(format!(
+            "Bestandstype '.{other}' wordt niet ondersteund. Kies een .docx, .pptx, .pdf of logo (.png/.jpg)."
+        )),
+    }
+}
+
+pub fn clear_imported_brand(branding: &mut BrandingConfig) {
+    branding.logo_path = None;
+    branding.docx_template_path = None;
+    branding.template_source_name = None;
+    branding.font_name = "Segoe UI".to_string();
+}
+
+fn import_from_docx(
+    source_path: &Path,
+    source_name: &str,
+    assets_dir: &Path,
+    branding: &mut BrandingConfig,
+) -> Result<BrandImportResult, String> {
+    let file = File::open(source_path).map_err(|e| format!("Kon Word-bestand niet openen: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Ongeldig .docx bestand: {e}"))?;
+
+    // Copy the full .docx template so Word exports inject content directly into the user's real letterhead!
+    let template_dest = assets_dir.join("template.docx");
+    fs::copy(source_path, &template_dest)
+        .map_err(|e| format!("Kon Word-sjabloon niet opslaan: {e}"))?;
+    branding.docx_template_path = Some(template_dest.to_string_lossy().to_string());
+    branding.template_source_name = Some(source_name.to_string());
+
+    let mut found_color: Option<[u8; 3]> = None;
+    let mut found_font: Option<String> = None;
+    let mut found_logo = false;
+
+    // 1. Extract theme accent1 + majorFont from word/theme/theme1.xml
+    if let Ok(mut entry) = archive.by_name("word/theme/theme1.xml") {
+        let mut xml = String::new();
+        if entry.read_to_string(&mut xml).is_ok() {
+            found_color = extract_ooxml_accent_color(&xml);
+            found_font = extract_ooxml_major_font(&xml);
+        }
+    }
+
+    // Fallback: check word/styles.xml for Heading1 color if theme had none
+    if found_color.is_none() {
+        if let Ok(mut entry) = archive.by_name("word/styles.xml") {
+            let mut xml = String::new();
+            if entry.read_to_string(&mut xml).is_ok() {
+                found_color = extract_first_hex_attr(&xml, "w:val=\"");
+            }
+        }
+    }
+
+    // 2. Extract company logo from word/media/ (preferring images referenced in header*.xml.rels)
+    if let Some(logo_bytes) = extract_best_zip_logo(&mut archive, "word/media/") {
+        if let Ok(img) = image::load_from_memory(&logo_bytes) {
+            let logo_dest = assets_dir.join("logo.png");
+            if img.save(&logo_dest).is_ok() {
+                branding.logo_path = Some(logo_dest.to_string_lossy().to_string());
+                found_logo = true;
+                if found_color.is_none() {
+                    found_color = dominant_brand_color_from_image(&img);
+                }
+            }
+        }
+    }
+
+    if let Some(c) = found_color {
+        branding.accent_color = c;
+    }
+    if let Some(ref f) = found_font {
+        branding.font_name = f.clone();
+    }
+
+    let mut parts = vec!["Word-sjabloon (koptekst, voettekst & stijlen) gekoppeld".to_string()];
+    if let Some([r, g, b]) = found_color {
+        parts.push(format!("accentkleur #{r:02X}{g:02X}{b:02X}"));
+    }
+    if let Some(ref f) = found_font {
+        parts.push(format!("lettertype '{f}'"));
+    }
+    if found_logo {
+        parts.push("bedrijfslogo overgenomen".to_string());
+    }
+
+    Ok(BrandImportResult {
+        summary: format!("Uit '{source_name}': {}.", parts.join(", ")),
+        accent_color: found_color,
+        font_name: found_font,
+        logo_imported: found_logo,
+        docx_template_attached: true,
+        source_name: source_name.to_string(),
+    })
+}
+
+fn import_from_pptx(
+    source_path: &Path,
+    source_name: &str,
+    assets_dir: &Path,
+    branding: &mut BrandingConfig,
+) -> Result<BrandImportResult, String> {
+    let file = File::open(source_path).map_err(|e| format!("Kon PowerPoint niet openen: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Ongeldig .pptx bestand: {e}"))?;
+
+    let mut found_color: Option<[u8; 3]> = None;
+    let mut found_font: Option<String> = None;
+    let mut found_logo = false;
+
+    if let Ok(mut entry) = archive.by_name("ppt/theme/theme1.xml") {
+        let mut xml = String::new();
+        if entry.read_to_string(&mut xml).is_ok() {
+            found_color = extract_ooxml_accent_color(&xml);
+            found_font = extract_ooxml_major_font(&xml);
+        }
+    }
+
+    if let Some(logo_bytes) = extract_best_zip_logo(&mut archive, "ppt/media/") {
+        if let Ok(img) = image::load_from_memory(&logo_bytes) {
+            let logo_dest = assets_dir.join("logo.png");
+            if img.save(&logo_dest).is_ok() {
+                branding.logo_path = Some(logo_dest.to_string_lossy().to_string());
+                found_logo = true;
+                if found_color.is_none() {
+                    found_color = dominant_brand_color_from_image(&img);
+                }
+            }
+        }
+    }
+
+    if let Some(c) = found_color {
+        branding.accent_color = c;
+    }
+    if let Some(ref f) = found_font {
+        branding.font_name = f.clone();
+    }
+    branding.template_source_name = Some(source_name.to_string());
+
+    let mut parts = Vec::new();
+    if let Some([r, g, b]) = found_color {
+        parts.push(format!("accentkleur #{r:02X}{g:02X}{b:02X}"));
+    }
+    if let Some(ref f) = found_font {
+        parts.push(format!("lettertype '{f}'"));
+    }
+    if found_logo {
+        parts.push("bedrijfslogo overgenomen".to_string());
+    }
+    if parts.is_empty() {
+        parts.push("PowerPoint-thema ingelezen".to_string());
+    }
+
+    Ok(BrandImportResult {
+        summary: format!("Uit '{source_name}': {}.", parts.join(", ")),
+        accent_color: found_color,
+        font_name: found_font,
+        logo_imported: found_logo,
+        docx_template_attached: branding.docx_template_path.is_some(),
+        source_name: source_name.to_string(),
+    })
+}
+
+fn import_from_pdf(
+    source_path: &Path,
+    source_name: &str,
+    assets_dir: &Path,
+    branding: &mut BrandingConfig,
+) -> Result<BrandImportResult, String> {
+    let bytes = fs::read(source_path).map_err(|e| format!("Kon PDF niet lezen: {e}"))?;
+    if !bytes.starts_with(b"%PDF") {
+        return Err("Dit bestand is geen geldig PDF-document.".to_string());
+    }
+
+    let mut found_color = extract_pdf_brand_color(&bytes);
+    let mut found_logo = false;
+
+    // Scan for embedded JPEG images (SOI 0xFF 0xD8 0xFF .. EOI 0xFF 0xD9) to pick out a crisp logo
+    if let Some(logo_img) = extract_best_pdf_jpeg_logo(&bytes) {
+        let logo_dest = assets_dir.join("logo.png");
+        if logo_img.save(&logo_dest).is_ok() {
+            branding.logo_path = Some(logo_dest.to_string_lossy().to_string());
+            found_logo = true;
+            if found_color.is_none() {
+                found_color = dominant_brand_color_from_image(&logo_img);
+            }
+        }
+    }
+
+    if let Some(c) = found_color {
+        branding.accent_color = c;
+    }
+    branding.template_source_name = Some(source_name.to_string());
+
+    let mut parts = Vec::new();
+    if let Some([r, g, b]) = found_color {
+        parts.push(format!("merkkleur #{r:02X}{g:02X}{b:02X}"));
+    }
+    if found_logo {
+        parts.push("logo uit PDF overgenomen".to_string());
+    }
+    if parts.is_empty() {
+        parts.push("PDF geanalyseerd (je kunt de accentkleur en het logo ook handmatig finetunen)".to_string());
+    }
+
+    Ok(BrandImportResult {
+        summary: format!("Uit '{source_name}': {}.", parts.join(", ")),
+        accent_color: found_color,
+        font_name: None,
+        logo_imported: found_logo,
+        docx_template_attached: branding.docx_template_path.is_some(),
+        source_name: source_name.to_string(),
+    })
+}
+
+fn import_from_logo_image(
+    source_path: &Path,
+    source_name: &str,
+    assets_dir: &Path,
+    branding: &mut BrandingConfig,
+) -> Result<BrandImportResult, String> {
+    let img = image::open(source_path).map_err(|e| format!("Kon logo niet openen: {e}"))?;
+    let logo_dest = assets_dir.join("logo.png");
+    img.save(&logo_dest)
+        .map_err(|e| format!("Kon logo niet opslaan: {e}"))?;
+    branding.logo_path = Some(logo_dest.to_string_lossy().to_string());
+    branding.template_source_name = Some(source_name.to_string());
+
+    let found_color = dominant_brand_color_from_image(&img);
+    if let Some(c) = found_color {
+        branding.accent_color = c;
+    }
+
+    let summary = match found_color {
+        Some([r, g, b]) => format!(
+            "Logo '{source_name}' geïmporteerd en passende accentkleur #{r:02X}{g:02X}{b:02X} ingesteld!"
+        ),
+        None => format!("Logo '{source_name}' geïmporteerd!"),
+    };
+
+    Ok(BrandImportResult {
+        summary,
+        accent_color: found_color,
+        font_name: None,
+        logo_imported: true,
+        docx_template_attached: branding.docx_template_path.is_some(),
+        source_name: source_name.to_string(),
+    })
+}
+
+fn extract_ooxml_accent_color(xml: &str) -> Option<[u8; 3]> {
+    if let Some(pos) = xml.find("<a:accent1>") {
+        let slice = &xml[pos..(pos + 220).min(xml.len())];
+        if let Some(c) = extract_first_hex_attr(slice, "val=\"") {
+            return Some(c);
+        }
+    }
+    extract_first_hex_attr(xml, "srgbClr val=\"")
+}
+
+fn extract_ooxml_major_font(xml: &str) -> Option<String> {
+    let pos = xml.find("<a:majorFont>")?;
+    let slice = &xml[pos..(pos + 280).min(xml.len())];
+    let tp = slice.find("typeface=\"")?;
+    let rest = &slice[tp + 10..];
+    let end = rest.find('"')?;
+    let name = rest[..end].trim();
+    if name.is_empty() || name.starts_with('+') {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn extract_first_hex_attr(xml: &str, marker: &str) -> Option<[u8; 3]> {
+    let mut rest = xml;
+    while let Some(p) = rest.find(marker) {
+        rest = &rest[p + marker.len()..];
+        if rest.len() >= 6 {
+            let cand = &rest[..6];
+            if cand.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    u8::from_str_radix(&cand[0..2], 16),
+                    u8::from_str_radix(&cand[2..4], 16),
+                    u8::from_str_radix(&cand[4..6], 16),
+                ) {
+                    if is_vibrant_brand_color(r, g, b) {
+                        return Some([r, g, b]);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_best_zip_logo(archive: &mut zip::ZipArchive<File>, prefix: &str) -> Option<Vec<u8>> {
+    let mut candidates: Vec<(String, u64)> = Vec::new();
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            let name = entry.name().to_string();
+            let lower = name.to_lowercase();
+            if lower.starts_with(prefix)
+                && (lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg"))
+                && entry.size() > 512
+                && entry.size() < 4_000_000
+            {
+                candidates.push((name, entry.size()));
+            }
+        }
+    }
+    // Prefer smaller/medium logo images first (image1 is usually header logo)
+    candidates.sort_by_key(|(name, _)| name.clone());
+    for (name, _) in candidates {
+        if let Ok(mut entry) = archive.by_name(&name) {
+            let mut buf = Vec::new();
+            if entry.read_to_end(&mut buf).is_ok() {
+                if let Ok(img) = image::load_from_memory(&buf) {
+                    let (w, h) = img.dimensions();
+                    if w >= 24 && h >= 16 {
+                        return Some(buf);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_pdf_brand_color(bytes: &[u8]) -> Option<[u8; 3]> {
+    // Parse plain uncompressed PDF RGB operators `r g b rg` or `r g b RG`
+    let text = String::from_utf8_lossy(bytes);
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut best: Option<([u8; 3], u32)> = None;
+    let mut counts: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+
+    for win in tokens.windows(4) {
+        if win[3] == "rg" || win[3] == "RG" {
+            if let (Ok(rf), Ok(gf), Ok(bf)) = (
+                win[0].parse::<f32>(),
+                win[1].parse::<f32>(),
+                win[2].parse::<f32>(),
+            ) {
+                if (0.0..=1.0).contains(&rf)
+                    && (0.0..=1.0).contains(&gf)
+                    && (0.0..=1.0).contains(&bf)
+                {
+                    let r = (rf * 255.0).round() as u8;
+                    let g = (gf * 255.0).round() as u8;
+                    let b = (bf * 255.0).round() as u8;
+                    if is_vibrant_brand_color(r, g, b) {
+                        let e = counts.entry([r, g, b]).or_insert(0);
+                        *e += 1;
+                        if best.is_none_or(|(_, bc)| *e > bc) {
+                            best = Some(([r, g, b], *e));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+fn extract_best_pdf_jpeg_logo(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
+            // Find matching EOI 0xFF 0xD9 within reasonable 2MB window
+            let limit = (i + 2_000_000).min(bytes.len() - 1);
+            let mut j = i + 3;
+            while j < limit {
+                if bytes[j] == 0xFF && bytes[j + 1] == 0xD9 {
+                    let slice = &bytes[i..=j + 1];
+                    if let Ok(img) = image::load_from_memory(slice) {
+                        let (w, h) = img.dimensions();
+                        // Pick first clean logo-sized or header image
+                        if w >= 40 && h >= 20 && w <= 1600 && h <= 800 {
+                            return Some(img);
+                        }
+                    }
+                    i = j + 2;
+                    break;
+                }
+                j += 1;
+            }
+            if j >= limit {
+                i += 3;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn dominant_brand_color_from_image(img: &image::DynamicImage) -> Option<[u8; 3]> {
+    let small = img.thumbnail(64, 64).to_rgba8();
+    let mut buckets: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+    for px in small.pixels() {
+        if px[3] < 180 {
+            continue;
+        }
+        let (r, g, b) = (px[0], px[1], px[2]);
+        if !is_vibrant_brand_color(r, g, b) {
+            continue;
+        }
+        // Quantize to 16-step buckets to find dominant brand hue
+        let key = [(r / 16) * 16 + 8, (g / 16) * 16 + 8, (b / 16) * 16 + 8];
+        *buckets.entry(key).or_insert(0) += 1;
+    }
+    buckets
+        .into_iter()
+        .max_by_key(|(_, cnt)| *cnt)
+        .map(|(rgb, _)| rgb)
+}
+
+fn is_vibrant_brand_color(r: u8, g: u8, b: u8) -> bool {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let sat = max.saturating_sub(min);
+    // Reject pure white, near-white, pure black, near-black, and neutral greys
+    sat >= 36 && max >= 50 && min <= 220
+}

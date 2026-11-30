@@ -1,0 +1,6 @@
+/target
+/test-exports
+/test-exports-release
+/voorbeeld-exports
+**/*.rs.bk
+*.pdb

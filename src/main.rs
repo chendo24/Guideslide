@@ -1,0 +1,95 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod ai;
+mod brand_import;
+mod capture;
+mod export;
+mod library;
+mod model;
+mod render;
+mod sample;
+mod ui;
+
+use std::path::PathBuf;
+
+fn main() {
+    capture::screen::enable_per_monitor_dpi_awareness();
+
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--test-exports") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("test-exports"));
+        if let Err(e) = run_export_selftest(&out_dir) {
+            eprintln!("SELFTEST FAILED: {e}");
+            std::process::exit(1);
+        }
+        println!("SELFTEST PASSED: all exports verified in {}", out_dir.display());
+        return;
+    }
+
+    if let Err(e) = ui::webview::run_app() {
+        eprintln!("Guideslide kon niet starten: {e}");
+    }
+}
+
+fn run_export_selftest(out_dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let project_dir = out_dir.join("demo-project");
+    let mut project = sample::create_demo_project(&project_dir, model::BrandingConfig::default())?;
+
+    let polished = ai::smart_offline_polish(&project);
+    if polished.steps.len() != project.steps.len() {
+        return Err("Offline polish step count mismatch.".to_string());
+    }
+    for s in &mut project.steps {
+        s.duration_secs = 2.0;
+    }
+
+    let pdf_path = out_dir.join("voorbeeld_handleiding.pdf");
+    export::pdf::export_pdf(&project, &project_dir, &pdf_path, 92)?;
+    let pdf_len = std::fs::metadata(&pdf_path).map_err(|e| e.to_string())?.len();
+    println!("PDF OK: {} ({} bytes)", pdf_path.display(), pdf_len);
+
+    let docx_path = out_dir.join("voorbeeld_handleiding.docx");
+    export::docx::export_docx(&project, &project_dir, &docx_path, 92)?;
+    let docx_len = std::fs::metadata(&docx_path).map_err(|e| e.to_string())?.len();
+    println!("DOCX OK: {} ({} bytes)", docx_path.display(), docx_len);
+
+    let pptx_path = out_dir.join("voorbeeld_handleiding.pptx");
+    export::pptx::export_pptx(&project, &project_dir, &pptx_path)?;
+    let pptx_len = std::fs::metadata(&pptx_path).map_err(|e| e.to_string())?.len();
+    println!("PPTX OK: {} ({} bytes)", pptx_path.display(), pptx_len);
+
+    let html_path = out_dir.join("voorbeeld_handleiding.html");
+    export::html::export_interactive_html(&project, &project_dir, &html_path, 92)?;
+    let html_len = std::fs::metadata(&html_path).map_err(|e| e.to_string())?.len();
+    println!("HTML OK: {} ({} bytes)", html_path.display(), html_len);
+
+    let mp4_path = out_dir.join("voorbeeld_walkthrough_1080p.mp4");
+    export::mp4::export_mp4(
+        &project,
+        &project_dir,
+        &mp4_path,
+        model::Mp4Quality::FullHd1080p,
+        |p, msg| {
+            if (p * 100.0) as u32 % 25 == 0 {
+                println!("MP4 {:.0}%: {}", p * 100.0, msg);
+            }
+        },
+    )?;
+    let mp4_len = std::fs::metadata(&mp4_path).map_err(|e| e.to_string())?.len();
+    println!("MP4 1080p OK: {} ({} bytes)", mp4_path.display(), mp4_len);
+
+    if pdf_len < 10_000
+        || docx_len < 10_000
+        || pptx_len < 10_000
+        || html_len < 10_000
+        || mp4_len < 40_000
+    {
+        return Err("Een of meer exportbestanden zijn onverwacht klein.".to_string());
+    }
+
+    Ok(())
+}

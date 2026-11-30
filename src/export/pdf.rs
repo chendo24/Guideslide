@@ -1,0 +1,555 @@
+use crate::model::Project;
+use crate::render::{render_step_image, FontSet};
+use image::codecs::jpeg::JpegEncoder;
+use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref};
+use std::fs;
+use std::path::Path;
+
+const PAGE_W: f32 = 595.28; // A4 portrait width (pt)
+const PAGE_H: f32 = 841.89; // A4 portrait height (pt)
+const MARGIN: f32 = 42.0;
+
+struct PreparedStepPdf {
+    step_num: usize,
+    title: String,
+    description: String,
+    tip: String,
+    action_label: String,
+    app_name: String,
+    jpeg_bytes: Option<Vec<u8>>,
+    img_w: u32,
+    img_h: u32,
+}
+
+/// Exports a clean, vector-crisp A4 PDF manual with embedded annotated screenshots,
+/// step number badges, Dutch/WinAnsi typography, tip boxes, and page numbering.
+pub fn export_pdf(
+    project: &Project,
+    project_dir: &Path,
+    output_path: &Path,
+    jpeg_quality: u8,
+) -> Result<(), String> {
+    let fonts = FontSet::load();
+    let jq = jpeg_quality.clamp(60, 98);
+
+    // Prepare annotated screenshots as crisp high-quality JPEGs
+    let mut prepared = Vec::with_capacity(project.steps.len());
+    for (idx, step) in project.steps.iter().enumerate() {
+        let mut jpeg_bytes = None;
+        let mut img_w = 0u32;
+        let mut img_h = 0u32;
+
+        if let Some(path) = Project::resolve_screenshot_path(project_dir, step) {
+            if let Ok(dyn_img) = image::open(&path) {
+                let rgba = dyn_img.to_rgba8();
+                let rendered = render_step_image(
+                    &rgba,
+                    step,
+                    idx + 1,
+                    &project.branding,
+                    &fonts,
+                    true,
+                );
+                let rgb = image::DynamicImage::ImageRgba8(rendered.image).to_rgb8();
+                img_w = rgb.width();
+                img_h = rgb.height();
+                let mut buf = Vec::new();
+                let mut enc = JpegEncoder::new_with_quality(&mut buf, jq);
+                enc.encode_image(&rgb)
+                    .map_err(|e| format!("JPEG fout bij PDF-export: {e}"))?;
+                jpeg_bytes = Some(buf);
+            }
+        }
+
+        prepared.push(PreparedStepPdf {
+            step_num: idx + 1,
+            title: step.title.clone(),
+            description: step.description.clone(),
+            tip: step.tip.clone(),
+            action_label: step.kind.label_nl().to_string(),
+            app_name: step.ui_info.app_name.clone(),
+            jpeg_bytes,
+            img_w,
+            img_h,
+        });
+    }
+
+    // Group steps across A4 pages:
+    // Page 1: Header banner + Introduction + Step 1 (if exists)
+    // Following pages: 2 steps per page cleanly
+    let mut page_groups: Vec<(bool, Vec<usize>)> = Vec::new();
+    if prepared.is_empty() {
+        page_groups.push((true, vec![]));
+    } else {
+        page_groups.push((true, vec![0]));
+        let mut i = 1;
+        while i < prepared.len() {
+            if i + 1 < prepared.len() {
+                page_groups.push((false, vec![i, i + 1]));
+                i += 2;
+            } else {
+                page_groups.push((false, vec![i]));
+                i += 1;
+            }
+        }
+    }
+
+    let mut pdf = Pdf::new();
+    let mut alloc = 1i32;
+    let mut next_ref = || {
+        let r = Ref::new(alloc);
+        alloc += 1;
+        r
+    };
+
+    let catalog_id = next_ref();
+    let page_tree_id = next_ref();
+    let font_regular_id = next_ref();
+    let font_bold_id = next_ref();
+
+    // Optional imported company logo JPEG for PDF header banner
+    let logo_data: Option<(Ref, Vec<u8>, u32, u32)> = project
+        .branding
+        .logo_path
+        .as_ref()
+        .and_then(|p| image::open(p).ok())
+        .and_then(|dyn_img| {
+            // Composite transparent logo onto dark banner color (15, 23, 42) so JPEG looks seamless!
+            let rgba = dyn_img.to_rgba8();
+            let (lw, lh) = (rgba.width(), rgba.height());
+            let mut rgb = image::RgbImage::new(lw, lh);
+            for (x, y, px) in rgba.enumerate_pixels() {
+                let a = px[3] as u32;
+                let inv = 255 - a;
+                let r = ((px[0] as u32 * a + 15 * inv) / 255) as u8;
+                let g = ((px[1] as u32 * a + 23 * inv) / 255) as u8;
+                let b = ((px[2] as u32 * a + 42 * inv) / 255) as u8;
+                rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+            }
+            let mut buf = Vec::new();
+            let mut enc = JpegEncoder::new_with_quality(&mut buf, 92);
+            enc.encode_image(&rgb).ok()?;
+            Some((next_ref(), buf, lw, lh))
+        });
+
+    // Allocate image XObject refs for steps that have screenshots
+    let mut step_img_refs: Vec<Option<Ref>> = Vec::with_capacity(prepared.len());
+    for p in &prepared {
+        if p.jpeg_bytes.is_some() {
+            step_img_refs.push(Some(next_ref()));
+        } else {
+            step_img_refs.push(None);
+        }
+    }
+
+    let mut page_ids = Vec::with_capacity(page_groups.len());
+    let mut content_ids = Vec::with_capacity(page_groups.len());
+    for _ in &page_groups {
+        page_ids.push(next_ref());
+        content_ids.push(next_ref());
+    }
+
+    // Catalog & Page Tree
+    pdf.catalog(catalog_id).pages(page_tree_id);
+    pdf.pages(page_tree_id)
+        .kids(page_ids.iter().copied())
+        .count(page_ids.len() as i32);
+
+    // Fonts (Type1 Helvetica + Helvetica-Bold with WinAnsiEncoding -> full Dutch support!)
+    pdf.type1_font(font_regular_id)
+        .base_font(Name(b"Helvetica"))
+        .encoding_predefined(Name(b"WinAnsiEncoding"));
+    pdf.type1_font(font_bold_id)
+        .base_font(Name(b"Helvetica-Bold"))
+        .encoding_predefined(Name(b"WinAnsiEncoding"));
+
+    // Write optional Logo XObject
+    if let Some((lref, ref bytes, lw, lh)) = logo_data {
+        let mut img = pdf.image_xobject(lref, bytes);
+        img.filter(Filter::DctDecode);
+        img.width(lw as i32);
+        img.height(lh as i32);
+        img.color_space().device_rgb();
+        img.bits_per_component(8);
+        img.finish();
+    }
+
+    // Write JPEG Image XObjects
+    for (p, img_ref_opt) in prepared.iter().zip(step_img_refs.iter()) {
+        if let (Some(bytes), Some(img_ref)) = (&p.jpeg_bytes, img_ref_opt) {
+            let mut img = pdf.image_xobject(*img_ref, bytes);
+            img.filter(Filter::DctDecode);
+            img.width(p.img_w as i32);
+            img.height(p.img_h as i32);
+            img.color_space().device_rgb();
+            img.bits_per_component(8);
+            img.finish();
+        }
+    }
+
+    let [ar, ag, ab] = project.branding.accent_color;
+    let accent = (ar as f32 / 255.0, ag as f32 / 255.0, ab as f32 / 255.0);
+    let total_pages = page_groups.len();
+
+    for (page_idx, (is_first, step_indices)) in page_groups.iter().enumerate() {
+        let page_id = page_ids[page_idx];
+        let content_id = content_ids[page_idx];
+
+        let mut page = pdf.page(page_id);
+        page.media_box(Rect::new(0.0, 0.0, PAGE_W, PAGE_H));
+        page.parent(page_tree_id);
+        page.contents(content_id);
+        {
+            let mut res = page.resources();
+            {
+                let mut f = res.fonts();
+                f.pair(Name(b"F1"), font_regular_id);
+                f.pair(Name(b"F2"), font_bold_id);
+            }
+            {
+                let mut xobjs = res.x_objects();
+                if *is_first {
+                    if let Some((lref, _, _, _)) = logo_data {
+                        xobjs.pair(Name(b"Logo"), lref);
+                    }
+                }
+                for &si in step_indices {
+                    if let Some(iref) = step_img_refs[si] {
+                        let key = format!("Im{}", si + 1);
+                        xobjs.pair(Name(key.as_bytes()), iref);
+                    }
+                }
+            }
+        }
+        page.finish();
+
+        let mut c = Content::new();
+        let mut cursor_y = PAGE_H - MARGIN;
+
+        if *is_first {
+            // Cover Header Card at top of Page 1
+            let banner_h = 128.0;
+            let banner_y = PAGE_H - banner_h;
+            c.set_fill_rgb(0.059, 0.090, 0.165); // Slate-900
+            c.rect(0.0, banner_y, PAGE_W, banner_h);
+            c.fill_nonzero();
+
+            // Brand top accent bar
+            c.set_fill_rgb(accent.0, accent.1, accent.2);
+            c.rect(0.0, PAGE_H - 8.0, PAGE_W, 8.0);
+            c.fill_nonzero();
+
+            // Draw imported company logo top-right in header banner (if present)
+            if let Some((_, _, lw, lh)) = logo_data {
+                let max_h = 44.0f32;
+                let max_w = 128.0f32;
+                let aspect = lw as f32 / lh.max(1) as f32;
+                let (dw, dh) = if max_h * aspect <= max_w {
+                    (max_h * aspect, max_h)
+                } else {
+                    (max_w, max_w / aspect)
+                };
+                let lx = PAGE_W - MARGIN - dw;
+                let ly = banner_y + (banner_h - 8.0 - dh) * 0.5;
+                c.save_state();
+                c.transform([dw, 0.0, 0.0, dh, lx, ly]);
+                c.x_object(Name(b"Logo"));
+                c.restore_state();
+            }
+
+            // Company & Date pill text
+            let date_str = project.updated_at.format("%d-%m-%Y").to_string();
+            let top_meta = format!(
+                "HANDLEIDING  •  {}  •  {} STAPPEN  •  {}",
+                project.branding.company_name.to_uppercase(),
+                project.steps.len(),
+                date_str
+            );
+            draw_pdf_text(&mut c, b"F2", 8.5, MARGIN, PAGE_H - 34.0, (0.58, 0.64, 0.72), &top_meta);
+
+            // Title (wrapped if long)
+            let title_lines = wrap_pdf_lines(&project.title, 20.0, PAGE_W - MARGIN * 2.0, true);
+            let mut ty = PAGE_H - 64.0;
+            for line in title_lines.iter().take(2) {
+                draw_pdf_text(&mut c, b"F2", 20.0, MARGIN, ty, (1.0, 1.0, 1.0), line);
+                ty -= 24.0;
+            }
+            draw_pdf_text(
+                &mut c,
+                b"F1",
+                11.0,
+                MARGIN,
+                banner_y + 18.0,
+                (0.80, 0.84, 0.88),
+                &project.subtitle,
+            );
+
+            cursor_y = banner_y - 22.0;
+
+            // Introduction box
+            if !project.introduction.trim().is_empty() {
+                let intro_lines = wrap_pdf_lines(
+                    project.introduction.trim(),
+                    10.0,
+                    PAGE_W - MARGIN * 2.0 - 24.0,
+                    false,
+                );
+                let box_h = (intro_lines.len() as f32 * 14.0 + 22.0).min(86.0);
+                let box_y = cursor_y - box_h;
+
+                c.set_fill_rgb(0.95, 0.96, 0.98);
+                c.rect(MARGIN, box_y, PAGE_W - MARGIN * 2.0, box_h);
+                c.fill_nonzero();
+                c.set_fill_rgb(accent.0, accent.1, accent.2);
+                c.rect(MARGIN, box_y, 3.5, box_h);
+                c.fill_nonzero();
+
+                let mut iy = cursor_y - 18.0;
+                for line in intro_lines.iter().take(4) {
+                    draw_pdf_text(&mut c, b"F1", 10.0, MARGIN + 14.0, iy, (0.20, 0.25, 0.33), line);
+                    iy -= 14.0;
+                }
+                cursor_y = box_y - 22.0;
+            }
+        }
+
+        // Render steps assigned to this page
+        let available_h = cursor_y - (MARGIN + 22.0);
+        let gap = 18.0;
+        let slot_h = if !*is_first && step_indices.len() == 1 {
+            // Keep same balanced card height as a 2-step page instead of stretching full height
+            (available_h - gap) * 0.54
+        } else {
+            let slot_count = step_indices.len().max(1) as f32;
+            (available_h - gap * (slot_count - 1.0)) / slot_count
+        };
+
+        for (slot_i, &si) in step_indices.iter().enumerate() {
+            let step = &prepared[si];
+            let slot_top = cursor_y - (slot_i as f32) * (slot_h + gap);
+            let slot_bottom = slot_top - slot_h;
+            let content_w = PAGE_W - MARGIN * 2.0;
+
+            // Card outline
+            c.set_fill_rgb(1.0, 1.0, 1.0);
+            c.set_stroke_rgb(0.89, 0.91, 0.94);
+            c.set_line_width(0.8);
+            c.rect(MARGIN, slot_bottom, content_w, slot_h);
+            c.fill_nonzero_and_stroke();
+
+            // Step number badge
+            let badge_x = MARGIN + 12.0;
+            let badge_y = slot_top - 30.0;
+            c.set_fill_rgb(accent.0, accent.1, accent.2);
+            c.rect(badge_x, badge_y, 50.0, 20.0);
+            c.fill_nonzero();
+            draw_pdf_text(
+                &mut c,
+                b"F2",
+                9.5,
+                badge_x + 7.0,
+                badge_y + 6.5,
+                (1.0, 1.0, 1.0),
+                &format!("STAP {}", step.step_num),
+            );
+
+            // Step title
+            draw_pdf_text(
+                &mut c,
+                b"F2",
+                13.0,
+                badge_x + 60.0,
+                badge_y + 5.5,
+                (0.06, 0.09, 0.16),
+                &truncate_pdf(&step.title, 62),
+            );
+
+            // Action + App tag right-aligned
+            let tag = if step.app_name.is_empty() {
+                step.action_label.clone()
+            } else {
+                format!("{} • {}", step.action_label, step.app_name)
+            };
+            draw_pdf_text(
+                &mut c,
+                b"F1",
+                8.5,
+                MARGIN + content_w - 145.0,
+                badge_y + 6.5,
+                (0.42, 0.48, 0.56),
+                &truncate_pdf(&tag, 28),
+            );
+
+            // Description lines
+            let desc_lines = wrap_pdf_lines(&step.description, 10.0, content_w - 24.0, false);
+            let mut y_after_text = badge_y - 14.0;
+            for line in desc_lines.iter().take(3) {
+                draw_pdf_text(&mut c, b"F1", 10.0, MARGIN + 12.0, y_after_text, (0.20, 0.25, 0.33), line);
+                y_after_text -= 13.5;
+            }
+
+            // Optional Tip banner at bottom of card
+            let mut img_bottom_limit = slot_bottom + 10.0;
+            if !step.tip.trim().is_empty() {
+                let tip_h = 22.0;
+                let tip_y = slot_bottom + 8.0;
+                c.set_fill_rgb(0.996, 0.953, 0.780);
+                c.rect(MARGIN + 10.0, tip_y, content_w - 20.0, tip_h);
+                c.fill_nonzero();
+                c.set_fill_rgb(0.96, 0.62, 0.04);
+                c.rect(MARGIN + 10.0, tip_y, 3.0, tip_h);
+                c.fill_nonzero();
+                draw_pdf_text(
+                    &mut c,
+                    b"F1",
+                    8.8,
+                    MARGIN + 18.0,
+                    tip_y + 7.0,
+                    (0.57, 0.25, 0.05),
+                    &format!("Tip: {}", truncate_pdf(step.tip.trim(), 92)),
+                );
+                img_bottom_limit = tip_y + tip_h + 8.0;
+            }
+
+            // Embedded screenshot image fitted nicely in remaining space
+            let img_top_limit = y_after_text - 2.0;
+            let avail_img_h = (img_top_limit - img_bottom_limit).max(0.0);
+            let avail_img_w = content_w - 24.0;
+
+            if step_img_refs[si].is_some() && avail_img_h > 40.0 && step.img_w > 0 && step.img_h > 0
+            {
+                let img_aspect = step.img_w as f32 / step.img_h as f32;
+                let box_aspect = avail_img_w / avail_img_h;
+                let (dw, dh) = if img_aspect > box_aspect {
+                    (avail_img_w, avail_img_w / img_aspect)
+                } else {
+                    (avail_img_h * img_aspect, avail_img_h)
+                };
+                let dx = MARGIN + 12.0 + (avail_img_w - dw) * 0.5;
+                let dy = img_bottom_limit + (avail_img_h - dh) * 0.5;
+
+                let key = format!("Im{}", si + 1);
+                c.save_state();
+                c.transform([dw, 0.0, 0.0, dh, dx, dy]);
+                c.x_object(Name(key.as_bytes()));
+                c.restore_state();
+
+                // Crisp thin image frame
+                c.set_stroke_rgb(0.82, 0.85, 0.90);
+                c.set_line_width(0.6);
+                c.rect(dx, dy, dw, dh);
+                c.stroke();
+            }
+        }
+
+        // Page footer
+        let footer_left = format!("{}  •  {}", project.title, project.branding.company_name);
+        let footer_right = format!("Pagina {} van {}", page_idx + 1, total_pages);
+        draw_pdf_text(&mut c, b"F1", 8.5, MARGIN, 22.0, (0.55, 0.60, 0.67), &truncate_pdf(&footer_left, 75));
+        draw_pdf_text(&mut c, b"F1", 8.5, PAGE_W - MARGIN - 65.0, 22.0, (0.55, 0.60, 0.67), &footer_right);
+
+        pdf.stream(content_id, &c.finish());
+    }
+
+    fs::write(output_path, pdf.finish())
+        .map_err(|e| format!("Kon PDF niet opslaan: {e}"))?;
+    Ok(())
+}
+
+fn draw_pdf_text(
+    c: &mut Content,
+    font_name: &[u8],
+    size: f32,
+    x: f32,
+    y: f32,
+    rgb: (f32, f32, f32),
+    text: &str,
+) {
+    let encoded = to_winansi(text);
+    c.save_state();
+    c.set_fill_rgb(rgb.0, rgb.1, rgb.2);
+    c.begin_text();
+    c.set_font(Name(font_name), size);
+    c.next_line(x, y);
+    c.show(pdf_writer::Str(&encoded));
+    c.end_text();
+    c.restore_state();
+}
+
+fn wrap_pdf_lines(text: &str, font_size: f32, max_width_pt: f32, bold: bool) -> Vec<String> {
+    let avg_char_w = font_size * if bold { 0.56 } else { 0.51 };
+    let max_chars = ((max_width_pt / avg_char_w).floor() as usize).max(12);
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            let cand = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if cand.chars().count() <= max_chars || cur.is_empty() {
+                cur = cand;
+            } else {
+                lines.push(cur);
+                cur = word.to_string();
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn truncate_pdf(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = chars[..max_chars.saturating_sub(1)].iter().collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Converts UTF-8 text (including all Dutch accents, €, •, —, …) into PDF WinAnsi (CP1252) bytes.
+fn to_winansi(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        let b = match ch {
+            '\u{20AC}' => 0x80, // €
+            '\u{2026}' => 0x85, // …
+            '\u{2018}' => 0x91, // ‘
+            '\u{2019}' => 0x92, // ’
+            '\u{201C}' => 0x93, // “
+            '\u{201D}' => 0x94, // ”
+            '\u{2022}' => 0x95, // •
+            '\u{2013}' => 0x96, // –
+            '\u{2014}' => 0x97, // —
+            c if (c as u32) >= 0x20 && (c as u32) <= 0xFF => c as u8,
+            _ => b' ',
+        };
+        out.push(b);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winansi_encodes_dutch_and_euro() {
+        let bytes = to_winansi("Factuur € 100 — één • ideeën");
+        assert!(bytes.contains(&0x80)); // €
+        assert!(bytes.contains(&0x97)); // —
+        assert!(bytes.contains(&0x95)); // •
+        assert!(bytes.contains(&0xE9)); // é
+        assert!(bytes.contains(&0xEB)); // ë
+    }
+}
+
