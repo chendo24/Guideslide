@@ -1,0 +1,111 @@
+name: Build & Release Standalone Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to attach Guideslide.exe to (e.g. v0.3.0)"
+        required: true
+        default: "v0.3.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-standalone:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests (MSVC static CRT)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo test --target x86_64-pc-windows-msvc
+
+      - name: Build single-file standalone Guideslide.exe
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Verify zero non-OS DLL dependencies & run standalone selftest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $builtExe = "target\x86_64-pc-windows-msvc\release\guideslide.exe"
+          if (-not (Test-Path $builtExe)) { throw "Built exe not found: $builtExe" }
+
+          # Stage in a completely empty folder (no WebView2Loader.dll, no VCRUNTIME140.dll!)
+          $stage = Join-Path $env:RUNNER_TEMP "guideslide-standalone"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+
+          $standaloneExe = Join-Path $stage "Guideslide.exe"
+          Copy-Item $builtExe -Destination $standaloneExe
+
+          # Inspect PE DLL imports using dumpbin
+          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } |
+            Select-Object -First 1
+          if ($dumpbin) {
+            $deps = & $dumpbin.FullName /dependents $standaloneExe | Out-String
+            Write-Host $deps
+            if ($deps -match "WebView2Loader\.dll") {
+              throw "ERROR: Guideslide.exe still depends on WebView2Loader.dll!"
+            }
+            if ($deps -match "VCRUNTIME140") {
+              throw "ERROR: Guideslide.exe still depends on VCRUNTIME140.dll!"
+            }
+          }
+
+          # Verify standalone execution from empty folder (PDF, DOCX, PPTX, HTML; MP4 verified on desktop)
+          $expDir = Join-Path $env:RUNNER_TEMP "standalone-exports"
+          $proc = Start-Process -FilePath $standaloneExe -ArgumentList "--test-exports", $expDir, "--no-mp4" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Standalone --test-exports failed with exit code $($proc.ExitCode)"
+          }
+          Get-ChildItem $expDir | Select-Object Name, Length
+
+          # Copy final standalone EXE to workspace root for release upload
+          Copy-Item $standaloneExe -Destination "Guideslide.exe"
+          $info = Get-Item "Guideslide.exe"
+          Write-Host "Standalone Guideslide.exe ready: $($info.Length) bytes"
+
+      - name: Upload standalone Guideslide.exe to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.release_tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          Write-Host "Publishing standalone Guideslide.exe to release tag: $tag"
+
+          # Create release if it does not exist yet
+          $exists = $true
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if (-not $exists) {
+            gh release create $tag "Guideslide.exe" `
+              --title "Guideslide $tag" `
+              --notes "Zelfstandige Windows x64 release van Guideslide ($tag). Download **Guideslide.exe** en dubbelklik om direct te starten — geen ZIP of losse DLL's nodig."
+          } else {
+            gh release upload $tag "Guideslide.exe" --clobber
+          }

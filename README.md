@@ -30,9 +30,9 @@ Maak strakke, stapsgewijze handleidingen door op **Opnemen** te klikken en je no
 
 ## Direct gebruiken (Windows x64 Release)
 
-Download de nieuwste `Guideslide-v0.3.0-windows-x64.zip` onder **Releases**, pak beide bestanden (`guideslide.exe` en `WebView2Loader.dll`) uit in dezelfde map en start `guideslide.exe`.
+Download **`Guideslide.exe`** onder **Releases** en dubbelklik om direct te starten — alles zit ingebouwd in één los bestand (geen `.zip` en geen losse `.dll`-bestanden nodig).
 
-> Vereist Windows 10/11 (x64) met Microsoft Edge WebView2 Runtime (standaard aanwezig op Windows 11 en up-to-date Windows 10).
+> Vereist Windows 10/11 (x64) met Microsoft Edge WebView2 Runtime (standaard aanwezig op Windows 11 en up-to-date Windows 10). Het optionele lokale AI-model (~398 MB) download je desgewenst met één klik vanuit de app zelf.
 
 ---
 

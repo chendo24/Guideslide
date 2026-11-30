@@ -2,12 +2,18 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-/// Automatically copies `WebView2Loader.dll` (x64) right next to `guideslide.exe`
-/// in `target/<profile>/` so launching `guideslide.exe` always works out of the box on Windows.
+/// On GNU / LLVM-MinGW Windows targets, `webview2-com-sys` dynamically links `WebView2Loader.dll`,
+/// so copy it next to `guideslide.exe` automatically.
+/// On MSVC (`x86_64-pc-windows-msvc`), `WebView2LoaderStatic.lib` is statically linked directly
+/// inside `guideslide.exe`, producing a true single-file standalone executable with zero DLLs.
 fn main() {
     #[cfg(windows)]
     {
         println!("cargo:rerun-if-changed=build.rs");
+        let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+        if target_env == "msvc" {
+            return;
+        }
         let Ok(out_dir) = env::var("OUT_DIR") else {
             return;
         };

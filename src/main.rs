@@ -19,9 +19,11 @@ fn main() {
     if let Some(pos) = args.iter().position(|a| a == "--test-exports") {
         let out_dir = args
             .get(pos + 1)
+            .filter(|a| !a.starts_with("--"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("test-exports"));
-        if let Err(e) = run_export_selftest(&out_dir) {
+        let skip_mp4 = args.iter().any(|a| a == "--no-mp4");
+        if let Err(e) = run_export_selftest(&out_dir, skip_mp4) {
             eprintln!("SELFTEST FAILED: {e}");
             std::process::exit(1);
         }
@@ -34,7 +36,7 @@ fn main() {
     }
 }
 
-fn run_export_selftest(out_dir: &std::path::Path) -> Result<(), String> {
+fn run_export_selftest(out_dir: &std::path::Path, skip_mp4: bool) -> Result<(), String> {
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let project_dir = out_dir.join("demo-project");
     let mut project = sample::create_demo_project(&project_dir, model::BrandingConfig::default())?;
@@ -67,28 +69,28 @@ fn run_export_selftest(out_dir: &std::path::Path) -> Result<(), String> {
     let html_len = std::fs::metadata(&html_path).map_err(|e| e.to_string())?.len();
     println!("HTML OK: {} ({} bytes)", html_path.display(), html_len);
 
-    let mp4_path = out_dir.join("voorbeeld_walkthrough_1080p.mp4");
-    export::mp4::export_mp4(
-        &project,
-        &project_dir,
-        &mp4_path,
-        model::Mp4Quality::FullHd1080p,
-        |p, msg| {
-            if (p * 100.0) as u32 % 25 == 0 {
-                println!("MP4 {:.0}%: {}", p * 100.0, msg);
-            }
-        },
-    )?;
-    let mp4_len = std::fs::metadata(&mp4_path).map_err(|e| e.to_string())?.len();
-    println!("MP4 1080p OK: {} ({} bytes)", mp4_path.display(), mp4_len);
-
-    if pdf_len < 10_000
-        || docx_len < 10_000
-        || pptx_len < 10_000
-        || html_len < 10_000
-        || mp4_len < 40_000
-    {
+    if pdf_len < 10_000 || docx_len < 10_000 || pptx_len < 10_000 || html_len < 10_000 {
         return Err("Een of meer exportbestanden zijn onverwacht klein.".to_string());
+    }
+
+    if !skip_mp4 {
+        let mp4_path = out_dir.join("voorbeeld_walkthrough_1080p.mp4");
+        export::mp4::export_mp4(
+            &project,
+            &project_dir,
+            &mp4_path,
+            model::Mp4Quality::FullHd1080p,
+            |p, msg| {
+                if (p * 100.0) as u32 % 25 == 0 {
+                    println!("MP4 {:.0}%: {}", p * 100.0, msg);
+                }
+            },
+        )?;
+        let mp4_len = std::fs::metadata(&mp4_path).map_err(|e| e.to_string())?.len();
+        println!("MP4 1080p OK: {} ({} bytes)", mp4_path.display(), mp4_len);
+        if mp4_len < 40_000 {
+            return Err("MP4 exportbestand is onverwacht klein.".to_string());
+        }
     }
 
     Ok(())
