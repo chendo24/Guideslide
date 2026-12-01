@@ -11,6 +11,7 @@ mod model;
 mod render;
 mod sample;
 mod ui;
+mod updater;
 
 use std::path::PathBuf;
 
@@ -33,8 +34,21 @@ fn main() {
         return;
     }
 
+    let is_preview = args.iter().any(|a| a.starts_with("--open="));
+
     #[cfg(windows)]
-    let _running_mutex = acquire_app_running_mutex();
+    let _running_mutex = if is_preview {
+        None
+    } else {
+        match acquire_app_running_mutex() {
+            SingleInstanceResult::Primary(guard) => Some(guard),
+            SingleInstanceResult::AlreadyRunning => {
+                focus_existing_window();
+                return;
+            }
+            SingleInstanceResult::Unavailable => None,
+        }
+    };
 
     if let Err(e) = ui::webview::run_app() {
         eprintln!("GuideSlide kon niet starten: {e}");
@@ -72,13 +86,50 @@ impl Drop for AppRunningMutex {
     }
 }
 
-/// Holds a named Windows mutex while the GUI app is open so the GuideSlide installer
-/// and uninstaller detect running instances and close them cleanly before modifying files.
 #[cfg(windows)]
-fn acquire_app_running_mutex() -> Option<AppRunningMutex> {
+enum SingleInstanceResult {
+    Primary(AppRunningMutex),
+    AlreadyRunning,
+    Unavailable,
+}
+
+/// Holds a named Windows mutex while the GUI app is open so the GuideSlide installer
+/// and uninstaller detect running instances and close them cleanly before modifying files,
+/// and launching a second copy focuses the existing window instead of opening a blank duplicate.
+#[cfg(windows)]
+fn acquire_app_running_mutex() -> SingleInstanceResult {
     use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
-    unsafe { CreateMutexW(None, false, w!("GuideSlideAppRunningMutex")).ok().map(AppRunningMutex) }
+    unsafe {
+        match CreateMutexW(None, false, w!("GuideSlideAppRunningMutex")) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = windows::Win32::Foundation::CloseHandle(handle);
+                    SingleInstanceResult::AlreadyRunning
+                } else {
+                    SingleInstanceResult::Primary(AppRunningMutex(handle))
+                }
+            }
+            Err(_) => SingleInstanceResult::Unavailable,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn focus_existing_window() {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(None, w!("GuideSlide — Handleiding Studio")) {
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
 }
 
 fn run_export_selftest(out_dir: &std::path::Path, skip_mp4: bool) -> Result<(), String> {

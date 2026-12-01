@@ -769,6 +769,11 @@ fn build_step_slide_xml(
         next_id += 1;
     }
 
+    let footer_text = if project.branding.company_name.trim().is_empty() {
+        project.title.clone()
+    } else {
+        format!("{}  •  {}", project.title, project.branding.company_name.trim())
+    };
     shapes.push_str(&text_box(
         next_id,
         "Footer",
@@ -776,7 +781,7 @@ fn build_step_slide_xml(
         6_460_000,
         11_430_000,
         300_000,
-        &format!("{}  •  {}", project.title, project.branding.company_name),
+        &footer_text,
         1050,
         false,
         "94A3B8",
@@ -820,19 +825,21 @@ fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
         "CBD5E1",
         "ctr",
     ));
-    shapes.push_str(&text_box(
-        6,
-        "Brand",
-        1_600_000,
-        5_620_000,
-        9_000_000,
-        450_000,
-        &format!("Gemaakt met {}", project.branding.company_name),
-        1300,
-        false,
-        "64748B",
-        "ctr",
-    ));
+    if !project.branding.company_name.trim().is_empty() {
+        shapes.push_str(&text_box(
+            6,
+            "Brand",
+            1_600_000,
+            5_620_000,
+            9_000_000,
+            450_000,
+            project.branding.company_name.trim(),
+            1300,
+            false,
+            "64748B",
+            "ctr",
+        ));
+    }
     wrap_slide_xml(&shapes, &project.branding.font_name)
 }
 

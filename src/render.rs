@@ -122,7 +122,7 @@ pub fn compute_crop_box(step: &Step, img_w: u32, img_h: u32) -> CropBox {
             full
         }
         CropMode::SmartZoom => {
-            let zoom = step.zoom_level.clamp(1.0, 3.5);
+            let zoom = step.zoom_level.clamp(1.0, 5.0);
             if zoom <= 1.02 {
                 return full;
             }
@@ -138,8 +138,8 @@ pub fn compute_crop_box(step: &Step, img_w: u32, img_h: u32) -> CropBox {
                     })
                 })
                 .unwrap_or((0.5, 0.5));
-            let cw = ((img_w as f32 / zoom).round() as u32).clamp(240.min(img_w), img_w);
-            let ch = ((img_h as f32 / zoom).round() as u32).clamp(160.min(img_h), img_h);
+            let cw = ((img_w as f32 / zoom).round() as u32).clamp(160.min(img_w), img_w);
+            let ch = ((img_h as f32 / zoom).round() as u32).clamp(100.min(img_h), img_h);
 
             let center_x = (cx * img_w as f32).round() as i32;
             let center_y = (cy * img_h as f32).round() as i32;

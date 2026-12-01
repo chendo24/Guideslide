@@ -91,7 +91,12 @@ pub fn export_interactive_html(
     let title_esc = html_escape(&project.title);
     let sub_esc = html_escape(&project.subtitle);
     let intro_esc = html_escape(&project.introduction);
-    let brand_esc = html_escape(&project.branding.company_name);
+    let brand_raw = if project.branding.company_name.trim().is_empty() {
+        "Handleiding"
+    } else {
+        project.branding.company_name.trim()
+    };
+    let brand_esc = html_escape(brand_raw);
     let font_css = project
         .branding
         .font_name

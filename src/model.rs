@@ -377,8 +377,8 @@ fn default_font_name() -> String {
 impl Default for BrandingConfig {
     fn default() -> Self {
         Self {
-            accent_color: [43, 89, 240], // Matches first Craft blue swatch (#2b59f0)
-            company_name: "GuideSlide".to_string(),
+            accent_color: [43, 89, 240], // Matches Craft blue swatch (#2b59f0)
+            company_name: String::new(),
             show_step_numbers: true,
             font_name: "Segoe UI".to_string(),
             logo_path: None,
@@ -518,8 +518,19 @@ fn default_video_pace() -> VideoPace {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StyleProfile {
+    pub id: String,
+    pub name: String,
+    pub branding: BrandingConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub branding: BrandingConfig,
+    #[serde(default)]
+    pub profiles: Vec<StyleProfile>,
+    #[serde(default)]
+    pub active_profile_id: String,
     pub ai: AiConfig,
     pub default_crop_mode: CropMode,
     #[serde(default = "default_capture_shortcuts")]
@@ -531,16 +542,30 @@ pub struct AppSettings {
     pub mp4_quality: Mp4Quality,
     #[serde(default = "default_video_pace")]
     pub video_pace: VideoPace,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
 }
 
 fn default_capture_shortcuts() -> bool {
     true
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
+        let branding = BrandingConfig::default();
+        let default_profile = StyleProfile {
+            id: "default".to_string(),
+            name: "Standaard".to_string(),
+            branding: branding.clone(),
+        };
         Self {
-            branding: BrandingConfig::default(),
+            branding,
+            profiles: vec![default_profile],
+            active_profile_id: "default".to_string(),
             ai: AiConfig::default(),
             default_crop_mode: CropMode::SmartZoom,
             capture_shortcuts: true,
@@ -548,11 +573,38 @@ impl Default for AppSettings {
             ui_theme_v3: true,
             mp4_quality: Mp4Quality::FullHd1080p,
             video_pace: VideoPace::Normal,
+            auto_check_updates: true,
         }
     }
 }
 
 impl AppSettings {
+    /// Ensures at least one reusable styling profile exists and keeps `self.branding`
+    /// synchronized with the active profile for full backwards compatibility.
+    pub fn ensure_profiles_consistent(&mut self) {
+        if self.profiles.is_empty() {
+            self.profiles.push(StyleProfile {
+                id: "default".to_string(),
+                name: "Standaard".to_string(),
+                branding: self.branding.clone(),
+            });
+        }
+        if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
+            self.active_profile_id = self.profiles[0].id.clone();
+        }
+        if let Some(active) = self.profiles.iter().find(|p| p.id == self.active_profile_id) {
+            self.branding = active.branding.clone();
+        }
+    }
+
+    pub fn profile_by_id(&self, id: &str) -> Option<&StyleProfile> {
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn profile_by_id_mut(&mut self, id: &str) -> Option<&mut StyleProfile> {
+        self.profiles.iter_mut().find(|p| p.id == id)
+    }
+
     fn config_path() -> Option<PathBuf> {
         directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
             .map(|d| d.config_dir().join("settings.json"))
@@ -563,10 +615,14 @@ impl AppSettings {
             .and_then(|p| fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let needed_profile_migration = settings.profiles.is_empty();
+        settings.ensure_profiles_consistent();
         // One-time migration from v0.1/v0.2 dark-first default into Craft warm light-mode first
         if !settings.ui_theme_v3 {
             settings.dark_mode = false;
             settings.ui_theme_v3 = true;
+            let _ = settings.save();
+        } else if needed_profile_migration {
             let _ = settings.save();
         }
         settings

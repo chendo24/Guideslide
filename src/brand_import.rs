@@ -23,10 +23,42 @@ pub fn brand_assets_dir() -> PathBuf {
     dir
 }
 
-/// Imports company brand identity (accent color, font, logo, and for .docx the full letterhead template!)
-/// directly from an existing Word (.docx), PowerPoint (.pptx), PDF (.pdf), or Logo image (.png/.jpg).
-pub fn import_brand_from_file(
+pub fn brand_assets_dir_for_profile(profile_id: &str) -> PathBuf {
+    let safe: String = profile_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .collect();
+    let dir = if safe.is_empty() || safe == "default" {
+        brand_assets_dir()
+    } else {
+        brand_assets_dir().join(safe)
+    };
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn delete_profile_assets(profile_id: &str, branding: &BrandingConfig) {
+    for p in [
+        branding.logo_path.as_deref(),
+        branding.docx_template_path.as_deref(),
+        branding.pptx_template_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = fs::remove_file(p);
+    }
+    if !profile_id.is_empty() && profile_id != "default" {
+        let dir = brand_assets_dir_for_profile(profile_id);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// Imports styling assets (accent color, font, logo, and for .docx/.potx the full template!)
+/// into the given profile's isolated folder so multiple templates never overwrite each other.
+pub fn import_brand_from_file_for_profile(
     source_path: &Path,
+    profile_id: &str,
     branding: &mut BrandingConfig,
 ) -> Result<BrandImportResult, String> {
     if !source_path.exists() {
@@ -40,10 +72,10 @@ pub fn import_brand_from_file(
     let source_name = source_path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("huisstijl")
+        .unwrap_or("sjabloon")
         .to_string();
 
-    let assets_dir = brand_assets_dir();
+    let assets_dir = brand_assets_dir_for_profile(profile_id);
 
     match ext.as_str() {
         "dotx" | "dotm" | "docx" | "docm" => {
@@ -64,13 +96,30 @@ pub fn import_brand_from_file(
 }
 
 #[allow(dead_code)]
-pub fn clear_imported_brand(branding: &mut BrandingConfig) {
-    clear_brand_target(branding, "all");
+pub fn import_brand_from_file(
+    source_path: &Path,
+    branding: &mut BrandingConfig,
+) -> Result<BrandImportResult, String> {
+    import_brand_from_file_for_profile(source_path, "default", branding)
 }
 
-/// Clears either a single format slot (`"word"`, `"pptx"`, `"general"`) or `"all"`.
+#[allow(dead_code)]
+pub fn clear_imported_brand(branding: &mut BrandingConfig) {
+    clear_brand_target_for_profile(branding, "default", "all");
+}
+
+#[allow(dead_code)]
 pub fn clear_brand_target(branding: &mut BrandingConfig, target: &str) {
-    let assets_dir = brand_assets_dir();
+    clear_brand_target_for_profile(branding, "default", target);
+}
+
+/// Clears either a single format slot (`"word"`, `"pptx"`, `"logo"`/`"general"`) or `"all"` for one profile.
+pub fn clear_brand_target_for_profile(
+    branding: &mut BrandingConfig,
+    profile_id: &str,
+    target: &str,
+) {
+    let assets_dir = brand_assets_dir_for_profile(profile_id);
     match target {
         "word" => {
             if let Some(ref tpl) = branding.docx_template_path {
@@ -88,7 +137,7 @@ pub fn clear_brand_target(branding: &mut BrandingConfig, target: &str) {
             branding.pptx_template_path = None;
             branding.pptx_source_name = None;
         }
-        "general" => {
+        "logo" | "general" => {
             if let Some(ref logo) = branding.logo_path {
                 let _ = fs::remove_file(logo);
             }

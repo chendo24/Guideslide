@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to attach installer & Guideslide.exe to (e.g. v0.5.8)"
+        description: "Release tag to attach installer, Guideslide.exe & latest.json to (e.g. v0.5.9)"
         required: true
-        default: "v0.5.8"
+        default: "v0.5.9"
 
 permissions:
   contents: write
@@ -187,25 +187,34 @@ jobs:
           if (-not (Test-Path (Join-Path $testInstallDir "Guideslide.exe"))) { throw "Installed Guideslide.exe missing!" }
           if (-not (Test-Path (Join-Path $testInstallDir "unins000.exe"))) { throw "Uninstaller unins000.exe missing!" }
 
-          # Seed simulated leftover app data + saved manual
-          New-Item -ItemType Directory -Path (Join-Path $localAppDataGs "Guideslide\data\local-ai\models") -Force | Out-Null
-          Set-Content -Path (Join-Path $localAppDataGs "Guideslide\data\local-ai\models\dummy.gguf") -Value "test"
+          # Seed simulated leftover app data (ALL 3 LLM GGUF files + OTA updates + multi-profile brand + settings) + saved manual
+          $modelsDir = Join-Path $localAppDataGs "Guideslide\data\local-ai\models"
+          $updatesDir = Join-Path $localAppDataGs "Guideslide\data\updates"
+          $brandProfDir = Join-Path $localAppDataGs "Guideslide\data\brand\klant-a"
+          New-Item -ItemType Directory -Path $modelsDir, $updatesDir, $brandProfDir -Force | Out-Null
+          Set-Content -Path (Join-Path $modelsDir "qwen2.5-0.5b-instruct-q4_0.gguf") -Value "GGUF-test-05b"
+          Set-Content -Path (Join-Path $modelsDir "qwen2.5-1.5b-instruct-q4_k_m.gguf") -Value "GGUF-test-15b"
+          Set-Content -Path (Join-Path $modelsDir "qwen2.5-3b-instruct-q4_k_m.gguf") -Value "GGUF-test-3b"
+          Set-Content -Path (Join-Path $updatesDir "GuideSlide-Setup-$appVer.exe") -Value "MZ-test"
+          Set-Content -Path (Join-Path $brandProfDir "logo.png") -Value "PNG-test"
           New-Item -ItemType Directory -Path (Join-Path $roamingAppDataGs "Guideslide\config") -Force | Out-Null
           Set-Content -Path (Join-Path $roamingAppDataGs "Guideslide\config\settings.json") -Value "{}"
           New-Item -ItemType Directory -Path (Split-Path $sampleManual) -Force | Out-Null
           Set-Content -Path $sampleManual -Value '{"title":"Test"}'
 
-          # 2. Silent uninstall (default safe choice = KEEP manuals, CLEAN all app leftovers!)
-          Write-Host "Testing uninstall (keep manuals + clean all app leftovers)..."
+          # 2. Silent uninstall (default safe choice = KEEP manuals, CLEAN all LLMs & app leftovers!)
+          Write-Host "Testing uninstall (keep manuals + clean ALL LLMs & app leftovers)..."
           $unins = Join-Path $testInstallDir "unins000.exe"
           $p2 = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
           Start-Sleep -Seconds 2
           if ($p2.ExitCode -ne 0) { throw "Silent uninstall (keep) failed: $($p2.ExitCode)" }
           if (Test-Path (Join-Path $testInstallDir "Guideslide.exe")) { throw "Guideslide.exe was NOT removed on uninstall!" }
+          if (Test-Path $modelsDir) { throw "LLM models folder was NOT removed on uninstall!" }
+          if (Test-Path $updatesDir) { throw "OTA updates folder was NOT removed on uninstall!" }
           if (Test-Path $localAppDataGs) { throw "Leftover %LOCALAPPDATA%\Guideslide was NOT removed!" }
           if (Test-Path $roamingAppDataGs) { throw "Leftover %APPDATA%\Guideslide was NOT removed!" }
           if (-not (Test-Path $sampleManual)) { throw "Saved manual was unexpectedly deleted on safe default uninstall!" }
-          Write-Host "CHECK 1 PASSED: App + LocalAppData + AppData fully cleaned, saved manual safely preserved!"
+          Write-Host "CHECK 1 PASSED: App + ALL 3 LLMs + updates + brand + LocalAppData + AppData fully cleaned, saved manual safely preserved!"
 
           # 3. Re-install & test uninstall with /PURGEMANUALS (delete manuals choice!)
           Write-Host "Testing uninstall (/PURGEMANUALS = delete manuals too)..."
@@ -258,7 +267,49 @@ jobs:
             Write-Host "Geen code-signing secrets geconfigureerd — $inst wordt ongetekend geüpload."
           }
 
-      - name: Upload Installer & standalone Guideslide.exe to GitHub Release
+      - name: Generate OTA manifest (latest.json with SHA-256)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.release_tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          $ver = $tag.TrimStart("v", "V")
+          $inst = $env:INSTALLER_FILE
+          $instHash = (Get-FileHash -Path $inst -Algorithm SHA256).Hash.ToLowerInvariant()
+          $instSize = (Get-Item $inst).Length
+          $portHash = (Get-FileHash -Path "Guideslide.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $portSize = (Get-Item "Guideslide.exe").Length
+          $baseUrl = "https://github.com/chendo24/Guideslide-releases/releases/download/$tag"
+          $publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+          $manifest = [ordered]@{
+            version      = $ver
+            tag          = $tag
+            published_at = $publishedAt
+            notes        = "GuideSlide $tag voor Windows x64 — automatische update met SHA-256 verificatie."
+            release_url  = "https://github.com/chendo24/Guideslide-releases/releases/tag/$tag"
+            installer    = [ordered]@{
+              name   = $inst
+              url    = "$baseUrl/$inst"
+              sha256 = $instHash
+              size   = $instSize
+            }
+            portable     = [ordered]@{
+              name   = "Guideslide.exe"
+              url    = "$baseUrl/Guideslide.exe"
+              sha256 = $portHash
+              size   = $portSize
+            }
+          }
+          $json = $manifest | ConvertTo-Json -Depth 5
+          [IO.File]::WriteAllText("latest.json", $json, [Text.UTF8Encoding]::new($false))
+          Write-Host "Generated latest.json:"
+          Write-Host $json
+
+      - name: Upload Installer, standalone Guideslide.exe & latest.json to Private Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -270,16 +321,49 @@ jobs:
             "${{ github.ref_name }}"
           }
           $inst = $env:INSTALLER_FILE
-          Write-Host "Publishing $inst and Guideslide.exe to release tag: $tag"
+          Write-Host "Publishing $inst, Guideslide.exe & latest.json to private release tag: $tag"
 
           $exists = $true
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) { $exists = $false }
 
           if (-not $exists) {
-            gh release create $tag $inst "Guideslide.exe" `
-              --title "Guideslide $tag" `
-              --notes "Windows x64 release van Guideslide ($tag). Download **$inst** voor een nette installatie en schone de-installatie (met keuze om je handleidingen te bewaren of te verwijderen), of **Guideslide.exe** om direct zonder installatie te starten."
+            gh release create $tag $inst "Guideslide.exe" "latest.json" `
+              --title "GuideSlide $tag" `
+              --notes "Windows x64 release van GuideSlide ($tag). Download **$inst** voor een nette installatie en schone de-installatie (inclusief verwijderen van alle gedownloade LLM's en keuze voor je handleidingen), of **Guideslide.exe** om direct zonder installatie te starten."
           } else {
-            gh release upload $tag $inst "Guideslide.exe" --clobber
+            gh release upload $tag $inst "Guideslide.exe" "latest.json" --clobber
           }
+
+      - name: Publish OTA Release to Public chendo24/Guideslide-releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+            Write-Host "::warning::RELEASES_REPO_TOKEN secret is nog niet ingesteld in chendo24/Guideslide — publieke OTA-mirror overgeslagen. Voeg een fine-grained token (alleen Contents: Read & write op chendo24/Guideslide-releases) toe als secret RELEASES_REPO_TOKEN voor automatische OTA-publicatie."
+            exit 0
+          }
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.release_tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          $inst = $env:INSTALLER_FILE
+          $pubRepo = "chendo24/Guideslide-releases"
+          Write-Host "Publishing OTA release $tag to public repo $pubRepo..."
+
+          $exists = $true
+          gh release view $tag --repo $pubRepo 2>$null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if (-not $exists) {
+            gh release create $tag $inst "Guideslide.exe" "latest.json" `
+              --repo $pubRepo `
+              --title "GuideSlide $tag" `
+              --notes "Officiële Windows x64 release van GuideSlide ($tag). Download **$inst** (aanbevolen, met schone de-installatie en automatische updates) of **Guideslide.exe** (losse draagbare versie)."
+          } else {
+            gh release upload $tag $inst "Guideslide.exe" "latest.json" --repo $pubRepo --clobber
+          }
+          Write-Host "Public OTA release $tag live on https://github.com/$pubRepo/releases/tag/$tag"

@@ -102,6 +102,11 @@
 
       <!-- Bottom Utility Dock -->
       <div class="rail-bottom">
+        <button type="button" class="rail-update-btn" id="btnRailUpdate" hidden title="Er staat een nieuwe versie van GuideSlide klaar">
+          <span class="update-dot" aria-hidden="true"></span>
+          <span id="railUpdateLabel">Update beschikbaar</span>
+        </button>
+
         <button type="button" class="rail-util-btn" id="btnOpenSettings">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>Instellingen</span>
@@ -125,8 +130,9 @@
       <!-- CALM MINIMAL TOP HEADER -->
       <header class="craft-header">
         <div class="header-left">
-          <button type="button" class="icon-btn" id="btnRailToggle" title="Zijbalk tonen / verbergen (Ctrl+\)" aria-label="Zijbalk tonen of verbergen">
+          <button type="button" class="icon-btn rail-toggle-btn" id="btnRailToggle" title="Zijbalk tonen / verbergen (Ctrl+\)" aria-label="Zijbalk tonen of verbergen">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+            <span class="rail-toggle-dot" id="railToggleUpdateDot" hidden></span>
           </button>
 
           <div class="undo-group" id="undoRedoGroup">
@@ -356,16 +362,12 @@
                   </div>
 
                   <div class="zoom-control" id="zoomControl">
-                    <input type="range" id="zoomSlider" min="1.0" max="3.0" step="0.05" value="1.55" aria-label="Inzoomen">
+                    <input type="range" id="zoomSlider" min="1.0" max="5.0" step="0.05" value="1.55" aria-label="Inzoomen">
                     <span class="mono-val" id="zoomVal">1.55×</span>
                   </div>
                 </div>
 
                 <div class="media-dock-right">
-                  <button type="button" class="dock-action-btn" id="btnQuickRecognize" title="Leest automatisch de tekst op de aangeklikte knop">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-                    <span>Tekst herkennen</span>
-                  </button>
                   <button type="button" class="dock-action-btn danger" id="btnClearBlurs" hidden>
                     <span>Wis vervaging (<span id="blurCount">0</span>)</span>
                   </button>
@@ -416,11 +418,14 @@
     <div class="pop-actions">
       <button type="button" class="pop-item" id="btnPopOfflinePolish">
         <span class="pop-item-icon">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20 15 9"/><path d="m14 4 6 6"/><path d="M9 4v2"/><path d="M4 9h2"/><path d="M19 14v2"/></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
         </span>
         <span class="pop-item-text">
-          <strong>Foto's controleren &amp; snel netjes maken</strong>
-          <span>Leest knoppen uit foto's en checkt op foutjes — direct klaar</span>
+          <span class="pop-item-head">
+            <strong>Snelle foto-controle</strong>
+            <span class="pop-mode-badge">Direct · zonder AI</span>
+          </span>
+          <span>Leest gemiste knopnamen uit je foto's en markeert dubbele klikken of foutjes.</span>
         </span>
       </button>
 
@@ -429,8 +434,11 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
         </span>
         <span class="pop-item-text">
-          <strong id="popAiPrimaryTitle">Schrijfhulp downloaden</strong>
-          <span id="popAiPrimarySub">Eenmalig ~1,1 GB • Alles op je eigen computer</span>
+          <span class="pop-item-head">
+            <strong id="popAiPrimaryTitle">AI-schrijfhulp downloaden</strong>
+            <span class="pop-mode-badge accent" id="popAiPrimaryBadge">Eenmalig ~1,1 GB</span>
+          </span>
+          <span id="popAiPrimarySub">Herschrijft elke titel, uitleg en inleiding vlot in jouw gekozen schrijfstijl (100% lokaal).</span>
         </span>
       </button>
     </div>
@@ -453,16 +461,17 @@
     <button type="button" class="btn btn-surface btn-xs progress-cancel-btn" id="btnCancelProgress" hidden>Annuleren</button>
   </div>
 
-  <!-- TOAST STACK -->
-  <div id="toastStack" class="toast-stack" popover="manual" role="region" aria-label="Meldingen" aria-live="polite"></div>
+  <!-- TOAST STACK & ARIA LIVE FALLBACK -->
+  <div id="toastStack" class="toast-stack" popover="manual" role="region" aria-label="Meldingen"></div>
+  <div id="ariaLiveFallback" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
-  <!-- EXPORT MODAL (Formats first, compact Video controls below, 1-line Huisstijl link footer) -->
+  <!-- EXPORT MODAL (Formats first, compact Video controls below, 1-line Sjabloon picker footer) -->
   <dialog id="exportDialog" closedby="any" aria-labelledby="exportDialogTitle">
     <div class="modal-shell modal-lg" tabindex="-1" autofocus>
       <div class="modal-head">
         <div>
           <h2 id="exportDialogTitle">Exporteren</h2>
-          <p class="modal-sub">Kies het gewenste bestandstype — je huisstijl wordt automatisch toegepast.</p>
+          <p class="modal-sub">Kies het gewenste bestandstype — het gekozen sjabloon wordt automatisch toegepast.</p>
         </div>
         <button type="button" class="icon-btn" data-close-dialog="exportDialog" aria-label="Sluiten">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -554,11 +563,14 @@
       </div>
 
       <div class="modal-foot export-brand-foot">
-        <div class="export-brand-summary">
+        <div class="export-profile-pick">
           <span class="export-brand-dot" id="exportBrandDot"></span>
-          <span id="exportBrandSummaryText">Huisstijl: Standaard opmaak</span>
+          <label for="exportProfileSelect" class="export-profile-label">Sjabloon:</label>
+          <select id="exportProfileSelect" class="craft-select export-profile-select" aria-label="Sjabloon voor export">
+            <button><selectedcontent></selectedcontent></button>
+          </select>
         </div>
-        <button type="button" class="text-link" id="btnExportEditBrand">Huisstijl aanpassen…</button>
+        <button type="button" class="text-link" id="btnExportEditBrand">Sjablonen beheren…</button>
       </div>
     </div>
   </dialog>
@@ -569,7 +581,7 @@
       <div class="modal-head">
         <div>
           <h2 id="settingsDialogTitle">Instellingen</h2>
-          <p class="modal-sub">Huisstijl, lokale schrijfhulp en opnamevoorkeuren — alles blijft op je eigen computer.</p>
+          <p class="modal-sub">Sjablonen, lokale schrijfhulp, opnamevoorkeuren en updates — alles blijft op je eigen computer.</p>
         </div>
         <button type="button" class="icon-btn" data-close-dialog="settingsDialog" aria-label="Sluiten">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -577,49 +589,77 @@
       </div>
 
       <div class="modal-tabs" id="settingsTabs" role="tablist">
-        <button type="button" class="modal-tab active" role="tab" aria-selected="true" data-stab="branding">Huisstijl</button>
+        <button type="button" class="modal-tab active" role="tab" aria-selected="true" data-stab="branding">Sjablonen</button>
         <button type="button" class="modal-tab" role="tab" aria-selected="false" data-stab="ai">Schrijfhulp</button>
         <button type="button" class="modal-tab" role="tab" aria-selected="false" data-stab="recording">Opnemen</button>
+        <button type="button" class="modal-tab" role="tab" aria-selected="false" data-stab="updates">
+          <span>Updates</span>
+          <span class="tab-update-dot" id="tabUpdateDot" hidden></span>
+        </button>
       </div>
 
       <div class="modal-body">
-        <!-- TAB 1: HUISSTIJL -->
+        <!-- TAB 1: SJABLONEN (Meerdere opgeslagen sjablonen) -->
         <div id="stab-branding" class="stab-panel" role="tabpanel">
-          <div class="brand-top-grid">
-            <div class="field-group">
-              <label for="setCompany">Bedrijfs- of teamnaam</label>
-              <input type="text" id="setCompany" class="input" placeholder="Bijv. GuideSlide of jouw bedrijfsnaam">
+          <div class="profile-bar">
+            <div class="profile-bar-select">
+              <label for="setProfileSelect" class="sr-only">Actief sjabloon</label>
+              <select id="setProfileSelect" class="input craft-select" aria-label="Kies sjabloon">
+                <button><selectedcontent></selectedcontent></button>
+              </select>
             </div>
+            <div class="profile-bar-actions">
+              <button type="button" class="btn btn-surface btn-xs" id="btnNewProfile">+ Nieuw sjabloon</button>
+              <button type="button" class="btn btn-danger-soft btn-xs" id="btnDeleteProfile" hidden>Verwijderen</button>
+            </div>
+          </div>
 
+          <div class="profile-fields-grid">
             <div class="field-group">
-              <label>Accentkleur</label>
-              <div class="swatch-row" id="accentSwatches">
-                <button type="button" class="swatch" data-color="#1c1917" style="background:#1c1917" aria-label="Inktzwart"></button>
-                <button type="button" class="swatch" data-color="#2b59f0" style="background:#2b59f0" aria-label="GuideSlide Blauw"></button>
-                <button type="button" class="swatch" data-color="#0f766e" style="background:#0f766e" aria-label="Zeegroen"></button>
-                <button type="button" class="swatch" data-color="#b45309" style="background:#b45309" aria-label="Oker"></button>
-                <button type="button" class="swatch" data-color="#be123c" style="background:#be123c" aria-label="Bordeaux"></button>
-                <button type="button" class="swatch" data-color="#4f46e5" style="background:#4f46e5" aria-label="Indigo"></button>
-                <input type="color" id="setAccentCustom" class="color-picker" aria-label="Eigen accentkleur kiezen">
-              </div>
+              <label for="setProfileName">Naam van sjabloon</label>
+              <input type="text" id="setProfileName" class="input" placeholder="Bijv. Standaard, Intern of Klant A">
+            </div>
+            <div class="field-group">
+              <label for="setCompany">Koptekst / afzender (optioneel)</label>
+              <input type="text" id="setCompany" class="input" placeholder="Optioneel: jouw naam, team of project">
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label>Accentkleur</label>
+            <div class="swatch-row" id="accentSwatches">
+              <button type="button" class="swatch" data-color="#1c1917" style="background:#1c1917" aria-label="Inktzwart"></button>
+              <button type="button" class="swatch" data-color="#2b59f0" style="background:#2b59f0" aria-label="GuideSlide Blauw"></button>
+              <button type="button" class="swatch" data-color="#0f766e" style="background:#0f766e" aria-label="Zeegroen"></button>
+              <button type="button" class="swatch" data-color="#b45309" style="background:#b45309" aria-label="Oker"></button>
+              <button type="button" class="swatch" data-color="#be123c" style="background:#be123c" aria-label="Bordeaux"></button>
+              <button type="button" class="swatch" data-color="#4f46e5" style="background:#4f46e5" aria-label="Indigo"></button>
+              <span class="swatch-sep" aria-hidden="true"></span>
+              <label class="swatch-custom" id="accentCustomWrap" title="Kies een eigen accentkleur">
+                <input type="color" id="setAccentCustom" class="swatch-custom-input" aria-label="Eigen accentkleur kiezen">
+                <span class="swatch-custom-dot" id="accentCustomDot" aria-hidden="true">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                </span>
+                <span class="swatch-custom-label">Eigen</span>
+              </label>
             </div>
           </div>
 
           <div class="brand-import-card">
             <div class="brand-import-top">
               <div>
-                <strong>Logo &amp; sjablonen</strong>
-                <p class="muted-text">Je bedrijfslogo verschijnt automatisch op het voorblad en in alle 5 exports. Optioneel koppel je ook eigen Word- en PowerPoint-sjablonen.</p>
+                <strong>Logo &amp; gekoppelde bestanden</strong>
+                <p class="muted-text">Koppel voor dit sjabloon een eigen logo en optioneel een Word- of PowerPoint-bestand.</p>
               </div>
               <div class="brand-logo-preview" id="brandLogoPreview" hidden>
-                <img id="brandLogoImg" alt="Geïmporteerd bedrijfslogo">
+                <img id="brandLogoImg" alt="Logo van sjabloon">
               </div>
             </div>
 
             <div class="brand-format-list">
               <div class="brand-format-row">
                 <div class="brand-format-meta">
-                  <strong>Bedrijfslogo</strong>
+                  <strong>Logo</strong>
                   <span class="brand-file-pill" id="setLogoFile">Geen logo ingesteld</span>
                 </div>
                 <div class="brand-format-actions">
@@ -652,7 +692,7 @@
             </div>
 
             <div class="brand-import-actions" id="brandResetRow" hidden>
-              <button type="button" class="btn btn-danger-soft btn-xs" id="btnSettingsClearBrand">Alles terugzetten naar standaard</button>
+              <button type="button" class="btn btn-danger-soft btn-xs" id="btnSettingsClearBrand">Bestanden van dit sjabloon wissen</button>
             </div>
           </div>
 
@@ -748,6 +788,50 @@
           <div class="privacy-note-pill">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
             <span>Wachtwoordvelden worden altijd automatisch onleesbaar gemaakt en nooit opgeslagen.</span>
+          </div>
+        </div>
+
+        <!-- TAB 4: UPDATES (OTA) -->
+        <div id="stab-updates" class="stab-panel" role="tabpanel" hidden>
+          <div class="update-card">
+            <div class="update-card-head">
+              <div>
+                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.5.9</strong>
+                <span class="update-mode-sub" id="updateInstallMode">Geïnstalleerde app</span>
+              </div>
+              <span class="ai-pill-status" id="updateStatusBadge">Nog niet gecontroleerd</span>
+            </div>
+
+            <p class="muted-text" id="updateStatusText">
+              Controleer of er een nieuwere versie van GuideSlide beschikbaar is via het officiële GitHub-updatekanaal.
+            </p>
+
+            <details class="update-notes-details" id="updateNotesDetails" hidden>
+              <summary>Wat is er nieuw in deze versie?</summary>
+              <div class="update-notes-body" id="updateNotesBody"></div>
+            </details>
+
+            <div class="update-actions-row">
+              <button type="button" class="btn btn-ink-pill" id="btnInstallUpdate" hidden>
+                Nu bijwerken &amp; herstarten
+              </button>
+              <button type="button" class="btn btn-surface" id="btnCheckUpdates">
+                Controleren op updates
+              </button>
+              <button type="button" class="text-link" id="btnOpenReleasesPage">
+                Bekijk releases op GitHub
+              </button>
+            </div>
+          </div>
+
+          <label class="toggle-row">
+            <input type="checkbox" id="setAutoCheckUpdates">
+            <span>Automatisch controleren op updates bij het opstarten</span>
+          </label>
+
+          <div class="privacy-note-pill">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+            <span>Elke update wordt automatisch gecontroleerd met een SHA-256 controlegetal voordat GuideSlide bijwerkt.</span>
           </div>
         </div>
       </div>

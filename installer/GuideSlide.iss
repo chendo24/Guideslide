@@ -5,7 +5,7 @@
 ; - Gives the user an explicit, crystal-clear Dutch choice to KEEP or DELETE their saved manuals
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.8"
+  #define MyAppVersion "0.5.9"
 #endif
 
 #ifndef AppExePath
@@ -14,7 +14,7 @@
 
 #define MyAppName "GuideSlide"
 #define MyAppPublisher "GuideSlide"
-#define MyAppURL "https://github.com/chendo24/Guideslide"
+#define MyAppURL "https://github.com/chendo24/Guideslide-releases"
 #define MyAppExeName "Guideslide.exe"
 
 [Setup]
@@ -56,7 +56,7 @@ VersionInfoDescription={#MyAppName} Installatieprogramma
 Name: "nl"; MessagesFile: "compiler:Languages\Dutch.isl"
 
 [Messages]
-nl.ConfirmUninstall=Weet je zeker dat je %1 volledig wilt verwijderen?%n%nAlle instellingen, cache, huisstijl-sjablonen en gedownloade schrijfhulp-modellen worden ook netjes opgeruimd. Daarna kun je zelf kiezen of je je gemaakte handleidingen wilt bewaren of verwijderen.
+nl.ConfirmUninstall=Weet je zeker dat je %1 volledig wilt verwijderen?%n%nAlle gedownloade AI-taalmodellen (LLM's), instellingen, updates, cache en opgeslagen sjablonen worden ook direct verwijderd. Daarna kun je zelf kiezen of je je gemaakte handleidingen wilt bewaren of verwijderen.
 
 [Tasks]
 Name: "desktopicon"; Description: "Snelkoppeling op het bureaublad plaatsen"; GroupDescription: "Snelkoppelingen:"; Flags: checkedonce
@@ -70,10 +70,13 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} direct starten"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: IsOtaUpdate
 
 [UninstallDelete]
-; Clean up any stray portable WebView2 folder if one ever existed inside the install folder
+; Clean up any stray portable WebView2, local-ai or update folders inside the install directory
 Type: filesandordirs; Name: "{app}\Guideslide.exe.WebView2"
+Type: filesandordirs; Name: "{app}\local-ai"
+Type: filesandordirs; Name: "{app}\updates"
 
 [Code]
 const
@@ -119,7 +122,7 @@ begin
   Result := True;
 end;
 
-function HasUninstallSwitch(const SwitchName: String): Boolean;
+function HasCommandSwitch(const SwitchName: String): Boolean;
 var
   I: Integer;
 begin
@@ -132,6 +135,11 @@ begin
       Exit;
     end;
   end;
+end;
+
+function IsOtaUpdate(): Boolean;
+begin
+  Result := HasCommandSwitch('/OTAUPDATE');
 end;
 
 function IsDirCompletelyEmpty(const DirPath: String): Boolean;
@@ -190,7 +198,7 @@ begin
   Result := True;
   if not DirExists(DirPath) then
     Exit;
-  for Attempt := 1 to 8 do
+  for Attempt := 1 to 14 do
   begin
     if DelTree(DirPath, True, True, True) then
     begin
@@ -204,7 +212,8 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  LocalDataDir, RoamingDataDir, TempRoot, TempWvDir, ManualsDir: String;
+  LocalDataDir, LocalAiDir, LocalModelsDir, LocalUpdatesDir, LocalBrandDir: String;
+  RoamingDataDir, TempRoot, TempWvDir, TempUpdDir, ManualsDir: String;
   ManualCount: Integer;
   CountLine, BodyText: String;
   ButtonLabels: TArrayOfString;
@@ -212,13 +221,22 @@ var
 begin
   if CurUninstallStep = usPostUninstall then
   begin
-    // 1. Always remove ALL leftover GuideSlide app data cleanly:
-    //    - %LOCALAPPDATA%\Guideslide (AI models, WebView2 cache, imported brand templates & logos)
-    //    - %APPDATA%\Guideslide      (settings.json & config)
-    //    - %TEMP%\Guideslide-WebView2 (fallback temp directory, if any)
+    // 1. Always remove ALL downloaded LLMs (AI models) and leftover GuideSlide app data cleanly:
+    //    - Explicitly delete local-ai\models (*.gguf / *.part) FIRST so multi-GB LLMs are ALWAYS wiped
+    //      even if WebView2 takes a moment to release its lockfile!
+    //    - Then delete updates, brand templates, WebView2 cache, %LOCALAPPDATA%\Guideslide,
+    //      %APPDATA%\Guideslide, and any %TEMP%\Guideslide-* fallback directories.
     LocalDataDir := ExpandConstant('{localappdata}\Guideslide');
+    LocalAiDir := AddBackslash(LocalDataDir) + 'Guideslide\data\local-ai';
+    LocalModelsDir := AddBackslash(LocalAiDir) + 'models';
+    LocalUpdatesDir := AddBackslash(LocalDataDir) + 'Guideslide\data\updates';
+    LocalBrandDir := AddBackslash(LocalDataDir) + 'Guideslide\data\brand';
     RoamingDataDir := ExpandConstant('{userappdata}\Guideslide');
 
+    DeleteDirWithRetry(LocalModelsDir);
+    DeleteDirWithRetry(LocalAiDir);
+    DeleteDirWithRetry(LocalUpdatesDir);
+    DeleteDirWithRetry(LocalBrandDir);
     DeleteDirWithRetry(LocalDataDir);
     DeleteDirWithRetry(RoamingDataDir);
 
@@ -227,6 +245,8 @@ begin
     begin
       TempWvDir := AddBackslash(TempRoot) + 'Guideslide-WebView2';
       DeleteDirWithRetry(TempWvDir);
+      TempUpdDir := AddBackslash(TempRoot) + 'Guideslide-Updates';
+      DeleteDirWithRetry(TempUpdDir);
     end;
 
     // Remove the install folder if completely empty
@@ -242,7 +262,7 @@ begin
         // Empty folder with zero files inside -> clean up quietly
         DeleteDirWithRetry(ManualsDir);
       end
-      else if HasUninstallSwitch('/PURGEMANUALS') then
+      else if HasCommandSwitch('/PURGEMANUALS') then
       begin
         DeleteDirWithRetry(ManualsDir);
       end
@@ -257,7 +277,7 @@ begin
           CountLine := 'In je map Documenten staan nog bestanden in je handleidingenmap:';
 
         BodyText :=
-          'GuideSlide, alle instellingen, cache, huisstijl-sjablonen en gedownloade schrijfhulp-modellen zijn volledig verwijderd.' + #13#10 + #13#10 +
+          'GuideSlide, alle gedownloade AI-taalmodellen (LLM''s), instellingen, updates, cache en sjablonen zijn volledig verwijderd.' + #13#10 + #13#10 +
           CountLine + #13#10 +
           ManualsDir;
 

@@ -462,7 +462,7 @@ fn build_guide_body_xml(
     };
     let date_str = project.updated_at.format("%d-%m-%Y").to_string();
     let company = if project.branding.company_name.trim().is_empty() {
-        "Guideslide"
+        "Handleiding"
     } else {
         project.branding.company_name.trim()
     };
@@ -681,27 +681,37 @@ fn build_styles_xml(font: &str, accent: &str) -> String {
 
 fn build_header_xml(project: &Project, font: &str, accent: &str) -> String {
     let f = xml_escape(font);
+    let comp = project.branding.company_name.trim();
+    let header_text = if comp.is_empty() {
+        xml_escape(&project.title)
+    } else {
+        format!("{}  \u{2022}  {}", xml_escape(&project.title), xml_escape(comp))
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/main">
   <w:p>
     <w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="{accent}"/></w:pBdr><w:jc w:val="right"/></w:pPr>
-    <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="64748B"/><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{title}  •  {comp}</w:t></w:r>
+    <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="64748B"/><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{header_text}</w:t></w:r>
   </w:p>
 </w:hdr>"#,
-        title = xml_escape(&project.title),
-        comp = xml_escape(&project.branding.company_name),
     )
 }
 
 fn build_footer_xml(project: &Project, font: &str) -> String {
     let f = xml_escape(font);
+    let comp = project.branding.company_name.trim();
+    let prefix = if comp.is_empty() {
+        "Pagina ".to_string()
+    } else {
+        format!("{}  \u{2022}  Pagina ", xml_escape(comp))
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/main">
   <w:p>
     <w:pPr><w:jc w:val="center"/></w:pPr>
-    <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="94A3B8"/><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{comp}  •  Pagina </w:t></w:r>
+    <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="94A3B8"/><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{prefix}</w:t></w:r>
     <w:r><w:fldChar w:fldCharType="begin"/></w:r>
     <w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
     <w:r><w:fldChar w:fldCharType="separate"/></w:r>
@@ -709,10 +719,8 @@ fn build_footer_xml(project: &Project, font: &str) -> String {
     <w:r><w:fldChar w:fldCharType="end"/></w:r>
   </w:p>
 </w:ftr>"#,
-        comp = xml_escape(&project.branding.company_name),
     )
 }
-
 fn rgb_hex(c: [u8; 3]) -> String {
     format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }

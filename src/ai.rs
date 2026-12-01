@@ -40,8 +40,15 @@ pub struct AiPolishResult {
     pub warnings_found: usize,
     #[serde(default)]
     pub timed_out_steps: usize,
+    #[serde(default)]
+    pub used_llm: bool,
+    #[serde(default)]
+    pub llm_rewritten_steps: usize,
+    #[serde(default)]
+    pub tone_label: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct AiStepVisionResult {
     pub title: String,
@@ -260,10 +267,7 @@ fn download_file_with_progress(
                 let f = (downloaded as f32 / tot as f32).clamp(0.0, 1.0);
                 (
                     p_start + f * (p_end - p_start),
-                    format!(
-                        "Schrijfhulp downloaden: {mb:.0} van {tot_mb:.0} MB ({:.0}%)",
-                        f * 100.0
-                    ),
+                    format!("Schrijfhulp downloaden: {mb:.0} van {tot_mb:.0} MB"),
                 )
             } else {
                 (
@@ -702,6 +706,9 @@ fn build_offline_polish_from_analyses(
         labels_from_photos,
         warnings_found,
         timed_out_steps: 0,
+        used_llm: false,
+        llm_rewritten_steps: 0,
+        tone_label: String::new(),
     }
 }
 
@@ -791,6 +798,7 @@ daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of
 
     let mut timed_out_steps = 0usize;
     let mut consecutive_timeouts = 0usize;
+    let mut llm_rewritten_steps = 0usize;
 
     for (i, step) in project.steps.iter().enumerate() {
         if local_llm::is_cancelled() {
@@ -799,7 +807,7 @@ daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of
 
         let frac_start = 0.20 + 0.66 * (i as f32 / total_steps as f32);
         let frac_span = 0.66 / total_steps as f32;
-        let label_msg = format!("Stap {} van {} herschrijven…", i + 1, total_steps);
+        let label_msg = format!("Tekst van stap {} van {} herschrijven…", i + 1, total_steps);
         on_progress(frac_start, label_msg.clone());
 
         let an = &analyses[i];
@@ -931,23 +939,25 @@ daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of
 
         let (ai_title, ai_desc, _ai_tip) = parse_step_lines(&outcome.text);
 
-        let final_title = ai_title
-            .filter(|t| {
-                is_valid_dutch_output(t, 4)
-                    && t.chars().count() <= 68
-                    && !is_mostly_uppercase(t)
-                    && !t.eq_ignore_ascii_case(project.title.trim())
-                    && cur_screen
-                        .as_deref()
-                        .map_or(true, |scr| !t.eq_ignore_ascii_case(scr.trim()))
-            })
-            .unwrap_or_else(|| fallback.title.clone());
-        let mut final_desc = ai_desc
-            .filter(|d| {
-                is_valid_dutch_output(d, 18)
-                    && description_matches_action(d, eff_label, typed_shown.as_deref())
-            })
-            .unwrap_or_else(|| fallback.description.clone());
+        let accepted_title = ai_title.filter(|t| {
+            is_valid_dutch_output(t, 4)
+                && t.chars().count() <= 68
+                && !is_mostly_uppercase(t)
+                && !t.eq_ignore_ascii_case(project.title.trim())
+                && cur_screen
+                    .as_deref()
+                    .map_or(true, |scr| !t.eq_ignore_ascii_case(scr.trim()))
+        });
+        let accepted_desc = ai_desc.filter(|d| {
+            is_valid_dutch_output(d, 18)
+                && description_matches_action(d, eff_label, typed_shown.as_deref())
+        });
+        if accepted_title.is_some() || accepted_desc.is_some() {
+            llm_rewritten_steps += 1;
+        }
+
+        let final_title = accepted_title.unwrap_or_else(|| fallback.title.clone());
+        let mut final_desc = accepted_desc.unwrap_or_else(|| fallback.description.clone());
         if !final_desc.is_empty()
             && !final_desc.ends_with('.')
             && !final_desc.ends_with('!')
@@ -1069,6 +1079,9 @@ daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of
         labels_from_photos: baseline.labels_from_photos,
         warnings_found: baseline.warnings_found,
         timed_out_steps,
+        used_llm: true,
+        llm_rewritten_steps,
+        tone_label: cfg.tone.clone(),
     })
 }
 
@@ -1346,6 +1359,7 @@ fn parse_cover_lines(raw: &str) -> (Option<String>, Option<String>, Option<Strin
 }
 
 /// Reads the clicked button text 100% locally using Windows' built-in text recognition.
+#[allow(dead_code)]
 pub fn analyze_step_vision(
     step: &Step,
     project_dir: &Path,

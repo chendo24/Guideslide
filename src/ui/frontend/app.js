@@ -17,6 +17,12 @@ const state = {
   aiInstalledPresets: [],
   canUndo: false,
   canRedo: false,
+  appVersion: '0.5.9',
+  installModeLabel: '',
+  latestUpdate: null,
+  updateChecking: false,
+  updateError: null,
+  queuedToasts: [],
 
   view: 'editor',        // 'library' | 'editor'
   editorMode: 'step',    // 'step' | 'document'
@@ -195,6 +201,7 @@ function wireDialogs() {
         state.settingsDraft = null;
         applyBrandingAndTheme();
       }
+      flushQueuedToastsIfNoModal();
     });
     if (!('closedBy' in HTMLDialogElement.prototype) && dlg.getAttribute('closedby') === 'any') {
       let pressedOutside = false;
@@ -279,6 +286,9 @@ window.__gs_receive = function (msg) {
       state.aiInstalledPresets = data.ai_installed_presets || [];
       state.canUndo = Boolean(data.can_undo);
       state.canRedo = Boolean(data.can_redo);
+      if (data.app_version) state.appVersion = data.app_version;
+      if (data.install_mode_label) state.installModeLabel = data.install_mode_label;
+      if (data.latest_update !== undefined) state.latestUpdate = data.latest_update;
       state.imgRev++;
 
       if (switchedProject) {
@@ -387,6 +397,40 @@ window.__gs_receive = function (msg) {
       if (data.clear_progress) hideProgress();
       showToast(data.kind || 'info', data.title || '', data.message || '');
       break;
+    case 'update_status':
+      state.updateChecking = Boolean(data.checking);
+      if (data.info) state.latestUpdate = data.info;
+      state.updateError = data.error || null;
+      renderUpdateIndicators();
+      syncUpdatesTab();
+      break;
+    case 'update_available':
+      if (data.info) state.latestUpdate = data.info;
+      renderUpdateIndicators();
+      syncUpdatesTab();
+      if (!state.recording && state.latestUpdate?.update_available) {
+        const ver = state.latestUpdate.latest_version;
+        showToast(
+          'info',
+          `Update v${ver} beschikbaar`,
+          'Er staat een nieuwe versie van GuideSlide klaar met verbeteringen.',
+          [
+            {
+              label: 'Nu bijwerken',
+              onClick: () => {
+                flushAllPendingSaves();
+                sendIpc('install_update');
+              },
+            },
+            {
+              label: 'Details',
+              onClick: () => openSettingsModal('updates'),
+            },
+          ],
+          { suppressWhenModalOpen: true, duration: 14000 }
+        );
+      }
+      break;
     case 'error':
       if (data.clear_progress !== false) hideProgress();
       showToast('error', 'Melding', data.message || 'Er ging iets mis.');
@@ -394,19 +438,49 @@ window.__gs_receive = function (msg) {
   }
 };
 
+function getProfilesList(s) {
+  if (!s) return [];
+  if (Array.isArray(s.profiles) && s.profiles.length > 0) return s.profiles;
+  return [{ id: 'default', name: 'Standaard', branding: s.branding || {} }];
+}
+
+function getActiveProfile(s) {
+  const list = getProfilesList(s);
+  if (!list.length) return null;
+  return list.find((p) => p.id === s.active_profile_id) || list[0];
+}
+
+function syncActiveProfileBranding(s) {
+  if (!s) return;
+  const active = getActiveProfile(s);
+  if (active) {
+    s.active_profile_id = active.id;
+    s.branding = cloneJson(active.branding);
+  }
+}
+
 function mergeExternalSettingsIntoDraft(draft, fresh) {
   if (!draft || !fresh) return;
-  const db = draft.branding;
-  const fb = fresh.branding;
-  db.logo_path = fb.logo_path;
-  db.logo_source_name = fb.logo_source_name;
-  db.docx_template_path = fb.docx_template_path;
-  db.docx_source_name = fb.docx_source_name;
-  db.pptx_template_path = fb.pptx_template_path;
-  db.pptx_source_name = fb.pptx_source_name;
-  db.template_source_name = fb.template_source_name;
-  db.font_name = fb.font_name;
-  db.accent_color = [...(fb.accent_color || [43, 89, 240])];
+  const freshList = getProfilesList(fresh);
+  const prevById = new Map(getProfilesList(draft).map((p) => [p.id, p]));
+  draft.profiles = freshList.map((fp) => {
+    const prev = prevById.get(fp.id);
+    if (!prev) return cloneJson(fp);
+    const merged = cloneJson(prev);
+    // Keep unsaved name/company/show_step_numbers while refreshing disk-backed files & accent
+    merged.branding.logo_path = fp.branding.logo_path;
+    merged.branding.logo_source_name = fp.branding.logo_source_name;
+    merged.branding.docx_template_path = fp.branding.docx_template_path;
+    merged.branding.docx_source_name = fp.branding.docx_source_name;
+    merged.branding.pptx_template_path = fp.branding.pptx_template_path;
+    merged.branding.pptx_source_name = fp.branding.pptx_source_name;
+    merged.branding.template_source_name = fp.branding.template_source_name;
+    merged.branding.font_name = fp.branding.font_name;
+    merged.branding.accent_color = [...(fp.branding.accent_color || [43, 89, 240])];
+    return merged;
+  });
+  draft.active_profile_id = fresh.active_profile_id;
+  syncActiveProfileBranding(draft);
   if (fresh.ai?.builtin_preset && state.aiInstalledPresets.includes(fresh.ai.builtin_preset)) {
     draft.ai.builtin_preset = fresh.ai.builtin_preset;
   }
@@ -445,7 +519,8 @@ function applyBrandingAndTheme() {
   const dark = Boolean(state.settings?.dark_mode);
   root.dataset.theme = dark ? 'dark' : 'light';
 
-  const [r, g, b] = activeSettings.branding?.accent_color || [43, 89, 240];
+  const activeProf = getActiveProfile(activeSettings);
+  const [r, g, b] = activeProf?.branding?.accent_color || activeSettings.branding?.accent_color || [43, 89, 240];
   root.style.setProperty('--accent-r', r);
   root.style.setProperty('--accent-g', g);
   root.style.setProperty('--accent-b', b);
@@ -472,6 +547,7 @@ function renderAll() {
 
   syncAiMenuState();
   syncHistoryButtons();
+  renderUpdateIndicators();
   syncRailClasses();
   renderViewVisibility();
   renderLibrary();
@@ -480,6 +556,19 @@ function renderAll() {
     syncSettingsDialogValues();
   }
   syncExportDialogValues();
+}
+
+function renderUpdateIndicators() {
+  const avail = Boolean(state.latestUpdate?.update_available);
+  const ver = state.latestUpdate?.latest_version || '';
+  const railBtn = document.getElementById('btnRailUpdate');
+  const railLbl = document.getElementById('railUpdateLabel');
+  const toggleDot = document.getElementById('railToggleUpdateDot');
+  const tabDot = document.getElementById('tabUpdateDot');
+  if (railBtn) railBtn.hidden = !avail;
+  if (railLbl && avail) railLbl.textContent = `Update v${ver} beschikbaar`;
+  if (toggleDot) toggleDot.hidden = !avail;
+  if (tabDot) tabDot.hidden = !avail;
 }
 
 function syncAiMenuState() {
@@ -492,15 +581,19 @@ function syncAiMenuState() {
   popStatus.textContent = aiReady ? 'Klaar op deze pc' : 'Nog niet gedownload';
 
   const primaryTitle = document.getElementById('popAiPrimaryTitle');
+  const primaryBadge = document.getElementById('popAiPrimaryBadge');
   const primarySub = document.getElementById('popAiPrimarySub');
   const sizeLabel = preset === 'Qwen3B' ? '~2,0 GB' : preset === 'Qwen15B' ? '~1,1 GB' : '~400 MB';
+  const tone = normalizeToneValue(state.settings?.ai?.tone);
 
   if (aiReady) {
-    primaryTitle.textContent = "Foto's checken & teksten herschrijven";
-    primarySub.textContent = 'Leest je screenshots, checkt foutjes en schrijft vlotte uitleg + tips';
+    primaryTitle.textContent = 'Alles herschrijven met AI';
+    if (primaryBadge) primaryBadge.textContent = 'Lokaal taalmodel';
+    primarySub.textContent = `Herschrijft elke titel, uitleg en inleiding in '${tone}' (inclusief foto-controle).`;
   } else {
-    primaryTitle.textContent = 'Schrijfhulp downloaden';
-    primarySub.textContent = `Eenmalig ${sizeLabel} • Alles op je eigen computer`;
+    primaryTitle.textContent = 'AI-schrijfhulp downloaden';
+    if (primaryBadge) primaryBadge.textContent = `Eenmalig ${sizeLabel}`;
+    primarySub.textContent = 'Herschrijft elke titel, uitleg en inleiding vlot in jouw schrijfstijl (100% lokaal).';
   }
 }
 
@@ -816,7 +909,7 @@ function computeNormalizedCrop(step) {
     }
   }
   if (step.crop_mode === 'SmartZoom') {
-    const zoom = Math.min(3.5, Math.max(1.0, step.zoom_level || 1.0));
+    const zoom = Math.min(5.0, Math.max(1.0, step.zoom_level || 1.0));
     if (zoom > 1.02) {
       const cw = 1 / zoom;
       const ch = 1 / zoom;
@@ -1333,24 +1426,53 @@ function switchSettingsTab(stab) {
 function syncSettingsDialogValues() {
   const s = state.settingsDraft || state.settings;
   if (!s) return;
-  const b = s.branding || {};
+  const profiles = getProfilesList(s);
+  const prof = getActiveProfile(s);
+  if (!prof) return;
+  const b = prof.branding || {};
 
-  // Tab 1: Huisstijl
-  setValSafe('setCompany', b.company_name || 'GuideSlide');
+  // Tab 1: Sjablonen (multi-profile selector + fields)
+  const profSel = document.getElementById('setProfileSelect');
+  if (profSel) {
+    profSel.innerHTML = '<button><selectedcontent></selectedcontent></button>';
+    profiles.forEach((p) => {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = p.name || 'Sjabloon';
+      profSel.appendChild(opt);
+    });
+    profSel.value = prof.id;
+  }
+  const delProfBtn = document.getElementById('btnDeleteProfile');
+  if (delProfBtn) delProfBtn.hidden = profiles.length <= 1;
+
+  setValSafe('setProfileName', prof.name || '');
+  setValSafe('setCompany', b.company_name || '');
+
   const hex = rgbToHex(b.accent_color || [43, 89, 240]);
   document.getElementById('setAccentCustom').value = hex;
+  let matchedPreset = false;
   document.querySelectorAll('#accentSwatches .swatch').forEach((sw) => {
-    sw.classList.toggle('active', sw.dataset.color.toLowerCase() === hex.toLowerCase());
+    const hit = sw.dataset.color.toLowerCase() === hex.toLowerCase();
+    sw.classList.toggle('active', hit);
+    if (hit) matchedPreset = true;
   });
+  const customWrap = document.getElementById('accentCustomWrap');
+  const customDot = document.getElementById('accentCustomDot');
+  if (customWrap && customDot) {
+    customWrap.classList.toggle('active', !matchedPreset);
+    customDot.style.background = matchedPreset ? '' : hex;
+  }
+
   document.getElementById('setShowNumbers').checked = Boolean(b.show_step_numbers);
 
   const hasLogo = Boolean(b.logo_path);
   document.getElementById('brandLogoPreview').hidden = !hasLogo;
   if (hasLogo) {
-    document.getElementById('brandLogoImg').src = `/api/brand/logo?v=${state.imgRev}`;
+    document.getElementById('brandLogoImg').src = `/api/brand/logo?profile=${encodeURIComponent(prof.id)}&v=${state.imgRev}`;
   }
 
-  const logoName = b.logo_path ? (b.logo_source_name || 'Eigen bedrijfslogo') : null;
+  const logoName = b.logo_path ? (b.logo_source_name || 'Eigen logo') : null;
   const wordName = b.docx_template_path ? (b.docx_source_name || b.template_source_name || 'Word-sjabloon') : null;
   const pptxName = b.pptx_template_path ? (b.pptx_source_name || b.template_source_name || 'PowerPoint-sjabloon') : null;
 
@@ -1402,6 +1524,83 @@ function syncSettingsDialogValues() {
   // Tab 3: Opnemen
   document.getElementById('setDefCrop').value = s.default_crop_mode || 'SmartZoom';
   document.getElementById('setCaptureShortcuts').checked = Boolean(s.capture_shortcuts);
+
+  // Tab 4: Updates
+  const autoUpd = document.getElementById('setAutoCheckUpdates');
+  if (autoUpd) autoUpd.checked = s.auto_check_updates !== false;
+  syncUpdatesTab();
+}
+
+function syncUpdatesTab() {
+  const verEl = document.getElementById('updateCurrentVer');
+  const modeEl = document.getElementById('updateInstallMode');
+  const badgeEl = document.getElementById('updateStatusBadge');
+  const textEl = document.getElementById('updateStatusText');
+  const notesDet = document.getElementById('updateNotesDetails');
+  const notesBody = document.getElementById('updateNotesBody');
+  const installBtn = document.getElementById('btnInstallUpdate');
+  const checkBtn = document.getElementById('btnCheckUpdates');
+  if (!verEl || !badgeEl) return;
+
+  verEl.textContent = `GuideSlide v${state.appVersion}`;
+  if (modeEl) modeEl.textContent = state.installModeLabel || 'Windows-app';
+
+  if (state.updateChecking) {
+    badgeEl.classList.remove('ready');
+    badgeEl.textContent = 'Controleren…';
+    if (textEl) textEl.textContent = 'Verbinding maken met het officiële GuideSlide-updatekanaal…';
+    if (installBtn) installBtn.hidden = true;
+    if (checkBtn) checkBtn.disabled = true;
+    if (notesDet) notesDet.hidden = true;
+    return;
+  }
+
+  if (checkBtn) checkBtn.disabled = false;
+
+  if (state.updateError) {
+    badgeEl.classList.remove('ready');
+    badgeEl.textContent = 'Geen verbinding';
+    if (textEl) textEl.textContent = state.updateError;
+    if (installBtn) installBtn.hidden = true;
+    if (notesDet) notesDet.hidden = true;
+    return;
+  }
+
+  const info = state.latestUpdate;
+  if (info?.update_available) {
+    badgeEl.classList.add('ready');
+    badgeEl.textContent = `Update v${info.latest_version} beschikbaar`;
+    if (textEl) {
+      textEl.textContent = info.uses_installer
+        ? `Versie v${info.latest_version} staat klaar. GuideSlide downloadt de update, controleert het SHA-256 controlegetal en start daarna automatisch opnieuw op.`
+        : `Versie v${info.latest_version} staat klaar. GuideSlide werkt je draagbare versie veilig bij en start direct opnieuw op.`;
+    }
+    if (installBtn) {
+      installBtn.hidden = false;
+      installBtn.textContent = `Bijwerken naar v${info.latest_version}`;
+    }
+    if (notesDet && notesBody) {
+      const hasNotes = Boolean((info.notes || '').trim());
+      notesDet.hidden = !hasNotes;
+      notesBody.textContent = info.notes || '';
+    }
+  } else if (info) {
+    badgeEl.classList.add('ready');
+    badgeEl.textContent = 'Up-to-date ✓';
+    if (textEl) {
+      textEl.textContent = `Je gebruikt de nieuwste versie van GuideSlide (v${info.current_version}).`;
+    }
+    if (installBtn) installBtn.hidden = true;
+    if (notesDet) notesDet.hidden = true;
+  } else {
+    badgeEl.classList.remove('ready');
+    badgeEl.textContent = 'Gereed';
+    if (textEl) {
+      textEl.textContent = 'Klik op Controleren op updates om direct te kijken of er een nieuwere versie beschikbaar is.';
+    }
+    if (installBtn) installBtn.hidden = true;
+    if (notesDet) notesDet.hidden = true;
+  }
 }
 
 function syncExportDialogValues() {
@@ -1417,37 +1616,36 @@ function syncExportDialogValues() {
     b.classList.toggle('active', b.dataset.pace === pace);
   });
 
-  const b = state.settings.branding || {};
+  const profiles = getProfilesList(state.settings);
+  const prof = getActiveProfile(state.settings);
+  const b = prof?.branding || state.settings.branding || {};
+
+  const expSel = document.getElementById('exportProfileSelect');
+  if (expSel && prof) {
+    expSel.innerHTML = '<button><selectedcontent></selectedcontent></button>';
+    profiles.forEach((p) => {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = p.name || 'Sjabloon';
+      expSel.appendChild(opt);
+    });
+    expSel.value = prof.id;
+  }
+
   const wordName = b.docx_template_path ? (b.docx_source_name || b.template_source_name || 'Word-sjabloon') : null;
   const pptxName = b.pptx_template_path ? (b.pptx_source_name || b.template_source_name || 'PowerPoint-thema') : null;
-  const logoName = b.logo_path ? (b.logo_source_name || 'Bedrijfslogo') : null;
 
   const docxDesc = document.getElementById('docxCardDesc');
   if (docxDesc) {
     docxDesc.textContent = wordName
       ? `Plaatst je handleiding direct in '${wordName}' met behoud van kop- en voettekst.`
-      : 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en optioneel jouw eigen briefpapier.';
+      : 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en optioneel jouw eigen sjabloon.';
   }
   const pptxDesc = document.getElementById('pptxCardDesc');
   if (pptxDesc) {
     pptxDesc.textContent = pptxName
       ? `Gebruikt het kleurenpalet en lettertype van '${pptxName}' met bewerkbare vormen.`
       : 'Presentatie waarin je elke afbeelding, cirkel en tekst nog los kunt aanpassen.';
-  }
-
-  const parts = [];
-  if (b.company_name && b.company_name.trim() && b.company_name.trim() !== 'GuideSlide') {
-    parts.push(b.company_name.trim());
-  }
-  if (logoName) parts.push('Eigen logo');
-  if (wordName) parts.push(`Word: ${wordName}`);
-  if (pptxName) parts.push(`PowerPoint: ${pptxName}`);
-
-  const summaryEl = document.getElementById('exportBrandSummaryText');
-  if (summaryEl) {
-    summaryEl.textContent = parts.length
-      ? `Huisstijl: ${parts.join(' · ')}`
-      : 'Huisstijl: Standaard opmaak';
   }
 }
 
@@ -1497,8 +1695,23 @@ function hideProgress() {
   }
 }
 
-function showToast(kind, title, message, actions = []) {
+function flushQueuedToastsIfNoModal() {
+  if (document.querySelector('dialog[open]') || state.queuedToasts.length === 0) return;
+  const queued = state.queuedToasts.splice(0);
+  queued.forEach((t) => showToast(t.kind, t.title, t.message, t.actions, { ...t.options, suppressWhenModalOpen: false }));
+}
+
+function showToast(kind, title, message, actions = [], options = {}) {
+  // Suppress background toasts while a modal dialog is open; show once dismissed (WCAG/top-layer)
+  if (options.suppressWhenModalOpen && document.querySelector('dialog[open]')) {
+    state.queuedToasts.push({ kind, title, message, actions, options });
+    return;
+  }
+
   const stack = document.getElementById('toastStack');
+  const priorFocus = document.activeElement instanceof HTMLElement && !stack.contains(document.activeElement)
+    ? document.activeElement
+    : null;
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.innerHTML = `
@@ -1520,6 +1733,9 @@ function showToast(kind, title, message, actions = []) {
     el.remove();
     if (stack.children.length === 0) {
       hidePopoverSafe('toastStack');
+      if (hadFocus && priorFocus && priorFocus.isConnected) {
+        try { priorFocus.focus(); } catch (_) {}
+      }
     } else if (hadFocus && nextFocus) {
       nextFocus.focus();
     }
@@ -1535,7 +1751,10 @@ function showToast(kind, title, message, actions = []) {
       b.type = 'button';
       b.className = 'btn btn-surface btn-xs';
       b.textContent = a.label;
-      b.addEventListener('click', a.onClick);
+      b.addEventListener('click', () => {
+        dismiss();
+        a.onClick();
+      });
       row.appendChild(b);
     });
     el.appendChild(row);
@@ -1544,12 +1763,18 @@ function showToast(kind, title, message, actions = []) {
   stack.appendChild(el);
   promoteTopLayer(stack);
 
+  const announcement = `${title}. ${message}${actions.length ? ' Acties beschikbaar.' : ''}`;
   if (typeof document.ariaNotify === 'function') {
-    const announcement = `${title}. ${message}${actions.length ? ' Acties beschikbaar.' : ''}`;
     try { document.ariaNotify(announcement); } catch (_) {}
+  } else {
+    const live = document.getElementById('ariaLiveFallback');
+    if (live) {
+      live.textContent = '';
+      requestAnimationFrame(() => { live.textContent = announcement; });
+    }
   }
 
-  const duration = actions.length ? 9000 : 5500;
+  const duration = options.duration || (actions.length ? 9000 : 5500);
   let timerId = null;
   const scheduleDismiss = () => {
     clearTimeout(timerId);
@@ -1791,6 +2016,10 @@ function wireEvents() {
     closeRailOverlayIfNarrow();
     openSettingsModal('branding');
   });
+  document.getElementById('btnRailUpdate').addEventListener('click', () => {
+    closeRailOverlayIfNarrow();
+    openSettingsModal('updates');
+  });
 
   // Confirm Dialog OK
   document.getElementById('btnConfirmOk').addEventListener('click', () => {
@@ -1982,12 +2211,6 @@ function wireEvents() {
     sendIpc('update_step', { id: sel.step.id, zoom_level: parseFloat(e.target.value) });
   });
 
-  document.getElementById('btnQuickRecognize').addEventListener('click', () => {
-    flushAllPendingSaves();
-    const sel = getSelectedStep();
-    if (sel && sel.step.screenshot_file) sendIpc('vision_step', { id: sel.step.id });
-  });
-
   document.getElementById('btnClearBlurs').addEventListener('click', () => {
     const sel = getSelectedStep();
     if (!sel) return;
@@ -2125,6 +2348,16 @@ function wireEvents() {
   });
 
   const exportDlg = document.getElementById('exportDialog');
+  document.getElementById('exportProfileSelect').addEventListener('change', (e) => {
+    if (!state.settings) return;
+    const pid = e.target.value;
+    state.settings.active_profile_id = pid;
+    syncActiveProfileBranding(state.settings);
+    applyBrandingAndTheme();
+    syncExportDialogValues();
+    sendIpc('select_profile', { id: pid });
+  });
+
   document.getElementById('btnExportEditBrand').addEventListener('click', async () => {
     await closeDialogAnimated(exportDlg);
     openSettingsModal('branding');
@@ -2154,44 +2387,110 @@ function wireEvents() {
     sendIpc('export_html');
   });
 
-  // Settings Modal: Tabs, Brand Imports, Draft-Buffered Controls
+  // Settings Modal: Tabs, Multi-Profile Sjablonen, Draft-Buffered Controls & Updates
   document.querySelectorAll('#settingsTabs .modal-tab').forEach((tab) => {
     tab.addEventListener('click', () => switchSettingsTab(tab.dataset.stab));
   });
 
+  const activeDraftProfile = () => (state.settingsDraft ? getActiveProfile(state.settingsDraft) : null);
+
+  document.getElementById('setProfileSelect').addEventListener('change', (e) => {
+    if (!state.settingsDraft) return;
+    state.settingsDraft.active_profile_id = e.target.value;
+    syncActiveProfileBranding(state.settingsDraft);
+    applyBrandingAndTheme();
+    syncSettingsDialogValues();
+  });
+
+  document.getElementById('btnNewProfile').addEventListener('click', () => {
+    sendIpc('create_profile', {});
+  });
+
+  document.getElementById('btnDeleteProfile').addEventListener('click', () => {
+    const prof = activeDraftProfile();
+    if (!prof || getProfilesList(state.settingsDraft).length <= 1) return;
+    openConfirm(
+      'Sjabloon verwijderen?',
+      `Weet je zeker dat je het sjabloon '${prof.name}' en de gekoppelde bestanden wilt verwijderen?`,
+      'Verwijderen',
+      () => sendIpc('delete_profile', { id: prof.id })
+    );
+  });
+
   document.querySelectorAll('[data-import-brand]').forEach((btn) => {
-    btn.addEventListener('click', () => sendIpc('import_brand', { target: btn.dataset.importBrand || 'all' }));
+    btn.addEventListener('click', () => {
+      const prof = activeDraftProfile();
+      sendIpc('import_brand', {
+        target: btn.dataset.importBrand || 'all',
+        profile_id: prof?.id,
+      });
+    });
   });
   document.querySelectorAll('[data-clear-brand]').forEach((btn) => {
-    btn.addEventListener('click', () => sendIpc('clear_brand', { target: btn.dataset.clearBrand || 'all' }));
+    btn.addEventListener('click', () => {
+      const prof = activeDraftProfile();
+      sendIpc('clear_brand', {
+        target: btn.dataset.clearBrand || 'all',
+        profile_id: prof?.id,
+      });
+    });
   });
-  document.getElementById('btnSettingsClearBrand').addEventListener('click', () =>
-    sendIpc('clear_brand', { target: 'all' })
-  );
+  document.getElementById('btnSettingsClearBrand').addEventListener('click', () => {
+    const prof = activeDraftProfile();
+    sendIpc('clear_brand', { target: 'all', profile_id: prof?.id });
+  });
+
+  document.getElementById('setProfileName').addEventListener('input', (e) => {
+    const prof = activeDraftProfile();
+    if (!prof) return;
+    prof.name = e.target.value;
+    const opt = document.querySelector(`#setProfileSelect option[value="${CSS.escape(prof.id)}"]`);
+    if (opt) opt.textContent = e.target.value.trim() || 'Sjabloon';
+  });
 
   document.getElementById('setCompany').addEventListener('input', (e) => {
-    if (state.settingsDraft) state.settingsDraft.branding.company_name = e.target.value;
+    const prof = activeDraftProfile();
+    if (!prof || !state.settingsDraft) return;
+    prof.branding.company_name = e.target.value;
+    syncActiveProfileBranding(state.settingsDraft);
   });
 
   document.querySelectorAll('#accentSwatches .swatch').forEach((sw) => {
     sw.addEventListener('click', () => {
-      if (!state.settingsDraft) return;
-      state.settingsDraft.branding.accent_color = hexToRgb(sw.dataset.color);
+      const prof = activeDraftProfile();
+      if (!prof || !state.settingsDraft) return;
+      prof.branding.accent_color = hexToRgb(sw.dataset.color);
+      syncActiveProfileBranding(state.settingsDraft);
       applyBrandingAndTheme();
       syncSettingsDialogValues();
     });
   });
   document.getElementById('setAccentCustom').addEventListener('input', (e) => {
-    if (!state.settingsDraft) return;
-    state.settingsDraft.branding.accent_color = hexToRgb(e.target.value);
+    const prof = activeDraftProfile();
+    if (!prof || !state.settingsDraft) return;
+    const hex = e.target.value;
+    prof.branding.accent_color = hexToRgb(hex);
+    syncActiveProfileBranding(state.settingsDraft);
     applyBrandingAndTheme();
+    let matchedPreset = false;
     document.querySelectorAll('#accentSwatches .swatch').forEach((sw) => {
-      sw.classList.toggle('active', sw.dataset.color.toLowerCase() === e.target.value.toLowerCase());
+      const hit = sw.dataset.color.toLowerCase() === hex.toLowerCase();
+      sw.classList.toggle('active', hit);
+      if (hit) matchedPreset = true;
     });
+    const customWrap = document.getElementById('accentCustomWrap');
+    const customDot = document.getElementById('accentCustomDot');
+    if (customWrap && customDot) {
+      customWrap.classList.toggle('active', !matchedPreset);
+      customDot.style.background = matchedPreset ? '' : hex;
+    }
   });
 
   document.getElementById('setShowNumbers').addEventListener('change', (e) => {
-    if (state.settingsDraft) state.settingsDraft.branding.show_step_numbers = e.target.checked;
+    const prof = activeDraftProfile();
+    if (!prof || !state.settingsDraft) return;
+    prof.branding.show_step_numbers = e.target.checked;
+    syncActiveProfileBranding(state.settingsDraft);
   });
 
   document.querySelectorAll('input[name="builtinPreset"]').forEach((r) => {
@@ -2214,6 +2513,25 @@ function wireEvents() {
     if (state.settingsDraft) state.settingsDraft.capture_shortcuts = e.target.checked;
   });
 
+  document.getElementById('setAutoCheckUpdates').addEventListener('change', (e) => {
+    if (state.settingsDraft) state.settingsDraft.auto_check_updates = e.target.checked;
+  });
+
+  document.getElementById('btnCheckUpdates').addEventListener('click', () => {
+    sendIpc('check_updates');
+  });
+
+  document.getElementById('btnInstallUpdate').addEventListener('click', () => {
+    flushAllPendingSaves();
+    closeDialogAnimated(document.getElementById('settingsDialog'));
+    sendIpc('install_update');
+  });
+
+  document.getElementById('btnOpenReleasesPage').addEventListener('click', () => {
+    const url = state.latestUpdate?.release_url || 'https://github.com/chendo24/Guideslide-releases/releases';
+    sendIpc('open_url', { url });
+  });
+
   document.getElementById('btnSettingsInstallAi').addEventListener('click', () => {
     const preset = state.settingsDraft?.ai?.builtin_preset || state.settings?.ai?.builtin_preset || 'Qwen15B';
     sendIpc('install_builtin_ai', { preset });
@@ -2231,11 +2549,17 @@ function wireEvents() {
   document.getElementById('btnSaveSettings').addEventListener('click', () => {
     if (!state.settingsDraft) return;
     const s = state.settingsDraft;
-    s.branding.company_name = document.getElementById('setCompany').value.trim() || 'GuideSlide';
-    s.branding.show_step_numbers = document.getElementById('setShowNumbers').checked;
+    const prof = getActiveProfile(s);
+    if (prof) {
+      prof.name = document.getElementById('setProfileName').value.trim() || prof.name || 'Standaard';
+      prof.branding.company_name = document.getElementById('setCompany').value.trim();
+      prof.branding.show_step_numbers = document.getElementById('setShowNumbers').checked;
+      syncActiveProfileBranding(s);
+    }
     s.ai.tone = document.getElementById('setAiTone').value;
     s.default_crop_mode = document.getElementById('setDefCrop').value;
     s.capture_shortcuts = document.getElementById('setCaptureShortcuts').checked;
+    s.auto_check_updates = document.getElementById('setAutoCheckUpdates').checked;
 
     state.settings = cloneJson(s);
     state.settingsDraft = null;

@@ -257,15 +257,24 @@ pub fn export_pdf(
                 c.restore_state();
             }
 
-            // Company & Date pill text (leave room for logo if present)
+            // Optional label & Date pill text (leave room for logo if present)
             let header_text_w = PAGE_W - MARGIN * 2.0 - if logo_data.is_some() { 144.0 } else { 0.0 };
             let date_str = project.updated_at.format("%d-%m-%Y").to_string();
-            let top_meta = format!(
-                "HANDLEIDING  •  {}  •  {} STAPPEN  •  {}",
-                project.branding.company_name.to_uppercase(),
-                project.steps.len(),
-                date_str
-            );
+            let brand_lbl = project.branding.company_name.trim();
+            let top_meta = if brand_lbl.is_empty() {
+                format!(
+                    "HANDLEIDING  •  {} STAPPEN  •  {}",
+                    project.steps.len(),
+                    date_str
+                )
+            } else {
+                format!(
+                    "HANDLEIDING  •  {}  •  {} STAPPEN  •  {}",
+                    brand_lbl.to_uppercase(),
+                    project.steps.len(),
+                    date_str
+                )
+            };
             let max_meta_chars = ((header_text_w / (8.5 * 0.56)).floor() as usize).max(24);
             draw_pdf_text(
                 &mut c,
@@ -463,7 +472,12 @@ pub fn export_pdf(
         }
 
         // Page footer
-        let footer_left = format!("{}  •  {}", project.title, project.branding.company_name);
+        let brand_lbl = project.branding.company_name.trim();
+        let footer_left = if brand_lbl.is_empty() {
+            project.title.clone()
+        } else {
+            format!("{}  •  {}", project.title, brand_lbl)
+        };
         let footer_right = format!("Pagina {} van {}", page_idx + 1, total_pages);
         draw_pdf_text(&mut c, b"F1", 8.5, MARGIN, 22.0, (0.55, 0.60, 0.67), &truncate_pdf(&footer_left, 75));
         draw_pdf_text(&mut c, b"F1", 8.5, PAGE_W - MARGIN - 65.0, 22.0, (0.55, 0.60, 0.67), &footer_right);

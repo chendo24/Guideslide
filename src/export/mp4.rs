@@ -387,11 +387,12 @@ fn render_intro_card(
         Rgba([203, 213, 225, 255]),
     );
 
-    let meta = format!(
-        "{}  •  {} stappen",
-        project.branding.company_name,
-        project.steps.len()
-    );
+    let brand_lbl = project.branding.company_name.trim();
+    let meta = if brand_lbl.is_empty() {
+        format!("{} stappen", project.steps.len())
+    } else {
+        format!("{}  •  {} stappen", brand_lbl, project.steps.len())
+    };
     draw_text_rgba(
         &mut img,
         fonts,
@@ -477,18 +478,20 @@ fn render_outro_card(
         );
     }
 
-    let footer = format!("Gemaakt met {}", project.branding.company_name);
-    let fw = measure_text_width(fonts, false, 18.0 * sc, &footer);
-    draw_text_rgba(
-        &mut img,
-        fonts,
-        false,
-        18.0 * sc,
-        ((video_w as f32 - fw) * 0.5) as i32,
-        s_i32(620.0, sc),
-        &footer,
-        Rgba([100, 116, 139, 255]),
-    );
+    let brand_lbl = project.branding.company_name.trim();
+    if !brand_lbl.is_empty() {
+        let fw = measure_text_width(fonts, false, 18.0 * sc, brand_lbl);
+        draw_text_rgba(
+            &mut img,
+            fonts,
+            false,
+            18.0 * sc,
+            ((video_w as f32 - fw) * 0.5) as i32,
+            s_i32(620.0, sc),
+            brand_lbl,
+            Rgba([100, 116, 139, 255]),
+        );
+    }
 
     img
 }
