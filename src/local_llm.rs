@@ -319,15 +319,14 @@ pub fn run_inprocess_qwen_chat(
 ) -> Result<String, String> {
     if !model_path.exists() {
         return Err(
-            "Het lokale taalmodel is nog niet gedownload. Klik eerst op 'Lokale AI ophalen'."
-                .to_string(),
+            "Download eerst eenmalig de schrijfhulp via 'Schrijfhulp ophalen'.".to_string(),
         );
     }
 
     let lock = LOCAL_LLM.get_or_init(|| Mutex::new(None));
     let mut guard = lock
         .lock()
-        .map_err(|_| "Lokale AI is momenteel al bezig met een andere taak.".to_string())?;
+        .map_err(|_| "De schrijfhulp is momenteel al bezig. Wacht even tot hij klaar is.".to_string())?;
 
     let needs_load = match guard.as_ref() {
         Some(loaded) => loaded.preset != preset,
@@ -338,12 +337,12 @@ pub fn run_inprocess_qwen_chat(
         // Release previous model weights before allocating the new one
         *guard = None;
         let mut file = File::open(model_path)
-            .map_err(|e| format!("Kon GGUF-modelbestand niet openen: {e}"))?;
+            .map_err(|_| "Kon het bestand van de schrijfhulp niet openen.".to_string())?;
         let ct = gguf_file::Content::read(&mut file)
-            .map_err(|e| format!("Ongeldig of onvolledig GGUF-modelbestand: {e}"))?;
+            .map_err(|_| "Het bestand van de schrijfhulp lijkt beschadigd. Download het even opnieuw via Instellingen.".to_string())?;
         let tokenizer = GgufBpeTokenizer::from_gguf(&ct)?;
         let model = ModelWeights::from_gguf(ct, &mut file, &Device::Cpu)
-            .map_err(|e| format!("Kon Qwen2.5 modelgewichten niet laden: {e}"))?;
+            .map_err(|_| "Kon de schrijfhulp niet starten op je computer.".to_string())?;
         *guard = Some(LoadedLocalLlm {
             preset,
             model,

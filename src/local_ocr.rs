@@ -60,14 +60,14 @@ pub fn recognize_clicked_button_local(
     }
 
     let buffer = CryptographicBuffer::CreateFromByteArray(&bgra)
-        .map_err(|e| format!("Windows OCR buffer fout: {e}"))?;
+        .map_err(|_| "Kon de afbeelding niet klaarmaken voor tekstherkenning.".to_string())?;
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
         up_w as i32,
         up_h as i32,
     )
-    .map_err(|e| format!("Windows OCR bitmap fout: {e}"))?;
+    .map_err(|_| "Kon de afbeelding niet klaarmaken voor tekstherkenning.".to_string())?;
 
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()
         .or_else(|_| {
@@ -83,18 +83,16 @@ pub fn recognize_clicked_button_local(
             let first = langs.GetAt(0)?;
             OcrEngine::TryCreateFromLanguage(&first)
         })
-        .map_err(|e| {
-            format!(
-                "Windows lokale OCR-engine is niet beschikbaar op dit systeem ({e}). \
-                 Controleer of een Nederlands of Engels taalpakket in Windows is geïnstalleerd."
-            )
+        .map_err(|_| {
+            "Tekstherkenning is niet beschikbaar op deze Windows-installatie. Controleer of het Nederlandse of Engelse taalpakket in Windows is geïnstalleerd."
+                .to_string()
         })?;
 
     let ocr_res = engine
         .RecognizeAsync(&bitmap)
-        .map_err(|e| format!("Windows OCR starten mislukt: {e}"))?
+        .map_err(|_| "Tekstherkenning starten is niet gelukt.".to_string())?
         .get()
-        .map_err(|e| format!("Windows OCR uitvoeren mislukt: {e}"))?;
+        .map_err(|_| "Tekstherkenning is niet gelukt.".to_string())?;
 
     let click_in_up_x = (cx_px as f32 - x0 as f32) * scale as f32;
     let click_in_up_y = (cy_px as f32 - y0 as f32) * scale as f32;

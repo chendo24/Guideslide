@@ -56,7 +56,7 @@
             <span class="count-chip" id="libCountChip">0</span>
           </button>
           <button type="button" class="seg-btn active" id="navEditor" data-view="editor">
-            <span>Editor</span>
+            <span>Bewerken</span>
           </button>
         </nav>
 
@@ -83,11 +83,11 @@
         </button>
 
         <div class="ai-group">
-          <button type="button" class="btn btn-surface" id="btnAiPrimary" title="Tekst 100% lokaal verbeteren">
+          <button type="button" class="btn btn-surface" id="btnAiPrimary" title="Laat de schrijfhulp je stappen in helder Nederlands herschrijven">
             <span class="ai-status-dot" id="aiStatusDot"></span>
-            <span id="aiPrimaryLabel">Lokale AI ophalen</span>
+            <span id="aiPrimaryLabel">Schrijfhulp ophalen</span>
           </button>
-          <button type="button" class="btn btn-surface btn-icon-sm" id="btnOfflinePolish" title="Direct opschonen zonder AI (0 MB offline)">
+          <button type="button" class="btn btn-surface btn-icon-sm" id="btnOfflinePolish" title="Teksten direct netjes maken (zonder download)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20 15 9"/><path d="m14 4 6 6"/><path d="M9 4v2"/><path d="M4 9h2"/><path d="M19 14v2"/></svg>
           </button>
         </div>
@@ -134,13 +134,13 @@
           </div>
         </div>
 
-        <!-- Subtle Craft-style inline notice if Local AI isn't downloaded yet -->
+        <!-- Subtle Craft-style inline notice if writing assistant isn't downloaded yet -->
         <div id="libAiBanner" class="quiet-notice" hidden>
           <div class="quiet-notice-body">
-            <strong>Lokale schrijfhulp nog niet geïnstalleerd</strong>
-            <span>Download eenmalig het kleine lokale model (~398 MB) om stappen automatisch in helder Nederlands te herschrijven.</span>
+            <strong>Automatische schrijfhulp (optioneel)</strong>
+            <span>Download eenmalig de schrijfhulp (~400 MB) om je stappen met één klik in helder Nederlands te laten herschrijven — alles blijft op je eigen computer.</span>
           </div>
-          <button type="button" class="btn btn-surface" id="btnBannerInstallAi">Download model</button>
+          <button type="button" class="btn btn-surface" id="btnBannerInstallAi">Downloaden</button>
         </div>
 
         <div id="libraryGrid" class="library-grid"></div>
@@ -153,7 +153,7 @@
       <div class="compact-pane-bar" id="compactPaneBar">
         <div class="seg-mini">
           <button type="button" class="seg-mini-btn compact-only-steps" data-pane="steps">Stappen</button>
-          <button type="button" class="seg-mini-btn active" data-pane="canvas">Canvas</button>
+          <button type="button" class="seg-mini-btn active" data-pane="canvas">Afbeelding</button>
           <button type="button" class="seg-mini-btn" data-pane="inspector">Stap-details</button>
         </div>
       </div>
@@ -190,9 +190,9 @@
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/></svg>
                 <span>Klikpunt</span>
               </button>
-              <button type="button" class="seg-mini-btn" id="toolDrawBlur" data-tool="blur">
+              <button type="button" class="seg-mini-btn" id="toolDrawBlur" data-tool="blur" title="Teken een vak over gevoelige gegevens">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="3" stroke-dasharray="3 3"/><path d="M9 9h6v6H9z"/></svg>
-                <span>Blur</span>
+                <span>Vervaag</span>
               </button>
             </div>
 
@@ -210,7 +210,7 @@
             </div>
 
             <button type="button" class="micro-btn danger" id="btnClearBlurs" hidden>
-              <span>Wis blurs (<span id="blurCount">0</span>)</span>
+              <span>Wis vervaging (<span id="blurCount">0</span>)</span>
             </button>
           </div>
         </div>
@@ -355,7 +355,7 @@
               <span>Knop-kader tonen</span>
             </label>
             <div class="slider-row">
-              <span>MP4 duur</span>
+              <span>Duur in video</span>
               <input type="range" id="inspDuration" min="2.0" max="10.0" step="0.5" value="4.0">
               <span class="mono-val" id="inspDurationVal">4.0s</span>
             </div>
@@ -365,17 +365,17 @@
 
           <div class="uia-card">
             <div class="uia-card-head">
-              <span>Herkend element</span>
+              <span>Aangeklikte knop</span>
             </div>
             <div class="uia-rows">
-              <div class="uia-row"><span>App</span><strong id="uiaApp">—</strong></div>
-              <div class="uia-row"><span>Naam</span><strong id="uiaName">—</strong></div>
-              <div class="uia-row"><span>Type</span><strong id="uiaType">—</strong></div>
+              <div class="uia-row"><span>Programma</span><strong id="uiaApp">—</strong></div>
+              <div class="uia-row"><span>Knop of veld</span><strong id="uiaName">—</strong></div>
+              <div class="uia-row"><span>Soort</span><strong id="uiaType">—</strong></div>
             </div>
-            <div id="uiaPasswordBadge" class="pw-badge" hidden>Wachtwoordveld afgeschermd</div>
-            <button type="button" class="btn btn-surface btn-full" id="btnVisionStep" title="Leest de tekst op de aangeklikte knop 100% lokaal met Windows OCR">
+            <div id="uiaPasswordBadge" class="pw-badge" hidden>Wachtwoordveld onleesbaar gemaakt</div>
+            <button type="button" class="btn btn-surface btn-full" id="btnVisionStep" title="Leest automatisch de tekst op de aangeklikte knop">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-              <span>Herken knoptekst (Lokaal)</span>
+              <span>Tekst van knop herkennen</span>
             </button>
           </div>
         </div>
@@ -404,7 +404,7 @@
       <div class="modal-head">
         <div>
           <h2 id="exportDialogTitle">Exporteren</h2>
-          <p class="modal-sub">Kies kwaliteit, optioneel eigen huisstijl-sjabloon en bestandsformaat.</p>
+          <p class="modal-sub">Kies de kwaliteit, eventueel je eigen huisstijl en het gewenste bestandstype.</p>
         </div>
         <button type="button" class="btn btn-quiet btn-icon" data-close-dialog="exportDialog" aria-label="Sluiten">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -414,40 +414,40 @@
       <div class="modal-body">
         <div class="quality-panel">
           <div class="quality-block">
-            <span class="section-label">MP4 Video kwaliteit</span>
+            <span class="section-label">Videokwaliteit (MP4)</span>
             <div class="quality-cards" id="mp4QualityCards">
               <button type="button" class="q-card" data-mp4q="Standard720p">
-                <strong>720p HD</strong>
-                <span>30 fps • Compact</span>
+                <strong>Standaard (HD)</strong>
+                <span>Klein bestand • Snel</span>
               </button>
               <button type="button" class="q-card active" data-mp4q="FullHd1080p">
-                <strong>1080p Full HD</strong>
-                <span>30 fps • 10 Mbps</span>
+                <strong>Scherp (Full HD)</strong>
+                <span>Aanbevolen</span>
               </button>
               <button type="button" class="q-card" data-mp4q="Ultra1080p60">
-                <strong>1080p Ultra</strong>
-                <span>60 fps • 16 Mbps</span>
+                <strong>Extra vloeiend</strong>
+                <span>Full HD • Soepel beeld</span>
               </button>
               <button type="button" class="q-card" data-mp4q="Qhd1440p">
-                <strong>1440p 2K</strong>
-                <span>Haarscherp • 20 Mbps</span>
+                <strong>Extra scherp (2K)</strong>
+                <span>Hoogste kwaliteit</span>
               </button>
             </div>
           </div>
 
           <div class="quality-block">
-            <span class="section-label">Afbeeldingskwaliteit (Word, PDF &amp; HTML)</span>
+            <span class="section-label">Scherpte van afbeeldingen (Word, PDF &amp; webpagina)</span>
             <div class="seg-mini full-w" id="imgQualitySeg">
-              <button type="button" class="seg-mini-btn" data-imgq="78">Compact (78%)</button>
-              <button type="button" class="seg-mini-btn active" data-imgq="92">Hoog (92%)</button>
-              <button type="button" class="seg-mini-btn" data-imgq="97">Maximaal (97%)</button>
+              <button type="button" class="seg-mini-btn" data-imgq="78">Klein bestand</button>
+              <button type="button" class="seg-mini-btn active" data-imgq="92">Scherp (aanbevolen)</button>
+              <button type="button" class="seg-mini-btn" data-imgq="97">Maximaal</button>
             </div>
           </div>
 
           <div class="brand-strip">
             <div class="brand-strip-info">
-              <strong id="exportTemplateStatus">Standaard opmaak actief</strong>
-              <span>Importeer een Word-, PowerPoint- of PDF-huisstijl voor eigen logo en briefpapier.</span>
+              <strong id="exportTemplateStatus">Standaard opmaak</strong>
+              <span>Kies een Word-, PowerPoint- of PDF-bestand om je eigen logo, kleur en briefpapier te gebruiken.</span>
             </div>
             <button type="button" class="btn btn-surface" id="btnExportImportBrand">Huisstijl kiezen…</button>
           </div>
@@ -460,7 +460,7 @@
             </div>
             <div class="export-info">
               <strong>Word (.docx)</strong>
-              <span id="docxCardDesc">Bewerkbaar Word-document met stappen, screenshots en optionele sjabloon-injectie.</span>
+              <span id="docxCardDesc">Bewerkbaar Word-document met genummerde stappen, afbeeldingen en optioneel jouw eigen briefpapier.</span>
             </div>
           </button>
 
@@ -470,7 +470,7 @@
             </div>
             <div class="export-info">
               <strong>PDF (.pdf)</strong>
-              <span>A4-handleiding met voorblad, genummerde screenshots en paginanummers.</span>
+              <span>Kant-en-klare handleiding met voorblad, genummerde afbeeldingen en paginanummers.</span>
             </div>
           </button>
 
@@ -480,7 +480,7 @@
             </div>
             <div class="export-info">
               <strong>PowerPoint (.pptx)</strong>
-              <span>16:9 slides met los bewerkbare klik-cirkels, kaders en tekstvakken.</span>
+              <span>Presentatie waarin je elke afbeelding, cirkel en tekst nog los kunt aanpassen.</span>
             </div>
           </button>
 
@@ -489,8 +489,8 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
             </div>
             <div class="export-info">
-              <strong>MP4 Video (.mp4)</strong>
-              <span>Geanimeerde H.264 walkthrough met zoom, klik-rimpel en ondertiteling.</span>
+              <strong>Video (.mp4)</strong>
+              <span>Automatische uitlegvideo met rustige zoom, klik-animatie en ondertiteling.</span>
             </div>
           </button>
 
@@ -499,8 +499,8 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
             </div>
             <div class="export-info">
-              <strong>Web Handleiding (.html)</strong>
-              <span>Eén deelbaar bestand met Slide-weergave, Alle-stappen overzicht en Print-modus.</span>
+              <strong>Webpagina (.html)</strong>
+              <span>Eén los bestand dat iedereen direct in de browser kan bekijken of uitprinten.</span>
             </div>
           </button>
         </div>
@@ -514,7 +514,7 @@
       <div class="modal-head">
         <div>
           <h2 id="settingsDialogTitle">Instellingen</h2>
-          <p class="modal-sub">Huisstijl, 100% lokale AI en opnamevoorkeuren — er wordt niets naar de cloud gestuurd.</p>
+          <p class="modal-sub">Huisstijl, automatische schrijfhulp en opnamevoorkeuren — alles blijft op je eigen computer.</p>
         </div>
         <button type="button" class="btn btn-quiet btn-icon" data-close-dialog="settingsDialog" aria-label="Sluiten">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -522,38 +522,38 @@
       </div>
 
       <div class="modal-tabs" id="settingsTabs">
-        <button type="button" class="modal-tab active" data-stab="branding">Huisstijl &amp; Sjabloon</button>
-        <button type="button" class="modal-tab" data-stab="ai">Lokale AI</button>
-        <button type="button" class="modal-tab" data-stab="recording">Opname</button>
+        <button type="button" class="modal-tab active" data-stab="branding">Huisstijl</button>
+        <button type="button" class="modal-tab" data-stab="ai">Schrijfhulp</button>
+        <button type="button" class="modal-tab" data-stab="recording">Opnemen</button>
       </div>
 
       <div class="modal-body">
-        <!-- TAB: BRANDING (first tab — feels like a real Craft document tool!) -->
+        <!-- TAB: BRANDING -->
         <div id="stab-branding" class="stab-panel">
           <div class="brand-import-card">
             <div class="brand-import-top">
               <div>
-                <strong>Huisstijl &amp; sjabloon importeren</strong>
-                <p class="muted-text">Kies een bestaand <strong>Word (.docx)</strong>, <strong>PowerPoint (.pptx)</strong>, <strong>PDF</strong> of <strong>logo</strong>. Kleur, lettertype en logo worden overgenomen — en bij een Word-sjabloon blijft jouw eigen briefpapier behouden.</p>
+                <strong>Eigen huisstijl overnemen</strong>
+                <p class="muted-text">Kies een bestaand <strong>Word-document</strong>, <strong>PowerPoint</strong>, <strong>PDF</strong> of <strong>logo</strong>. Kleur, lettertype en logo worden automatisch overgenomen — bij een Word-bestand blijft je eigen briefpapier met kop- en voettekst behouden.</p>
               </div>
               <div class="brand-logo-preview" id="brandLogoPreview" hidden>
                 <img id="brandLogoImg" alt="Geïmporteerd logo">
               </div>
             </div>
             <div class="brand-import-actions">
-              <button type="button" class="btn btn-ink" id="btnSettingsImportBrand">Bestand kiezen (.docx / .pptx / .pdf / logo)</button>
+              <button type="button" class="btn btn-ink" id="btnSettingsImportBrand">Bestand kiezen (Word, PowerPoint, PDF of logo)</button>
               <button type="button" class="btn btn-quiet" id="btnSettingsClearBrand" hidden>Herstel standaard</button>
             </div>
             <div class="brand-active-badge" id="brandTemplateBadge" hidden></div>
           </div>
 
           <div class="field-group">
-            <label for="setCompany">Bedrijfs- of teamnaam op exports</label>
+            <label for="setCompany">Bedrijfs- of teamnaam</label>
             <input type="text" id="setCompany" class="input">
           </div>
 
           <div class="field-group">
-            <label>Accentkleur (klik-cirkels, badges &amp; headers)</label>
+            <label>Kleur van markeringen &amp; koppen</label>
             <div class="swatch-row" id="accentSwatches">
               <button type="button" class="swatch" data-color="#1c1917" style="background:#1c1917" aria-label="Inktzwart"></button>
               <button type="button" class="swatch" data-color="#2563eb" style="background:#2563eb" aria-label="Blauw"></button>
@@ -566,78 +566,50 @@
           </div>
 
           <div class="field-group">
-            <label for="setIndicatorStyle">Stijl van klik-markering</label>
+            <label for="setIndicatorStyle">Stijl van klikpunt</label>
             <select id="setIndicatorStyle" class="input">
-              <option value="CircleAndBadge">Cirkel + nummer-badge</option>
-              <option value="HighlightBox">Strak kader + punt</option>
+              <option value="CircleAndBadge">Cirkel met nummer</option>
+              <option value="HighlightBox">Kader met punt</option>
               <option value="TargetRing">Doelwit-ring</option>
             </select>
           </div>
 
           <label class="toggle-row">
             <input type="checkbox" id="setShowNumbers">
-            <span>Toon stapnummer naast elke klik-cirkel</span>
+            <span>Toon het stapnummer naast elk klikpunt</span>
           </label>
         </div>
 
-        <!-- TAB: 100% LOCAL AI (Zero cloud APIs, zero external unsigned binaries) -->
+        <!-- TAB: SCHRIJFHULP (100% built-in, zero Ollama, zero cloud, zero ICT jargon!) -->
         <div id="stab-ai" class="stab-panel" hidden>
-          <div class="provider-grid" id="providerGrid">
-            <button type="button" class="provider-card" data-provider="BuiltInLocal">
-              <strong>Ingebouwde AI (Aanbevolen)</strong>
-              <span>Draait direct in GuideSlide • Geen externe .exe/.dll</span>
+          <div class="builtin-hero">
+            <div class="builtin-status-row">
+              <span class="ai-pill-status" id="settingsAiBadge">Nog niet gedownload</span>
+            </div>
+            <p class="muted-text">GuideSlide kan je stappen automatisch in helder Nederlands herschrijven — volledig op je eigen computer, zonder account en zonder dat je gegevens worden gedeeld.</p>
+            <div class="preset-list">
+              <label class="preset-card">
+                <input type="radio" name="builtinPreset" value="Qwen05B">
+                <div>
+                  <strong>Snel &amp; licht</strong>
+                  <span>~400 MB • Snel klaar, geschikt voor elke laptop</span>
+                </div>
+              </label>
+              <label class="preset-card">
+                <input type="radio" name="builtinPreset" value="Qwen15B">
+                <div>
+                  <strong>Extra mooi Nederlands</strong>
+                  <span>~1 GB • Nog mooiere zinnen en tips (iets langzamer)</span>
+                </div>
+              </label>
+            </div>
+            <button type="button" class="btn btn-ink" id="btnSettingsInstallAi">
+              <span id="btnSettingsInstallAiText">Schrijfhulp downloaden</span>
             </button>
-            <button type="button" class="provider-card" data-provider="OllamaLocal">
-              <strong>Eigen Ollama (localhost)</strong>
-              <span>Koppel je eigen lokale Ollama-server</span>
-            </button>
-          </div>
-
-          <div id="panelBuiltInLocal" class="provider-detail">
-            <div class="builtin-hero">
-              <div class="builtin-status-row">
-                <span class="ai-pill-status" id="settingsAiBadge">Nog niet gedownload</span>
-              </div>
-              <p class="muted-text">Haalt eenmalig alleen het compacte <strong>.gguf-modelbestand</strong> op en draait volledig binnen GuideSlide zelf (zonder losse executables of Windows-beveiligingsmeldingen). Knoptekst herkennen werkt direct 100% lokaal via Windows OCR (0 MB).</p>
-              <div class="preset-list">
-                <label class="preset-card">
-                  <input type="radio" name="builtinPreset" value="Qwen05B">
-                  <div>
-                    <strong>Qwen 2.5 0.5B — Compact &amp; snel</strong>
-                    <span>~398 MB • Geschikt voor elke laptop</span>
-                  </div>
-                </label>
-                <label class="preset-card">
-                  <input type="radio" name="builtinPreset" value="Qwen15B">
-                  <div>
-                    <strong>Qwen 2.5 1.5B — Beste Nederlands</strong>
-                    <span>~986 MB • Natuurlijkere formuleringen en tips</span>
-                  </div>
-                </label>
-              </div>
-              <button type="button" class="btn btn-ink" id="btnSettingsInstallAi">
-                <span id="btnSettingsInstallAiText">Download lokaal model</span>
-              </button>
-            </div>
-          </div>
-
-          <div id="panelOllamaLocal" class="provider-detail" hidden>
-            <div class="field-group">
-              <label for="setOllamaUrl">Lokale Ollama URL (alleen localhost)</label>
-              <input type="text" id="setOllamaUrl" class="input" placeholder="http://localhost:11434">
-            </div>
-            <div class="field-group">
-              <label for="setOllamaModel">Modelnaam (bijv. gemma3:4b of qwen2.5vl)</label>
-              <div class="inline-row">
-                <input type="text" id="setOllamaModel" class="input" placeholder="gemma3:4b">
-                <button type="button" class="btn btn-surface" id="btnFetchOllama">Zoek modellen</button>
-              </div>
-              <div id="ollamaChips" class="chip-row"></div>
-            </div>
           </div>
 
           <div class="field-group">
-            <label for="setAiTone">Schrijfstijl &amp; taal</label>
+            <label for="setAiTone">Schrijfstijl</label>
             <input type="text" id="setAiTone" class="input" placeholder="Helder, vriendelijk en stap-voor-stap Nederlands">
           </div>
         </div>
@@ -645,30 +617,30 @@
         <!-- TAB: RECORDING -->
         <div id="stab-recording" class="stab-panel" hidden>
           <div class="field-group">
-            <label for="setDefCrop">Standaard uitsnede</label>
+            <label for="setDefCrop">Standaard weergave van afbeeldingen</label>
             <select id="setDefCrop" class="input">
-              <option value="SmartZoom">Smart Zoom (rond klikpunt)</option>
-              <option value="ActiveWindow">Actief venster</option>
+              <option value="SmartZoom">Automatisch inzoomen op de klik</option>
+              <option value="ActiveWindow">Alleen het actieve venster</option>
               <option value="FullScreen">Hele scherm</option>
             </select>
           </div>
           <div class="slider-row">
-            <span>Standaard zoom</span>
+            <span>Inzoomen</span>
             <input type="range" id="setDefZoom" min="1.0" max="2.5" step="0.05" value="1.55">
             <span class="mono-val" id="setDefZoomVal">1.55×</span>
           </div>
           <div class="slider-row">
-            <span>Standaard MP4 duur</span>
+            <span>Duur per stap in video</span>
             <input type="range" id="setDefDur" min="2.0" max="8.0" step="0.5" value="4.0">
             <span class="mono-val" id="setDefDurVal">4.0s</span>
           </div>
           <label class="toggle-row">
             <input type="checkbox" id="setAutoBlurPw">
-            <span>Wachtwoordvelden automatisch blurren en nooit loggen</span>
+            <span>Wachtwoorden automatisch onleesbaar maken en nooit opslaan</span>
           </label>
           <label class="toggle-row">
             <input type="checkbox" id="setCaptureShortcuts">
-            <span>Sneltoetsen (Ctrl+S, Ctrl+C, enz.) vastleggen</span>
+            <span>Sneltoetsen (zoals Ctrl+S en Ctrl+C) ook opnemen</span>
           </label>
         </div>
       </div>

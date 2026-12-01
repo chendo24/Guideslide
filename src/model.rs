@@ -392,23 +392,6 @@ impl Default for BrandingConfig {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum AiProvider {
-    OllamaLocal,
-    #[serde(other)]
-    BuiltInLocal,
-}
-
-#[allow(dead_code)]
-impl AiProvider {
-    pub fn label(&self) -> &'static str {
-        match self {
-            AiProvider::BuiltInLocal => "Ingebouwde AI (100% lokaal)",
-            AiProvider::OllamaLocal => "Eigen Ollama (localhost)",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum BuiltInModelPreset {
     Qwen05B,
     Qwen15B,
@@ -418,8 +401,8 @@ pub enum BuiltInModelPreset {
 impl BuiltInModelPreset {
     pub fn label(&self) -> &'static str {
         match self {
-            BuiltInModelPreset::Qwen05B => "Qwen 2.5 0.5B — Mini & razendsnel (~400 MB)",
-            BuiltInModelPreset::Qwen15B => "Qwen 2.5 1.5B — Beste Nederlands (~1,0 GB)",
+            BuiltInModelPreset::Qwen05B => "Snel & licht (~400 MB)",
+            BuiltInModelPreset::Qwen15B => "Extra mooi Nederlands (~1 GB)",
         }
     }
 
@@ -444,23 +427,14 @@ impl BuiltInModelPreset {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiConfig {
-    pub provider: AiProvider,
     #[serde(default = "default_builtin_preset")]
     pub builtin_preset: BuiltInModelPreset,
-    #[serde(default = "default_ollama_url")]
-    pub endpoint_url: String,
-    #[serde(default)]
-    pub model_name: String,
     #[serde(default = "default_ai_tone")]
     pub tone: String,
 }
 
 fn default_builtin_preset() -> BuiltInModelPreset {
     BuiltInModelPreset::Qwen05B
-}
-
-fn default_ollama_url() -> String {
-    "http://localhost:11434".to_string()
 }
 
 fn default_ai_tone() -> String {
@@ -470,10 +444,7 @@ fn default_ai_tone() -> String {
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            provider: AiProvider::BuiltInLocal,
             builtin_preset: BuiltInModelPreset::Qwen05B,
-            endpoint_url: default_ollama_url(),
-            model_name: "gemma3:4b".to_string(),
             tone: default_ai_tone(),
         }
     }

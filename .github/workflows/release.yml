@@ -56,10 +56,17 @@ jobs:
           $standaloneExe = Join-Path $stage "Guideslide.exe"
           Copy-Item $builtExe -Destination $standaloneExe
 
-          # Inspect PE DLL imports using dumpbin
-          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } |
-            Select-Object -First 1
+          # Inspect PE DLL imports using dumpbin (fast lookup via vswhere)
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = $null
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -property installationPath
+            if ($vsPath) {
+              $dumpbin = Get-ChildItem (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } |
+                Select-Object -First 1
+            }
+          }
           if ($dumpbin) {
             $deps = & $dumpbin.FullName /dependents $standaloneExe | Out-String
             Write-Host $deps

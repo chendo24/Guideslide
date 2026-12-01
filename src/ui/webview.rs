@@ -68,7 +68,6 @@ enum UserEvent {
         result: AiStepVisionResult,
     },
     BgAiInstallDone(String),
-    BgOllamaModels(Vec<String>),
     BgError(String),
 }
 
@@ -244,11 +243,6 @@ pub fn run_app() -> Result<(), String> {
                     );
                 }
                 UserEvent::BgAiVisionDone { step_id, result } => {
-                    let engine_label = if result.engine_used.is_empty() {
-                        "Lokale OCR".to_string()
-                    } else {
-                        result.engine_used.clone()
-                    };
                     if let Ok(mut st) = shared.lock() {
                         if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
                             s.title = result.title;
@@ -272,8 +266,8 @@ pub fn run_app() -> Result<(), String> {
                         "toast",
                         json!({
                             "kind": "success",
-                            "title": format!("Knop herkend ({engine_label})"),
-                            "message": "Titel, uitleg en knopkader zijn lokaal bijgewerkt."
+                            "title": "Knoptekst herkend",
+                            "message": "Titel en uitleg zijn automatisch ingevuld op basis van het scherm."
                         }),
                     );
                 }
@@ -284,9 +278,6 @@ pub fn run_app() -> Result<(), String> {
                         "ai_install_done",
                         json!({ "message": msg }),
                     );
-                }
-                UserEvent::BgOllamaModels(models) => {
-                    push_js(&webview, "ollama_models", json!({ "models": models }));
                 }
                 UserEvent::BgError(err) => {
                     push_js(
@@ -960,8 +951,8 @@ fn handle_ipc(
                 "toast",
                 json!({
                     "kind": "success",
-                    "title": "Snel opgeschoond (0 MB offline)",
-                    "message": "Titels, inleiding, tips en mis-klikken zijn bijgewerkt."
+                    "title": "Teksten netjes gemaakt",
+                    "message": "Titels, inleiding en tips zijn direct bijgewerkt."
                 }),
             );
         }
@@ -978,7 +969,6 @@ fn handle_ipc(
 
             if let Ok(mut st) = shared.lock() {
                 st.settings.ai.builtin_preset = preset;
-                st.settings.ai.provider = crate::model::AiProvider::BuiltInLocal;
                 let _ = st.settings.save();
             }
 
@@ -994,11 +984,11 @@ fn handle_ipc(
                 }) {
                     Ok(()) => {
                         let _ = p.send_event(UserEvent::BgAiInstallDone(
-                            "Ingebouwde lokale AI is geïnstalleerd en klaar voor gebruik!".to_string(),
+                            "De schrijfhulp is klaar voor gebruik!".to_string(),
                         ));
                     }
                     Err(e) => {
-                        let _ = p.send_event(UserEvent::BgError(format!("AI download mislukt: {e}")));
+                        let _ = p.send_event(UserEvent::BgError(e));
                     }
                 }
             });
@@ -1012,7 +1002,7 @@ fn handle_ipc(
                 push_js(
                     webview,
                     "error",
-                    json!({ "message": "Voeg eerst stappen toe voordat AI de handleiding verbetert." }),
+                    json!({ "message": "Voeg eerst een paar stappen toe voordat je de teksten laat verbeteren." }),
                 );
                 return;
             }
@@ -1020,7 +1010,7 @@ fn handle_ipc(
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "ai_polish".to_string(),
                 progress: 0.25,
-                text: format!("AI herschrijft handleiding ({})...", cfg.provider.label()),
+                text: "Schrijfhulp verbetert je handleiding…".to_string(),
             });
             thread::spawn(move || match ai::polish_project_with_ai(&proj, &cfg) {
                 Ok(res) => {
@@ -1033,41 +1023,26 @@ fn handle_ipc(
         }
         "vision_step" => {
             let Some(step_id) = msg.payload["id"].as_str() else { return };
-            let (step, pdir, cfg) = {
+            let (step, pdir) = {
                 let Ok(st) = shared.lock() else { return };
                 let Some(s) = st.project.steps.iter().find(|s| s.id == step_id).cloned() else {
                     return;
                 };
-                (s, st.project_dir.clone(), st.settings.ai.clone())
+                (s, st.project_dir.clone())
             };
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "ai_vision".to_string(),
                 progress: 0.35,
-                text: "Lokale tekstherkenning analyseert het klikpunt...".to_string(),
+                text: "Tekst op de knop wordt herkend…".to_string(),
             });
             let sid = step.id.clone();
-            thread::spawn(move || match ai::analyze_step_vision(&step, &pdir, &cfg) {
+            thread::spawn(move || match ai::analyze_step_vision(&step, &pdir) {
                 Ok(result) => {
                     let _ = p.send_event(UserEvent::BgAiVisionDone {
                         step_id: sid,
                         result,
                     });
-                }
-                Err(e) => {
-                    let _ = p.send_event(UserEvent::BgError(e));
-                }
-            });
-        }
-        "list_ollama_models" => {
-            let ep = msg.payload["endpoint"]
-                .as_str()
-                .map(String::from)
-                .unwrap_or_else(|| "http://localhost:11434".to_string());
-            let p = proxy.clone();
-            thread::spawn(move || match ai::list_ollama_models(&ep) {
-                Ok(models) => {
-                    let _ = p.send_event(UserEvent::BgOllamaModels(models));
                 }
                 Err(e) => {
                     let _ = p.send_event(UserEvent::BgError(e));
@@ -1280,7 +1255,7 @@ fn handle_ipc(
             }
             let def_name = format!("{}.mp4", library::slugify(&proj.title));
             let Some(path) = rfd::FileDialog::new()
-                .add_filter("MP4 Video (H.264)", &["mp4"])
+                .add_filter("MP4 Video", &["mp4"])
                 .set_file_name(&def_name)
                 .save_file()
             else {

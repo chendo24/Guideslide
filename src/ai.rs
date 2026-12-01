@@ -1,11 +1,7 @@
 use crate::local_llm;
 use crate::local_ocr;
-use crate::model::{AiConfig, AiProvider, BuiltInModelPreset, NormRect, Project, Step, StepKind};
-use crate::render::{draw_filled_circle_aa, draw_ring_aa};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use image::{codecs::jpeg::JpegEncoder, imageops, Rgba};
+use crate::model::{AiConfig, BuiltInModelPreset, NormRect, Project, Step, StepKind};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -40,8 +36,6 @@ pub struct AiStepVisionResult {
     pub detected_label: Option<String>,
     #[serde(default)]
     pub detected_rect: Option<NormRect>,
-    #[serde(default)]
-    pub engine_used: String,
 }
 
 #[derive(Serialize)]
@@ -67,7 +61,7 @@ pub fn builtin_model_path(preset: BuiltInModelPreset) -> PathBuf {
     local_ai_dir().join("models").join(preset.filename())
 }
 
-/// Pure-Rust in-process inference needs ONLY the `.gguf` data file — zero external `.exe` or `.dll`!
+/// Pure-Rust in-process writing assistant needs ONLY the single local language data file.
 pub fn is_builtin_ai_installed(preset: BuiltInModelPreset) -> bool {
     builtin_model_path(preset).exists()
 }
@@ -76,8 +70,8 @@ pub fn shutdown_builtin_ai() {
     local_llm::unload_local_llm();
 }
 
-/// Removes any legacy v0.1–v0.3 external `local-ai\bin\` (`llama-server.exe` / `ggml-*.dll`)
-/// so Windows Smart App Control never encounters unsigned external binaries.
+/// Removes any legacy v0.1–v0.3 external `local-ai\bin\` executables/DLLs so Windows Security
+/// never complains about leftover files.
 pub fn cleanup_legacy_llama_binaries() {
     let legacy_bin = local_ai_dir().join("bin");
     if legacy_bin.exists() {
@@ -89,8 +83,8 @@ pub fn cleanup_legacy_llama_binaries() {
     }
 }
 
-/// One-click downloader for the built-in 100% pure-Rust local AI model (`.gguf` data file ONLY).
-/// Never downloads or executes external `.exe` or `.dll` binaries.
+/// One-click downloader for the built-in local writing assistant.
+/// Downloads only a single data file (never external `.exe` or `.dll` files).
 pub fn install_builtin_ai(
     preset: BuiltInModelPreset,
     mut on_progress: impl FnMut(f32, String),
@@ -98,7 +92,9 @@ pub fn install_builtin_ai(
     cleanup_legacy_llama_binaries();
 
     let models_dir = local_ai_dir().join("models");
-    fs::create_dir_all(&models_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&models_dir).map_err(|_| {
+        "Kon de map voor de schrijfhulp niet aanmaken op je computer.".to_string()
+    })?;
 
     let model_dest = builtin_model_path(preset);
     if !model_dest.exists() {
@@ -108,20 +104,15 @@ pub fn install_builtin_ai(
             &agent,
             preset.download_url(),
             &tmp_dest,
-            preset.filename(),
             0.02,
             0.98,
             &mut on_progress,
         )?;
         fs::rename(&tmp_dest, &model_dest)
-            .map_err(|e| format!("Kon gedownload model niet opslaan: {e}"))?;
+            .map_err(|_| "Kon de gedownloade schrijfhulp niet opslaan.".to_string())?;
     }
 
-    on_progress(
-        1.0,
-        "Lokaal AI-model opgeslagen — draait 100% binnen GuideSlide (zonder externe .exe/.dll)!"
-            .to_string(),
-    );
+    on_progress(1.0, "De schrijfhulp is gedownload en klaar voor gebruik!".to_string());
     Ok(())
 }
 
@@ -129,7 +120,6 @@ fn download_file_with_progress(
     agent: &ureq::Agent,
     url: &str,
     dest: &Path,
-    label: &str,
     p_start: f32,
     p_end: f32,
     on_progress: &mut impl FnMut(f32, String),
@@ -138,28 +128,33 @@ fn download_file_with_progress(
         .get(url)
         .set("User-Agent", "GuideSlide/0.4")
         .call()
-        .map_err(|e| format!("Download fout ({label}): {e}"))?;
+        .map_err(|_| {
+            "Het downloaden is niet gelukt. Controleer even je internetverbinding en probeer het opnieuw."
+                .to_string()
+        })?;
 
     let total_bytes: Option<u64> = resp
         .header("Content-Length")
         .and_then(|s| s.parse::<u64>().ok());
 
     let mut reader = resp.into_reader();
-    let mut file = File::create(dest).map_err(|e| format!("Bestand maken mislukt: {e}"))?;
+    let mut file = File::create(dest)
+        .map_err(|_| "Kon het bestand niet opslaan op je computer.".to_string())?;
 
     let mut buf = [0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
     let mut last_report: u64 = 0;
 
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("Leesfout tijdens download ({label}): {e}"))?;
+        let n = reader.read(&mut buf).map_err(|_| {
+            "De download werd onderbroken. Probeer het nog een keer.".to_string()
+        })?;
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n])
-            .map_err(|e| format!("Schrijffout ({label}): {e}"))?;
+        file.write_all(&buf[..n]).map_err(|_| {
+            "Kon niet verder opslaan — controleer of je genoeg schijfruimte hebt.".to_string()
+        })?;
         downloaded += n as u64;
 
         if downloaded.saturating_sub(last_report) >= 512 * 1024 {
@@ -170,10 +165,16 @@ fn download_file_with_progress(
                 let f = (downloaded as f32 / tot as f32).clamp(0.0, 1.0);
                 (
                     p_start + f * (p_end - p_start),
-                    format!("Downloaden {label}: {mb:.1} / {tot_mb:.0} MB ({:.0}%)", f * 100.0),
+                    format!(
+                        "Schrijfhulp downloaden: {mb:.0} van {tot_mb:.0} MB ({:.0}%)",
+                        f * 100.0
+                    ),
                 )
             } else {
-                ((p_start + p_end) * 0.5, format!("Downloaden {label}: {mb:.1} MB..."))
+                (
+                    (p_start + p_end) * 0.5,
+                    format!("Schrijfhulp downloaden: {mb:.0} MB…"),
+                )
             };
             on_progress(frac, msg);
         }
@@ -191,31 +192,7 @@ fn build_http_agent(timeout: Duration) -> ureq::Agent {
     builder.build()
 }
 
-/// Strictly validates that an Ollama endpoint points to localhost / loopback (100% local-only).
-fn validate_local_ollama_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let base = if trimmed.is_empty() {
-        "http://localhost:11434".to_string()
-    } else {
-        trimmed.to_string()
-    };
-    let lower = base.to_lowercase();
-    let is_local = lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("http://[::1]");
-    if !is_local {
-        return Err(
-            "GuideSlide werkt 100% lokaal: Ollama-adres moet op localhost of 127.0.0.1 draaien."
-                .to_string(),
-        );
-    }
-    Ok(base)
-}
-
-/// Instant 0-MB offline Dutch manual polisher — works out of the box with zero downloads!
-/// Cleans phrasing, detects duplicate accidental clicks, adds helpful tips, and crafts a crisp intro.
+/// Instant built-in Dutch polisher — works immediately without any download.
 pub fn smart_offline_polish(project: &Project) -> AiPolishResult {
     let mut apps: Vec<String> = Vec::new();
     for s in &project.steps {
@@ -228,16 +205,16 @@ pub fn smart_offline_polish(project: &Project) -> AiPolishResult {
     let primary_app = apps
         .first()
         .cloned()
-        .unwrap_or_else(|| "de applicatie".to_string());
+        .unwrap_or_else(|| "het programma".to_string());
     let intro = if apps.len() > 1 {
         format!(
-            "In deze stapsgewijze handleiding doorloop je {} stappen in {}. Volg de genummerde markeringen op elk scherm.",
+            "In deze handleiding doorloop je {} stappen in {}. Volg de genummerde markeringen op elk scherm.",
             project.steps.len(),
             apps.join(" en ")
         )
     } else {
         format!(
-            "In deze stapsgewijze handleiding leer je in {} overzichtelijke stappen hoe je deze taak uitvoert in {}. Volg steeds de genummerde cirkel op het scherm.",
+            "In deze handleiding zie je in {} overzichtelijke stappen hoe je deze taak uitvoert in {}. Volg steeds de genummerde cirkel op het scherm.",
             project.steps.len(),
             primary_app
         )
@@ -288,12 +265,12 @@ pub fn smart_offline_polish(project: &Project) -> AiPolishResult {
 
         if tip.is_empty() {
             if step.ui_info.is_password || step.mask_typed_text {
-                tip = "Let op: gebruik hier je eigen persoonlijke gegevens (invoer is afgeschermd)."
+                tip = "Let op: vul hier je eigen gegevens in (de invoer is onleesbaar gemaakt)."
                     .to_string();
             } else if step.kind == StepKind::DoubleClick {
                 tip = "Klik twee keer snel achter elkaar met de linkermuisknop.".to_string();
             } else if step.kind == StepKind::RightClick {
-                tip = "Gebruik de rechtermuisknop om het snelmenu te openen.".to_string();
+                tip = "Gebruik de rechtermuisknop om het menu te openen.".to_string();
             } else if step.kind == StepKind::TypeText && step.ui_info.control_type == "Edit" {
                 tip = "Druk na het typen op Enter of klik door naar het volgende veld.".to_string();
             }
@@ -323,41 +300,17 @@ pub fn smart_offline_polish(project: &Project) -> AiPolishResult {
     }
 }
 
-/// Tests connectivity to local Ollama (localhost only) and returns available model names.
-pub fn list_ollama_models(endpoint: &str) -> Result<Vec<String>, String> {
-    let base = validate_local_ollama_url(endpoint)?;
-    let url = format!("{base}/api/tags");
-    let agent = build_http_agent(Duration::from_secs(10));
-    let resp = agent
-        .get(&url)
-        .call()
-        .map_err(|e| format!("Kan lokale Ollama niet bereiken op {url}: {e}"))?;
-    let val: Value = resp
-        .into_json()
-        .map_err(|e| format!("Ongeldig Ollama-antwoord: {e}"))?;
-    let models = val["models"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m["name"].as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(models)
-}
-
-/// Polishes all guide steps 100% locally using either:
-/// - In-process pure-Rust Qwen 2.5 GGUF (`candle`, zero external binaries)
-/// - Local Ollama (`localhost:11434`)
+/// Rewrites all guide steps 100% locally inside GuideSlide (zero cloud, zero external servers).
 pub fn polish_project_with_ai(
     project: &Project,
     cfg: &AiConfig,
 ) -> Result<AiPolishResult, String> {
     if project.steps.is_empty() {
-        return Err(
-            "Voeg eerst minstens één stap toe voordat AI de handleiding verbetert.".to_string(),
-        );
+        return Err("Voeg eerst minstens één stap toe voordat je de teksten laat verbeteren.".to_string());
     }
+
+    cleanup_legacy_llama_binaries();
+    let model_path = builtin_model_path(cfg.builtin_preset);
 
     let inputs: Vec<StepInputForAi> = project
         .steps
@@ -396,37 +349,32 @@ Antwoord ALLEEN met geldig JSON zonder extra tekst:\n\
     );
 
     let max_tokens = (220 + project.steps.len() * 110).clamp(320, 1400);
-    let raw = call_local_llm(cfg, &system_prompt, &user_prompt, None, max_tokens)?;
+    let raw = local_llm::run_inprocess_qwen_chat(
+        cfg.builtin_preset,
+        &model_path,
+        &system_prompt,
+        &user_prompt,
+        max_tokens,
+    )?;
     let cleaned = extract_json_block(&raw);
-    serde_json::from_str::<AiPolishResult>(&cleaned).map_err(|e| {
-        format!("Lokale AI gaf geen geldig JSON terug ({e}). Probeer eventueel het grotere 1.5B model of 'Snel opschonen'.\nAntwoord:\n{cleaned}")
+    serde_json::from_str::<AiPolishResult>(&cleaned).map_err(|_| {
+        "De schrijfhulp kon het antwoord niet goed verwerken. Probeer het nog een keer of klik op het toverstafje om de teksten direct netjes te maken."
+            .to_string()
     })
 }
 
-/// 100% Local step button/label recognition (zero cloud APIs):
-/// - BuiltInLocal: uses Microsoft's built-in signed Windows OCR (`Windows.Media.Ocr`, ~30 ms, 0 MB download).
-/// - OllamaLocal: tries local Ollama Vision on `localhost` first, falling back smoothly to local Windows OCR.
+/// Reads the clicked button text 100% locally using Windows' built-in text recognition.
 pub fn analyze_step_vision(
     step: &Step,
     project_dir: &Path,
-    cfg: &AiConfig,
 ) -> Result<AiStepVisionResult, String> {
     let Some(path) = Project::resolve_screenshot_path(project_dir, step) else {
-        return Err("Deze stap heeft geen screenshot.".to_string());
+        return Err("Deze stap heeft geen afbeelding.".to_string());
     };
     let raw_img = image::open(&path)
-        .map_err(|e| format!("Kon screenshot niet openen: {e}"))?
+        .map_err(|_| "Kon de afbeelding van deze stap niet openen.".to_string())?
         .to_rgba8();
 
-    // If user explicitly chose local Ollama, try local Ollama Vision first (100% localhost)
-    if cfg.provider == AiProvider::OllamaLocal {
-        if let Ok(mut res) = analyze_step_with_local_ollama_vision(&raw_img, step, cfg) {
-            res.engine_used = format!("Lokale Ollama ({})", cfg.model_name);
-            return Ok(res);
-        }
-    }
-
-    // Default (and instant fallback): 100% local built-in Windows OS OCR!
     let ocr = local_ocr::recognize_clicked_button_local(&raw_img, step)?;
     Ok(AiStepVisionResult {
         title: ocr.title,
@@ -434,112 +382,7 @@ pub fn analyze_step_vision(
         tip: ocr.tip,
         detected_label: Some(ocr.detected_label),
         detected_rect: ocr.detected_rect,
-        engine_used: "Windows Lokale OCR".to_string(),
     })
-}
-
-fn analyze_step_with_local_ollama_vision(
-    raw_img: &image::RgbaImage,
-    step: &Step,
-    cfg: &AiConfig,
-) -> Result<AiStepVisionResult, String> {
-    let mut img = raw_img.clone();
-    let (w, h) = (img.width(), img.height());
-    let (cx_n, cy_n) = step.click_pos.unwrap_or((0.5, 0.5));
-
-    let px = cx_n * w as f32;
-    let py = cy_n * h as f32;
-    draw_ring_aa(&mut img, px, py, 20.0, 4.0, Rgba([239, 68, 68, 255]));
-    draw_filled_circle_aa(&mut img, px, py, 4.0, Rgba([239, 68, 68, 255]));
-
-    let cw = 640u32.min(w);
-    let ch = 420u32.min(h);
-    let x0 = (px as i32 - (cw as i32) / 2).clamp(0, (w - cw) as i32) as u32;
-    let y0 = (py as i32 - (ch as i32) / 2).clamp(0, (h - ch) as i32) as u32;
-    let cropped = imageops::crop_imm(&img, x0, y0, cw, ch).to_image();
-
-    let rgb = image::DynamicImage::ImageRgba8(cropped).to_rgb8();
-    let mut jpeg_bytes = Vec::new();
-    let mut enc = JpegEncoder::new_with_quality(&mut jpeg_bytes, 82);
-    enc.encode_image(&rgb)
-        .map_err(|e| format!("JPEG encoding fout: {e}"))?;
-    let b64 = B64.encode(&jpeg_bytes);
-
-    let system_prompt = format!(
-        "Je bent een assistent voor softwarehandleidingen ({}). \
-Je krijgt een screenshot met een RODE CIRKEL precies op de klikplek. \
-Beschrijf precies op welke knop, icoon of invoerveld wordt geklikt. \
-Antwoord ALLEEN met geldig JSON:\n\
-{{\"title\":\"Korte actietitel\",\"description\":\"Duidelijke uitleg in 1-2 zinnen\",\"tip\":\"\"}}",
-        cfg.tone
-    );
-    let user_prompt = format!(
-        "App: {} | Venster: {} | Actie: {} | Bestaande naam: {}",
-        step.ui_info.app_name,
-        step.ui_info.window_title,
-        step.kind.label_nl(),
-        step.ui_info.name
-    );
-
-    let raw = call_local_llm(cfg, &system_prompt, &user_prompt, Some(&b64), 260)?;
-    let cleaned = extract_json_block(&raw);
-    serde_json::from_str::<AiStepVisionResult>(&cleaned)
-        .map_err(|e| format!("Lokale Ollama Vision gaf geen geldig JSON terug ({e})."))
-}
-
-fn call_local_llm(
-    cfg: &AiConfig,
-    system_prompt: &str,
-    user_prompt: &str,
-    jpeg_base64: Option<&str>,
-    max_new_tokens: usize,
-) -> Result<String, String> {
-    match cfg.provider {
-        AiProvider::BuiltInLocal => {
-            cleanup_legacy_llama_binaries();
-            let model_path = builtin_model_path(cfg.builtin_preset);
-            local_llm::run_inprocess_qwen_chat(
-                cfg.builtin_preset,
-                &model_path,
-                system_prompt,
-                user_prompt,
-                max_new_tokens,
-            )
-        }
-        AiProvider::OllamaLocal => {
-            let base = validate_local_ollama_url(&cfg.endpoint_url)?;
-            let url = format!("{base}/api/chat");
-            let agent = build_http_agent(Duration::from_secs(120));
-            let mut user_msg = json!({
-                "role": "user",
-                "content": user_prompt,
-            });
-            if let Some(img) = jpeg_base64 {
-                user_msg["images"] = json!([img]);
-            }
-            let body = json!({
-                "model": cfg.model_name,
-                "stream": false,
-                "format": "json",
-                "messages": [
-                    { "role": "system", "content": system_prompt },
-                    user_msg
-                ]
-            });
-
-            let resp = agent.post(&url).send_json(body).map_err(|e| {
-                format!(
-                    "Lokale Ollama fout ({url}): {e}\nTip: draait Ollama lokaal en is model '{}' gedownload?",
-                    cfg.model_name
-                )
-            })?;
-            let val: Value = resp.into_json().map_err(|e| e.to_string())?;
-            val["message"]["content"]
-                .as_str()
-                .map(String::from)
-                .ok_or_else(|| format!("Onverwacht Ollama-antwoord: {val}"))
-        }
-    }
 }
 
 fn extract_json_block(raw: &str) -> String {
@@ -575,16 +418,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_local_ollama_endpoint() {
-        assert!(validate_local_ollama_url("http://localhost:11434").is_ok());
-        assert!(validate_local_ollama_url("http://127.0.0.1:11434").is_ok());
-        assert!(validate_local_ollama_url("https://api.openai.com").is_err());
-    }
-
-    #[test]
-    fn legacy_cloud_provider_deserializes_as_builtin_local() {
-        let legacy_json = r#"{"provider":"GeminiApi","endpoint_url":"","api_key":"secret","model_name":"gemini","tone":"NL"}"#;
+    fn legacy_settings_with_cloud_or_ollama_fields_still_parse_cleanly() {
+        let legacy_json = r#"{"provider":"OllamaLocal","builtin_preset":"Qwen15B","endpoint_url":"http://localhost:11434","api_key":"old","model_name":"gemma3","tone":"Helder Nederlands"}"#;
         let parsed: AiConfig = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(parsed.provider, AiProvider::BuiltInLocal);
+        assert_eq!(parsed.builtin_preset, BuiltInModelPreset::Qwen15B);
+        assert_eq!(parsed.tone, "Helder Nederlands");
     }
 }

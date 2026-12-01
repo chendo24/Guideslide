@@ -179,11 +179,7 @@ window.__gs_receive = function (msg) {
       break;
     case 'ai_install_done':
       hideProgress();
-      showToast('success', 'Lokale AI klaar!', data.message);
-      break;
-    case 'ollama_models':
-      hideProgress();
-      renderOllamaChips(data.models || []);
+      showToast('success', 'Schrijfhulp klaar!', data.message);
       break;
     case 'toast':
       hideProgress();
@@ -247,14 +243,13 @@ function renderAll() {
   }
   document.getElementById('libCountChip').textContent = state.library.length;
 
-  // All-in-One AI Pill state
+  // Writing assistant button state (100% built-in & local)
   const aiDot = document.getElementById('aiStatusDot');
   const aiLbl = document.getElementById('aiPrimaryLabel');
-  const prov = state.settings?.ai?.provider;
-  const aiReady = prov !== 'BuiltInLocal' || state.aiInstalled;
+  const aiReady = Boolean(state.aiInstalled);
   aiDot.classList.toggle('ready', aiReady);
-  aiLbl.textContent = aiReady ? 'Verbeter tekst' : 'Lokale AI ophalen';
-  document.getElementById('libAiBanner').hidden = state.aiInstalled || prov !== 'BuiltInLocal';
+  aiLbl.textContent = aiReady ? 'Verbeter tekst' : 'Schrijfhulp ophalen';
+  document.getElementById('libAiBanner').hidden = aiReady;
 
   renderViewVisibility();
   renderLibrary();
@@ -406,7 +401,7 @@ function renderStepList(steps) {
           <div class="step-card-title"></div>
           <div class="step-card-tags">
             <span class="kind-tag">${KIND_LABELS[step.kind] || step.kind}</span>
-            ${step.blur_rects && step.blur_rects.length ? `<span class="blur-tag">${step.blur_rects.length} blur</span>` : ''}
+            ${step.blur_rects && step.blur_rects.length ? `<span class="blur-tag">${step.blur_rects.length} vervaagd</span>` : ''}
             ${step.flagged_misclick ? `<span class="warn-tag">Mis-klik?</span>` : ''}
           </div>
         </div>
@@ -594,8 +589,8 @@ function renderStage(steps) {
 
   document.getElementById('stageHint').textContent =
     state.tool === 'move'
-      ? 'Klik ergens op de screenshot om het klik-cirkeltje direct te verplaatsen.'
-      : 'Sleep een rechthoek over klantnamen, IBANs of gevoelige tekst om ze permanent te blurren.';
+      ? 'Klik op de afbeelding om het klikpunt te verplaatsen.'
+      : 'Sleep een vak over namen, bedragen of gevoelige gegevens om ze onleesbaar te maken.';
 
   // Update image source if changed
   const img = document.getElementById('stageImage');
@@ -691,6 +686,22 @@ function applyStageOverlays(step, stepNum) {
   }
 }
 
+const CTRL_TYPE_NL = {
+  Button: 'Knop',
+  Edit: 'Invoerveld',
+  MenuItem: 'Menu-optie',
+  TabItem: 'Tabblad',
+  CheckBox: 'Selectievakje',
+  RadioButton: 'Keuzerondje',
+  ComboBox: 'Keuzemenu',
+  Hyperlink: 'Link',
+  ListItem: 'Lijstitem',
+  TreeItem: 'Onderdeel',
+  SplitButton: 'Keuzeknop',
+  DataItem: 'Tabelcel',
+  Document: 'Document',
+};
+
 /* --- RIGHT INSPECTOR --- */
 function renderInspector() {
   const ovInsp = document.getElementById('overviewInspector');
@@ -735,7 +746,8 @@ function renderInspector() {
 
   document.getElementById('uiaApp').textContent = step.ui_info?.app_name || '—';
   document.getElementById('uiaName').textContent = step.ui_info?.name || '—';
-  document.getElementById('uiaType').textContent = step.ui_info?.control_type || '—';
+  const rawType = step.ui_info?.control_type || '';
+  document.getElementById('uiaType').textContent = CTRL_TYPE_NL[rawType] || rawType || '—';
   document.getElementById('uiaPasswordBadge').hidden = !step.ui_info?.is_password;
   document.getElementById('btnVisionStep').disabled = !step.screenshot_file;
 }
@@ -751,16 +763,6 @@ function setValSafe(id, value) {
 function syncSettingsDialogValues() {
   if (!state.settings) return;
   const s = state.settings;
-  const prov = s.ai.provider === 'OllamaLocal' ? 'OllamaLocal' : 'BuiltInLocal';
-  s.ai.provider = prov;
-
-  document.querySelectorAll('#providerGrid .provider-card').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.provider === prov);
-  });
-  ['BuiltInLocal', 'OllamaLocal'].forEach((p) => {
-    const el = document.getElementById(`panel${p}`);
-    if (el) el.hidden = p !== prov;
-  });
 
   document.querySelectorAll('input[name="builtinPreset"]').forEach((r) => {
     r.checked = r.value === s.ai.builtin_preset;
@@ -769,16 +771,14 @@ function syncSettingsDialogValues() {
   const installedCur = state.aiInstalledPresets.includes(s.ai.builtin_preset);
   const badge = document.getElementById('settingsAiBadge');
   badge.classList.toggle('ready', installedCur);
-  badge.textContent = installedCur ? 'Gedownload & klaar (100% lokaal)' : 'Nog niet gedownload';
+  badge.textContent = installedCur ? 'Gedownload & klaar voor gebruik' : 'Nog niet gedownload';
   document.getElementById('btnSettingsInstallAiText').textContent = installedCur
     ? 'Opnieuw controleren'
-    : 'Download lokaal model (.gguf)';
+    : 'Schrijfhulp downloaden';
 
-  setValSafe('setOllamaUrl', s.ai.endpoint_url || 'http://localhost:11434');
-  setValSafe('setOllamaModel', s.ai.model_name || 'gemma3:4b');
   setValSafe('setAiTone', s.ai.tone || '');
 
-  setValSafe('setCompany', s.branding.company_name || 'Guideslide');
+  setValSafe('setCompany', s.branding.company_name || 'GuideSlide');
   const hex = rgbToHex(s.branding.accent_color);
   document.getElementById('setAccentCustom').value = hex;
   document.querySelectorAll('#accentSwatches .swatch').forEach((sw) => {
@@ -799,10 +799,10 @@ function syncSettingsDialogValues() {
   const tplBadge = document.getElementById('brandTemplateBadge');
   if (hasTpl && srcName) {
     tplBadge.hidden = false;
-    tplBadge.textContent = `Word-sjabloon actief: ${srcName} (${s.branding.font_name || 'Segoe UI'}) — Word-exports worden direct hierin geplaatst!`;
+    tplBadge.textContent = `Eigen Word-briefpapier actief: ${srcName} — Word-exports worden direct hierin geplaatst.`;
   } else if (srcName) {
     tplBadge.hidden = false;
-    tplBadge.textContent = `Huisstijl geïmporteerd uit: ${srcName}`;
+    tplBadge.textContent = `Huisstijl overgenomen uit: ${srcName}`;
   } else {
     tplBadge.hidden = true;
   }
@@ -830,34 +830,14 @@ function syncExportDialogValues() {
   const statusEl = document.getElementById('exportTemplateStatus');
   const docxDesc = document.getElementById('docxCardDesc');
   if (b.docx_template_path && b.template_source_name) {
-    statusEl.textContent = `Word-sjabloon actief: ${b.template_source_name}`;
-    docxDesc.textContent = `Exporteert direct in jouw eigen sjabloon '${b.template_source_name}' met behoud van kop- en voettekst!`;
+    statusEl.textContent = `Eigen Word-briefpapier actief: ${b.template_source_name}`;
+    docxDesc.textContent = `Plaatst je handleiding direct in '${b.template_source_name}' met behoud van kop- en voettekst.`;
   } else if (b.template_source_name) {
     statusEl.textContent = `Huisstijl actief uit: ${b.template_source_name}`;
-    docxDesc.textContent = 'Volledig bewerkbaar Word-bestand met genummerde stappen, screenshots & jouw huisstijl.';
+    docxDesc.textContent = 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en jouw eigen huisstijl.';
   } else {
-    statusEl.textContent = 'Standaard Guideslide opmaak actief';
-    docxDesc.textContent = 'Volledig bewerkbaar Word-bestand met genummerde stappen, screenshots & eigen sjabloon-injectie.';
-  }
-}
-
-function renderOllamaChips(models) {
-  const wrap = document.getElementById('ollamaChips');
-  wrap.innerHTML = '';
-  if (!models.length) {
-    wrap.innerHTML = '<span class="muted-text">Geen lokale Ollama-modellen gevonden.</span>';
-    return;
-  }
-  for (const m of models) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'micro-btn';
-    b.textContent = m;
-    b.addEventListener('click', () => {
-      document.getElementById('setOllamaModel').value = m;
-      state.settings.ai.model_name = m;
-    });
-    wrap.appendChild(b);
+    statusEl.textContent = 'Standaard opmaak';
+    docxDesc.textContent = 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en optioneel jouw eigen briefpapier.';
   }
 }
 
@@ -980,10 +960,10 @@ function wireEvents() {
     saveMetaDebounced();
   });
 
-  // All-in-One AI primary button
+  // Built-in writing assistant primary button
   document.getElementById('btnAiPrimary').addEventListener('click', () => {
-    if (state.settings?.ai?.provider === 'BuiltInLocal' && !state.aiInstalled) {
-      sendIpc('install_builtin_ai', { preset: state.settings.ai.builtin_preset });
+    if (!state.aiInstalled) {
+      sendIpc('install_builtin_ai', { preset: state.settings?.ai?.builtin_preset || 'Qwen05B' });
     } else {
       sendIpc('polish_ai');
     }
@@ -1344,17 +1324,6 @@ function wireEvents() {
     });
   });
 
-  document.querySelectorAll('#providerGrid .provider-card').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (!state.settings) return;
-      state.settings.ai.provider = btn.dataset.provider;
-      if (btn.dataset.provider === 'OllamaLocal' && !state.settings.ai.endpoint_url) {
-        state.settings.ai.endpoint_url = 'http://localhost:11434';
-      }
-      syncSettingsDialogValues();
-    });
-  });
-
   document.querySelectorAll('input[name="builtinPreset"]').forEach((r) => {
     r.addEventListener('change', () => {
       if (!state.settings) return;
@@ -1366,10 +1335,6 @@ function wireEvents() {
   document.getElementById('btnSettingsInstallAi').addEventListener('click', () => {
     const preset = state.settings?.ai?.builtin_preset || 'Qwen05B';
     sendIpc('install_builtin_ai', { preset });
-  });
-
-  document.getElementById('btnFetchOllama').addEventListener('click', () => {
-    sendIpc('list_ollama_models', { endpoint: document.getElementById('setOllamaUrl').value });
   });
 
   document.querySelectorAll('#accentSwatches .swatch').forEach((sw) => {
@@ -1396,10 +1361,6 @@ function wireEvents() {
   document.getElementById('btnSaveSettings').addEventListener('click', () => {
     if (!state.settings) return;
     const s = state.settings;
-    if (s.ai.provider === 'OllamaLocal') {
-      s.ai.endpoint_url = document.getElementById('setOllamaUrl').value;
-      s.ai.model_name = document.getElementById('setOllamaModel').value;
-    }
     s.ai.tone = document.getElementById('setAiTone').value;
 
     s.branding.company_name = document.getElementById('setCompany').value;
