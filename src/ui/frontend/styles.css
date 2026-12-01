@@ -1303,20 +1303,6 @@ body.recording-mode { background: var(--bg-surface); }
   position: absolute; border: 1.5px solid var(--rec-red);
   background: rgba(220, 38, 38, 0.18); border-radius: 4px; pointer-events: none;
 }
-.element-highlight {
-  position: absolute; border: 2px solid var(--accent); background: var(--accent-soft);
-  border-radius: 6px; pointer-events: none;
-}
-.element-highlight.typing-box {
-  background: rgba(var(--accent-r), var(--accent-g), var(--accent-b), 0.06);
-  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.86);
-}
-.elem-corner-badge {
-  top: -11px;
-  right: -11px;
-}
-.elem-corner-badge.flip-bottom { top: auto; bottom: -11px; }
-.elem-corner-badge.flip-left { right: auto; left: -11px; }
 .click-marker {
   position: absolute; width: 34px; height: 34px; transform: translate(-50%, -50%);
   border-radius: 50%; border: 3px solid var(--accent); background: var(--accent-soft);

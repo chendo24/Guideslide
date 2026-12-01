@@ -325,7 +325,7 @@ mod tests {
             crop_mode: CropMode::SmartZoom,
             zoom_level: 1.5,
             show_click_indicator: true,
-            show_element_highlight: true,
+            show_element_highlight: false,
             blur_rects: vec![],
             duration_secs: 4.0,
             flagged_misclick: false,

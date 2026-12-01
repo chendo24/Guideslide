@@ -17,9 +17,7 @@ struct HtmlStepPayload {
     image_data_uri: Option<String>,
     click_x: Option<f32>,
     click_y: Option<f32>,
-    rect: Option<[f32; 4]>,
     show_click: bool,
-    show_highlight: bool,
 }
 
 /// Exports a single self-contained modern HTML Web Guide (no practice mode):
@@ -40,7 +38,6 @@ pub fn export_interactive_html(
         let mut image_data_uri = None;
         let mut click_x = None;
         let mut click_y = None;
-        let mut rect = None;
 
         if let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) {
             if let Ok(dyn_img) = image::open(&shot_path) {
@@ -63,9 +60,6 @@ pub fn export_interactive_html(
                     click_x = Some(cx);
                     click_y = Some(cy);
                 }
-                if let Some(er) = rendered.element_rect {
-                    rect = Some([er.x, er.y, er.w, er.h]);
-                }
             }
         }
 
@@ -79,9 +73,7 @@ pub fn export_interactive_html(
             image_data_uri,
             click_x,
             click_y,
-            rect,
             show_click: step.show_click_indicator,
-            show_highlight: step.show_element_highlight,
         });
     }
 
@@ -263,7 +255,6 @@ pub fn export_interactive_html(
       <div class="stage-card">
         <div class="stage-inner" id="stageInner">
           <img id="stepImg" alt="Screenshot stap">
-          <div class="elem-highlight" id="elemHighlight" style="display:none"></div>
           <div class="click-marker" id="clickMarker" style="display:none">
             <span class="click-badge" id="clickBadge">1</span>
           </div>
@@ -306,7 +297,7 @@ function toggleTheme() {{
   root.dataset.theme = root.dataset.theme === 'light' ? 'dark' : 'light';
 }}
 
-function applyMarker(markerEl, badgeEl, hlEl, s) {{
+function applyMarker(markerEl, badgeEl, s) {{
   if (s.show_click && s.click_x !== null && s.click_y !== null) {{
     // Clamp visually inside 2%..98% so ring never clips outside frame
     const cx = Math.min(0.98, Math.max(0.02, s.click_x));
@@ -319,16 +310,6 @@ function applyMarker(markerEl, badgeEl, hlEl, s) {{
     badgeEl.classList.toggle('flip-left', cx > 0.88);
   }} else {{
     markerEl.style.display = 'none';
-  }}
-
-  if (s.show_highlight && s.rect) {{
-    hlEl.style.display = 'block';
-    hlEl.style.left = (s.rect[0] * 100) + '%';
-    hlEl.style.top = (s.rect[1] * 100) + '%';
-    hlEl.style.width = (s.rect[2] * 100) + '%';
-    hlEl.style.height = (s.rect[3] * 100) + '%';
-  }} else {{
-    hlEl.style.display = 'none';
   }}
 }}
 
@@ -360,7 +341,6 @@ function renderSlide() {{
   applyMarker(
     document.getElementById('clickMarker'),
     document.getElementById('clickBadge'),
-    document.getElementById('elemHighlight'),
     s
   );
 
@@ -392,7 +372,7 @@ function renderList() {{
       </div>
       <p class="step-desc"></p>
       ${{s.tip && s.tip.trim() ? '<div class="tip-box" style="margin-top:10px"></div>' : ''}}
-      ${{s.image_data_uri ? '<div class="stage-card"><div class="stage-inner"><img alt="Stap screenshot"><div class="elem-highlight" style="display:none"></div><div class="click-marker" style="display:none"><span class="click-badge"></span></div></div></div>' : ''}}
+      ${{s.image_data_uri ? '<div class="stage-card"><div class="stage-inner"><img alt="Stap screenshot"><div class="click-marker" style="display:none"><span class="click-badge"></span></div></div></div>' : ''}}
     `;
     card.querySelector('.step-title').textContent = s.title;
     card.querySelector('.step-desc').textContent = s.description;
@@ -403,7 +383,6 @@ function renderList() {{
       applyMarker(
         card.querySelector('.click-marker'),
         card.querySelector('.click-badge'),
-        card.querySelector('.elem-highlight'),
         s
       );
     }}

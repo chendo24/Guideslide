@@ -530,49 +530,7 @@ fn build_step_slide_xml(
             pic_h,
         ));
         next_id += 1;
-
-        // Native editable element highlight box
-        if step.show_element_highlight {
-            if let Some(er) = elem_rect {
-                let ex = (pic_x + (er.x as f64 * pic_w as f64).round() as i64).max(pic_x);
-                let ey = (pic_y + (er.y as f64 * pic_h as f64).round() as i64).max(pic_y);
-                let ew = ((er.w as f64 * pic_w as f64).round() as i64)
-                    .clamp(70_000, (pic_x + pic_w - ex).max(70_000));
-                let eh = ((er.h as f64 * pic_h as f64).round() as i64)
-                    .clamp(50_000, (pic_y + pic_h - ey).max(50_000));
-                shapes.push_str(&transparent_highlight_rect(
-                    next_id,
-                    "HighlightBox",
-                    ex,
-                    ey,
-                    ew,
-                    eh,
-                    accent,
-                ));
-                next_id += 1;
-
-                // For typing steps (highlight box without click ring), place the step badge cleanly
-                // on the top-right corner of the input box so typed text stays unobstructed!
-                if !step.show_click_indicator && project.branding.show_step_numbers {
-                    let badge_d = 240_000i64;
-                    let bx = (ex + ew - badge_d / 2)
-                        .clamp(pic_x + 20_000, (pic_x + pic_w - badge_d - 20_000).max(pic_x + 20_000));
-                    let by = (ey - badge_d / 2)
-                        .clamp(pic_y + 20_000, (pic_y + pic_h - badge_d - 20_000).max(pic_y + 20_000));
-                    shapes.push_str(&badge_ellipse(
-                        next_id,
-                        "StepBadge",
-                        bx,
-                        by,
-                        badge_d,
-                        badge_d,
-                        accent,
-                        &step_num.to_string(),
-                    ));
-                    next_id += 1;
-                }
-            }
-        }
+        let _ = elem_rect;
 
         // Native editable click ring (white outer halo + accent ring!) + step number badge
         if step.show_click_indicator {
@@ -1060,29 +1018,6 @@ fn picture_shape(
           <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
         </p:spPr>
       </p:pic>
-"#
-    )
-}
-
-fn transparent_highlight_rect(
-    id: u32,
-    name: &str,
-    x: i64,
-    y: i64,
-    cx: i64,
-    cy: i64,
-    accent: &str,
-) -> String {
-    format!(
-        r#"      <p:sp>
-        <p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
-        <p:spPr>
-          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
-          <a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 12000"/></a:avLst></a:prstGeom>
-          <a:solidFill><a:srgbClr val="{accent}"><a:alpha val="15000"/></a:srgbClr></a:solidFill>
-          <a:ln w="25400"><a:solidFill><a:srgbClr val="{accent}"/></a:solidFill></a:ln>
-        </p:spPr>
-      </p:sp>
 "#
     )
 }

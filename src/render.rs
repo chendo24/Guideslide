@@ -128,7 +128,15 @@ pub fn compute_crop_box(step: &Step, img_w: u32, img_h: u32) -> CropBox {
             }
             let (cx, cy) = step
                 .click_pos
-                .or_else(|| step.ui_info.element_rect.map(|r| r.center()))
+                .or_else(|| {
+                    step.ui_info.element_rect.map(|r| {
+                        if step.kind == crate::model::StepKind::TypeText {
+                            ((r.x + (r.w * 0.5).min(0.14)).clamp(0.0, 1.0), (r.y + r.h * 0.5).clamp(0.0, 1.0))
+                        } else {
+                            r.center()
+                        }
+                    })
+                })
                 .unwrap_or((0.5, 0.5));
             let cw = ((img_w as f32 / zoom).round() as u32).clamp(240.min(img_w), img_w);
             let ch = ((img_h as f32 / zoom).round() as u32).clamp(160.min(img_h), img_h);
@@ -137,8 +145,24 @@ pub fn compute_crop_box(step: &Step, img_w: u32, img_h: u32) -> CropBox {
             let center_y = (cy * img_h as f32).round() as i32;
             let max_x = (img_w - cw) as i32;
             let max_y = (img_h - ch) as i32;
-            let x = (center_x - (cw as i32) / 2).clamp(0, max_x) as u32;
+            let mut x = (center_x - (cw as i32) / 2).clamp(0, max_x) as u32;
             let y = (center_y - (ch as i32) / 2).clamp(0, max_y) as u32;
+
+            // For TypeText steps, keep the LEFT edge of the input field inside the zoom crop
+            // (so LTR typed text at the start of wide address/search bars is NEVER cropped off!).
+            if step.kind == crate::model::StepKind::TypeText {
+                if let Some(er) = step.ui_info.element_rect {
+                    let focus_near_er = step.click_pos.map_or(true, |(px, py)| {
+                        px >= er.x - 0.05 && px <= er.x + er.w + 0.05 && py >= er.y - 0.08 && py <= er.y + er.h + 0.08
+                    });
+                    if focus_near_er {
+                        let desired_left = ((er.x - 0.04).max(0.0) * img_w as f32).round() as u32;
+                        if x > desired_left {
+                            x = desired_left.min(max_x.max(0) as u32);
+                        }
+                    }
+                }
+            }
             CropBox { x, y, w: cw, h: ch }
         }
     }
@@ -227,33 +251,7 @@ pub fn draw_step_annotations(
     let h = img.height() as f32;
     let scale = (w.min(h) / 720.0).clamp(0.65, 2.2);
     let [ar, ag, ab] = branding.accent_color;
-
-    // Element highlight rectangle
-    if step.show_element_highlight {
-        if let Some(er) = mapped_elem {
-            let pad = (4.0 * scale).round() as i32;
-            let rx = (er.x * w).round() as i32 - pad;
-            let ry = (er.y * h).round() as i32 - pad;
-            let rw = (er.w * w).round() as i32 + pad * 2;
-            let rh = (er.h * h).round() as i32 + pad * 2;
-
-            // Subtle highlight around input fields (lighter tint when no click dot so typed text stays crystal clear)
-            let fill_alpha = if step.show_click_indicator { 32 } else { 18 };
-            draw_filled_rect(img, rx, ry, rw, rh, Rgba([ar, ag, ab, fill_alpha]));
-            let border = (3.0 * scale).round().max(2.0) as i32;
-            draw_rect_outline(img, rx, ry, rw, rh, border, Rgba([ar, ag, ab, 235]));
-
-            // For typing steps (highlight box without click bullseye), place the numbered badge cleanly
-            // at the top-right corner of the highlight border — never covering the typed text!
-            if !step.show_click_indicator && branding.show_step_numbers && step_number > 0 {
-                let badge_r = 16.0 * scale;
-                let margin = badge_r + 6.0 * scale;
-                let bx = ((rx + rw) as f32 + 2.0 * scale).clamp(margin, (w - margin).max(margin));
-                let by = (ry as f32 - 2.0 * scale).clamp(margin, (h - margin).max(margin));
-                draw_step_badge_at(img, bx, by, badge_r, scale, [ar, ag, ab], fonts, step_number);
-            }
-        }
-    }
+    let _ = mapped_elem;
 
     // Click indicator + step number badge
     if step.show_click_indicator {
@@ -262,7 +260,7 @@ pub fn draw_step_annotations(
             let cy = cy_n * h;
 
             match branding.indicator_style {
-                IndicatorStyle::CircleAndBadge => {
+                IndicatorStyle::CircleAndBadge | IndicatorStyle::HighlightBox => {
                     // Expanding soft ripple ring
                     let ripple_r = (22.0 + 26.0 * ripple_phase) * scale;
                     let ripple_alpha = ((1.0 - ripple_phase * 0.55) * 120.0).clamp(25.0, 140.0) as u8;
@@ -275,12 +273,6 @@ pub fn draw_step_annotations(
                     draw_ring_aa(img, cx, cy, 20.0 * scale, 3.2 * scale, Rgba([ar, ag, ab, 255]));
                     // Center dot
                     draw_filled_circle_aa(img, cx, cy, 5.0 * scale, Rgba([ar, ag, ab, 255]));
-                }
-                IndicatorStyle::HighlightBox => {
-                    let ring_r = (16.0 + 18.0 * ripple_phase) * scale;
-                    draw_ring_aa(img, cx, cy, ring_r, 3.5 * scale, Rgba([ar, ag, ab, 210]));
-                    draw_filled_circle_aa(img, cx, cy, 6.0 * scale, Rgba([255, 255, 255, 245]));
-                    draw_filled_circle_aa(img, cx, cy, 4.0 * scale, Rgba([ar, ag, ab, 255]));
                 }
                 IndicatorStyle::TargetRing => {
                     let outer = (28.0 + 10.0 * ripple_phase) * scale;
@@ -651,6 +643,27 @@ mod tests {
         let (mx, my) = crop.map_point(0.85, 0.2, 1920, 1080);
         assert!(mx > 0.1 && mx < 0.99);
         assert!(my > 0.1 && my < 0.99);
+    }
+
+    #[test]
+    fn smart_zoom_typing_wide_bar_keeps_left_text_visible() {
+        let mut step = Step::new_manual("Typ in adresbalk", "Typ 'hyves'");
+        step.kind = crate::model::StepKind::TypeText;
+        step.crop_mode = CropMode::SmartZoom;
+        step.zoom_level = 1.55;
+        // Wide Edge address bar starting at x=12%, spanning 76% of monitor width
+        step.ui_info.element_rect = Some(NormRect::new(0.12, 0.04, 0.76, 0.035));
+        // Even if legacy click_pos was stored at the horizontal center (0.50), crop MUST keep x=0.12 in frame!
+        step.click_pos = Some((0.50, 0.057));
+
+        let crop = compute_crop_box(&step, 1920, 1080);
+        let left_px = (0.12 * 1920.0) as u32;
+        assert!(
+            crop.x <= left_px,
+            "SmartZoom cropped off left side of typed input: crop.x={} > input_left={}",
+            crop.x,
+            left_px
+        );
     }
 
     #[test]

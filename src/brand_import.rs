@@ -185,9 +185,9 @@ fn import_from_docx(
         }
     }
 
-    // 2. Extract company logo from word/media/ (adopt automatically if user hasn't set a separate logo yet)
+    // 2. Extract company logo ONLY from Word headers/footers (never random screenshots from document body!)
     if branding.logo_path.is_none() {
-        if let Some(logo_bytes) = extract_best_zip_logo(&mut archive, "word/media/") {
+        if let Some(logo_bytes) = extract_header_or_master_logo(&mut archive, true) {
             if let Ok(img) = image::load_from_memory(&logo_bytes) {
                 let logo_dest = assets_dir.join("logo.png");
                 if img.save(&logo_dest).is_ok() {
@@ -267,7 +267,7 @@ fn import_from_pptx(
     }
 
     if branding.logo_path.is_none() {
-        if let Some(logo_bytes) = extract_best_zip_logo(&mut archive, "ppt/media/") {
+        if let Some(logo_bytes) = extract_header_or_master_logo(&mut archive, false) {
             if let Ok(img) = image::load_from_memory(&logo_bytes) {
                 let logo_dest = assets_dir.join("logo.png");
                 if img.save(&logo_dest).is_ok() {
@@ -501,31 +501,80 @@ fn extract_first_hex_attr(xml: &str, marker: &str) -> Option<[u8; 3]> {
     None
 }
 
-fn extract_best_zip_logo(archive: &mut zip::ZipArchive<File>, prefix: &str) -> Option<Vec<u8>> {
-    let mut candidates: Vec<(String, u64)> = Vec::new();
+/// Extracts ONLY genuine corporate letterhead/master logos referenced from
+/// `word/_rels/header*.xml.rels` / `footer*.xml.rels` (for Word) or
+/// `ppt/slideMasters/_rels/*.rels` / `slideLayouts/_rels/*.rels` (for PowerPoint).
+/// Never pulls random body screenshots out of `word/media/` or `ppt/media/`!
+fn extract_header_or_master_logo(archive: &mut zip::ZipArchive<File>, is_word: bool) -> Option<Vec<u8>> {
+    let mut rels_files: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            let name = entry.name().to_string();
+            let name = entry.name().replace('\\', "/");
             let lower = name.to_lowercase();
-            if lower.starts_with(prefix)
-                && (lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg"))
-                && entry.size() > 512
-                && entry.size() < 4_000_000
-            {
-                candidates.push((name, entry.size()));
+            let matches_rel = if is_word {
+                lower.starts_with("word/_rels/header")
+                    || lower.starts_with("word/_rels/footer")
+            } else {
+                lower.starts_with("ppt/slidemasters/_rels/")
+                    || lower.starts_with("ppt/slidelayouts/_rels/")
+            };
+            if matches_rel && lower.ends_with(".rels") {
+                rels_files.push(name);
             }
         }
     }
-    // Prefer smaller/medium logo images first (image1 is usually header logo)
-    candidates.sort_by_key(|(name, _)| name.clone());
-    for (name, _) in candidates {
-        if let Ok(mut entry) = archive.by_name(&name) {
-            let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() {
-                if let Ok(img) = image::load_from_memory(&buf) {
-                    let (w, h) = img.dimensions();
-                    if w >= 24 && h >= 16 {
-                        return Some(buf);
+    rels_files.sort();
+
+    let mut media_paths: Vec<String> = Vec::new();
+    for rel_name in rels_files {
+        let mut xml = String::new();
+        if let Ok(mut entry) = archive.by_name(&rel_name) {
+            if entry.read_to_string(&mut xml).is_ok() {
+                let mut rest = xml.as_str();
+                while let Some(pos) = rest.find("Target=\"") {
+                    rest = &rest[pos + 8..];
+                    if let Some(end) = rest.find('"') {
+                        let target = &rest[..end];
+                        let lower = target.to_lowercase();
+                        if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                            let resolved = if is_word {
+                                let clean = target.trim_start_matches('/').trim_start_matches("../");
+                                if clean.starts_with("word/") {
+                                    clean.to_string()
+                                } else {
+                                    format!("word/{clean}")
+                                }
+                            } else {
+                                let clean = target.trim_start_matches('/').trim_start_matches("../");
+                                if clean.starts_with("ppt/") {
+                                    clean.to_string()
+                                } else {
+                                    format!("ppt/{clean}")
+                                }
+                            };
+                            if !media_paths.contains(&resolved) {
+                                media_paths.push(resolved);
+                            }
+                        }
+                        rest = &rest[end + 1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    for media_name in media_paths {
+        if let Ok(mut entry) = archive.by_name(&media_name) {
+            if entry.size() > 512 && entry.size() < 4_000_000 {
+                let mut buf = Vec::new();
+                if entry.read_to_end(&mut buf).is_ok() {
+                    if let Ok(img) = image::load_from_memory(&buf) {
+                        let (w, h) = img.dimensions();
+                        if w >= 24 && h >= 16 {
+                            return Some(buf);
+                        }
                     }
                 }
             }

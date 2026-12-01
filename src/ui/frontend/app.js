@@ -768,11 +768,31 @@ function computeNormalizedCrop(step) {
         [cx, cy] = step.click_pos;
       } else if (step.ui_info?.element_rect) {
         const er = step.ui_info.element_rect;
-        cx = er.x + er.w * 0.5;
+        cx = step.kind === 'TypeText'
+          ? Math.min(1, Math.max(0, er.x + Math.min(er.w * 0.5, 0.14)))
+          : er.x + er.w * 0.5;
         cy = er.y + er.h * 0.5;
       }
-      const x = Math.min(1 - cw, Math.max(0, cx - cw / 2));
+      let x = Math.min(1 - cw, Math.max(0, cx - cw / 2));
       const y = Math.min(1 - ch, Math.max(0, cy - ch / 2));
+
+      // Keep the LEFT start of wide input fields (e.g. Edge address bar) inside the zoom crop
+      // so typed LTR text like 'hyves' is NEVER cut off on the left!
+      if (step.kind === 'TypeText' && step.ui_info?.element_rect) {
+        const er = step.ui_info.element_rect;
+        const focusNearEr = !step.click_pos || (
+          step.click_pos[0] >= er.x - 0.05 &&
+          step.click_pos[0] <= er.x + er.w + 0.05 &&
+          step.click_pos[1] >= er.y - 0.08 &&
+          step.click_pos[1] <= er.y + er.h + 0.08
+        );
+        if (focusNearEr) {
+          const desiredLeft = Math.max(0, er.x - 0.04);
+          if (x > desiredLeft) {
+            x = Math.min(1 - cw, desiredLeft);
+          }
+        }
+      }
       return { x, y, w: cw, h: ch };
     }
   }
@@ -886,7 +906,7 @@ function renderFocusStage(steps) {
   document.getElementById('stageHint').textContent =
     state.tool === 'move'
       ? isTypingHighlightMode
-        ? 'Klik op het invoerveld in de afbeelding om de focus en het kader te verplaatsen.'
+        ? 'Klik op het invoerveld in de afbeelding om de zoomfocus te verplaatsen.'
         : 'Klik op de afbeelding om het klikpunt te verplaatsen.'
       : 'Sleep een vak over namen, bedragen of gevoelige gegevens om ze onleesbaar te maken.';
 
@@ -953,32 +973,7 @@ function applyStageOverlays(step, stepNum) {
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   };
 
-  // Element highlight box (with neat corner step badge when there is no click bullseye, e.g. TypeText!)
-  const hl = document.getElementById('elementHighlight');
-  const hlBadge = document.getElementById('elementBadge');
-  const er = step.show_element_highlight && step.ui_info?.element_rect ? mapRect(step.ui_info.element_rect) : null;
-  if (er) {
-    hl.hidden = false;
-    hl.classList.toggle('typing-box', !step.show_click_indicator);
-    hl.style.left = `${er.x * 100}%`;
-    hl.style.top = `${er.y * 100}%`;
-    hl.style.width = `${er.w * 100}%`;
-    hl.style.height = `${er.h * 100}%`;
-    if (hlBadge) {
-      const showCornerBadge = !step.show_click_indicator && Boolean(state.settings?.branding?.show_step_numbers);
-      hlBadge.hidden = !showCornerBadge;
-      if (showCornerBadge) {
-        hlBadge.textContent = stepNum;
-        hlBadge.classList.toggle('flip-bottom', er.y < 0.08);
-        hlBadge.classList.toggle('flip-left', er.x + er.w > 0.94);
-      }
-    }
-  } else {
-    hl.hidden = true;
-    if (hlBadge) hlBadge.hidden = true;
-  }
-
-  // Click circle + auto-flipping badge
+  // Click circle + auto-flipping badge (no blue element highlight boxes)
   const marker = document.getElementById('clickMarker');
   const badge = document.getElementById('clickBadge');
   if (step.show_click_indicator && step.click_pos) {
@@ -1094,25 +1089,6 @@ function renderDocumentView(steps) {
       const sy = 1 / crop.h;
       const imgTransform = `scale(${sx}, ${sy}) translate(${-crop.x * 100}%, ${-crop.y * 100}%)`;
 
-      let hlHtml = '';
-      if (step.show_element_highlight && step.ui_info?.element_rect) {
-        const r = step.ui_info.element_rect;
-        const x0 = Math.max(0, Math.min(1, (r.x - crop.x) / crop.w));
-        const y0 = Math.max(0, Math.min(1, (r.y - crop.y) / crop.h));
-        const x1 = Math.max(0, Math.min(1, (r.x + r.w - crop.x) / crop.w));
-        const y1 = Math.max(0, Math.min(1, (r.y + r.h - crop.y) / crop.h));
-        if (x1 - x0 >= 0.004 && y1 - y0 >= 0.004) {
-          const isTypingBox = !step.show_click_indicator;
-          const flipB = y0 < 0.08 ? ' flip-bottom' : '';
-          const flipL = x1 > 0.94 ? ' flip-left' : '';
-          hlHtml = `
-            <div class="element-highlight${isTypingBox ? ' typing-box' : ''}" style="left:${x0 * 100}%;top:${y0 * 100}%;width:${(x1 - x0) * 100}%;height:${(y1 - y0) * 100}%">
-              ${isTypingBox && showStepNumbers ? `<span class="click-badge elem-corner-badge${flipB}${flipL}">${idx + 1}</span>` : ''}
-            </div>
-          `;
-        }
-      }
-
       let markerHtml = '';
       if (step.show_click_indicator && step.click_pos) {
         const mx = (step.click_pos[0] - crop.x) / crop.w;
@@ -1131,7 +1107,6 @@ function renderDocumentView(steps) {
       shotHtml = `
         <div class="doc-step-shot" data-edit-step="${step.id}" title="Klik om in Stap-modus te bewerken">
           <img src="${stepShotUrl(step, false)}" alt="" loading="lazy" style="transform:${imgTransform}">
-          ${hlHtml}
           ${markerHtml}
           <span class="doc-step-shot-hover">Klik om afbeelding te bewerken</span>
         </div>
@@ -1224,7 +1199,6 @@ function syncOptionsDrawer(sel) {
   const heading = document.getElementById('drawerHeading');
   const sub = document.getElementById('drawerSub');
   const showClick = document.getElementById('inspShowClick');
-  const showHl = document.getElementById('inspShowHighlight');
   const dur = document.getElementById('inspDuration');
   const durVal = document.getElementById('inspDurationVal');
   const btnVision = document.getElementById('btnVisionStep');
@@ -1234,8 +1208,6 @@ function syncOptionsDrawer(sel) {
     sub.textContent = 'Selecteer eerst een stap';
     showClick.checked = false;
     showClick.disabled = true;
-    showHl.checked = false;
-    showHl.disabled = true;
     dur.disabled = true;
     durVal.textContent = '—';
     document.getElementById('uiaApp').textContent = '—';
@@ -1251,11 +1223,9 @@ function syncOptionsDrawer(sel) {
   sub.textContent = step.title || 'Markeringen, video & knopdetails';
 
   showClick.disabled = false;
-  showHl.disabled = false;
   dur.disabled = false;
 
   showClick.checked = Boolean(step.show_click_indicator);
-  showHl.checked = Boolean(step.show_element_highlight);
   dur.value = step.duration_secs || 4.0;
   durVal.textContent = `${(step.duration_secs || 4.0).toFixed(1)}s`;
 
@@ -1339,7 +1309,8 @@ function syncSettingsDialogValues() {
   document.querySelectorAll('#accentSwatches .swatch').forEach((sw) => {
     sw.classList.toggle('active', sw.dataset.color.toLowerCase() === hex.toLowerCase());
   });
-  document.getElementById('setIndicatorStyle').value = s.branding.indicator_style || 'CircleAndBadge';
+  const indStyle = s.branding.indicator_style === 'TargetRing' ? 'TargetRing' : 'CircleAndBadge';
+  document.getElementById('setIndicatorStyle').value = indStyle;
   document.getElementById('setShowNumbers').checked = Boolean(s.branding.show_step_numbers);
 
   const hasLogo = Boolean(s.branding.logo_path);
@@ -1937,28 +1908,15 @@ function wireEvents() {
 
     if (state.tool === 'move') {
       if (sel.step.kind === 'TypeText' && !sel.step.show_click_indicator) {
-        // On typing steps, clicking repositions the zoom focus & input-field highlight frame
-        // WITHOUT placing a click bullseye over the typed text!
+        // On typing steps, clicking moves the SmartZoom focus cleanly WITHOUT placing a click dot or blue box!
         sel.step.click_pos = [pt.ox, pt.oy];
-        const prevRect = sel.step.ui_info?.element_rect;
-        const rw = prevRect && prevRect.w > 0.03 && prevRect.w < 0.70 ? prevRect.w : 0.24;
-        const rh = prevRect && prevRect.h > 0.015 && prevRect.h < 0.25 ? prevRect.h : 0.048;
-        const newRect = {
-          x: Math.max(0, Math.min(1 - rw, pt.ox - rw / 2)),
-          y: Math.max(0, Math.min(1 - rh, pt.oy - rh / 2)),
-          w: rw,
-          h: rh,
-        };
-        if (!sel.step.ui_info) sel.step.ui_info = {};
-        sel.step.ui_info.element_rect = newRect;
-        sel.step.show_element_highlight = true;
+        if (sel.step.ui_info) sel.step.ui_info.element_rect = null;
         applyStageOverlays(sel.step, sel.idx + 1);
         syncOptionsDrawer(sel);
         sendIpc('update_step', {
           id: sel.step.id,
           click_pos: [pt.ox, pt.oy],
-          element_rect: newRect,
-          show_element_highlight: true,
+          element_rect: null,
         });
       } else {
         sel.step.click_pos = [pt.ox, pt.oy];
@@ -2024,14 +1982,6 @@ function wireEvents() {
     if (state.editorMode === 'step') applyStageOverlays(sel.step, sel.idx + 1);
     else renderDocumentView(state.project.steps);
     sendIpc('update_step', { id: sel.step.id, show_click_indicator: sel.step.show_click_indicator });
-  });
-
-  document.getElementById('inspShowHighlight').addEventListener('change', (e) => {
-    const sel = getSelectedStep();
-    if (!sel) return;
-    sel.step.show_element_highlight = e.target.checked;
-    if (state.editorMode === 'step') applyStageOverlays(sel.step, sel.idx + 1);
-    sendIpc('update_step', { id: sel.step.id, show_element_highlight: sel.step.show_element_highlight });
   });
 
   document.getElementById('inspDuration').addEventListener('input', (e) => {

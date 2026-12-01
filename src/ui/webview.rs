@@ -1691,9 +1691,9 @@ fn handle_recorder_event(
                     if let Some(cp) = click_pos {
                         s.click_pos = Some(cp);
                     }
-                    // Hide click bullseye on typing steps so it never covers the typed text!
+                    // Hide click bullseye & highlight box on typing steps so nothing covers the typed text
                     s.show_click_indicator = false;
-                    s.show_element_highlight = s.ui_info.element_rect.is_some();
+                    s.show_element_highlight = false;
 
                     // Replace the pre-typing empty-field screenshot with the fresh pre-Enter/post-typing shot
                     if let Some(new_rel) = screenshot_file {

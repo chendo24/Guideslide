@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# GuideSlide (v0.5.5)
+# GuideSlide (v0.5.6)
 
 **Eenvoudige, 100% lokale Windows-app om snel duidelijke handleidingen te maken.**
 

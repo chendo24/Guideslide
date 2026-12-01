@@ -294,7 +294,7 @@ fn run_capture_worker(
                     if ui_info.element_rect.is_none() {
                         ui_info.element_rect = synth_input_rect_around_click(lc.x, lc.y, cap.monitor);
                     }
-                    click_pos = ui_info.element_rect.map(|r| r.center()).or_else(|| {
+                    click_pos = ui_info.element_rect.map(typing_focus_point).or_else(|| {
                         Some((
                             ((lc.x - cap.monitor.left) as f32 / cap.monitor.width.max(1) as f32)
                                 .clamp(0.0, 1.0),
@@ -309,7 +309,7 @@ fn run_capture_worker(
                         new_shot = Some((rel_path, cap.image.width(), cap.image.height()));
                     }
                 } else {
-                    click_pos = ui_info.element_rect.map(|r| r.center());
+                    click_pos = ui_info.element_rect.map(typing_focus_point);
                 }
 
                 let mask = is_pw || ui_info.is_password;
@@ -362,7 +362,7 @@ fn run_capture_worker(
             let full_path = config.project_dir.join(&rel_path);
             let _ = cap.image.save(&full_path);
 
-            let click_pos = ui_info.element_rect.map(|r| r.center());
+            let click_pos = ui_info.element_rect.map(typing_focus_point);
             let mut blur_rects = Vec::new();
             if mask && config.auto_blur_passwords {
                 if let Some(er) = ui_info.element_rect {
@@ -380,14 +380,13 @@ fn run_capture_worker(
                 image_width: cap.image.width(),
                 image_height: cap.image.height(),
                 click_pos,
-                ui_info: ui_info.clone(),
+                ui_info,
                 typed_text: stored,
                 mask_typed_text: mask,
                 crop_mode: config.default_crop_mode,
                 zoom_level: config.default_zoom_level,
-                // Never cover typed text with a click bullseye! Highlight the input field cleanly instead.
                 show_click_indicator: false,
-                show_element_highlight: ui_info.element_rect.is_some(),
+                show_element_highlight: false,
                 blur_rects,
                 duration_secs: config.default_step_duration,
                 flagged_misclick: false,
@@ -647,7 +646,7 @@ fn run_capture_worker(
                     crop_mode: config.default_crop_mode,
                     zoom_level: config.default_zoom_level,
                     show_click_indicator: true,
-                    show_element_highlight: ui_info.element_rect.is_some(),
+                    show_element_highlight: false,
                     blur_rects,
                     duration_secs: config.default_step_duration,
                     flagged_misclick: false,
@@ -684,6 +683,14 @@ fn run_capture_worker(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+}
+
+/// Anchors SmartZoom near the LEFT side of an input field (where LTR typed text actually appears)
+/// so wide fields like Edge's address bar never crop off the typed text on the left!
+fn typing_focus_point(r: NormRect) -> (f32, f32) {
+    let fx = (r.x + (r.w * 0.5).min(0.14)).clamp(0.0, 1.0);
+    let fy = (r.y + r.h * 0.5).clamp(0.0, 1.0);
+    (fx, fy)
 }
 
 /// Fallback tight input-field highlight centered on a recent click point when UIA + caret are unavailable.

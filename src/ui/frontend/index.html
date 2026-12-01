@@ -369,9 +369,6 @@
                   <img id="stageImage" alt="Afbeelding bij stap" draggable="false">
                   <div id="blurLayer" class="overlay-layer"></div>
                   <div id="dragBlurPreview" class="drag-blur-preview" hidden></div>
-                  <div id="elementHighlight" class="element-highlight" hidden>
-                    <span class="click-badge elem-corner-badge" id="elementBadge" hidden>1</span>
-                  </div>
                   <div id="clickMarker" class="click-marker" hidden>
                     <span class="click-badge" id="clickBadge">1</span>
                   </div>
@@ -505,10 +502,6 @@
         <label class="toggle-row">
           <input type="checkbox" id="inspShowClick">
           <span>Klik-cirkel &amp; nummer tonen</span>
-        </label>
-        <label class="toggle-row">
-          <input type="checkbox" id="inspShowHighlight">
-          <span>Knop-kader tonen</span>
         </label>
       </div>
 
@@ -792,7 +785,6 @@
             <select id="setIndicatorStyle" name="indicatorStyle" class="input craft-select">
               <button><selectedcontent></selectedcontent></button>
               <option value="CircleAndBadge">Cirkel met nummer</option>
-              <option value="HighlightBox">Kader met punt</option>
               <option value="TargetRing">Doelwit-ring</option>
             </select>
           </div>
