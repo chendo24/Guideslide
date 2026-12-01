@@ -289,13 +289,35 @@
             <div class="step-sheet-head">
               <div class="step-sheet-meta">
                 <span class="step-pill-num" id="sheetStepBadge">Stap 1</span>
-                <select id="inspKind" class="inline-kind-select" aria-label="Type stap">
-                  <option value="LeftClick">Klik</option>
-                  <option value="RightClick">Rechtsklik</option>
-                  <option value="DoubleClick">Dubbelklik</option>
-                  <option value="TypeText">Typen</option>
-                  <option value="Shortcut">Sneltoets</option>
-                  <option value="ManualNote">Notitie</option>
+                <label for="inspKind" class="sr-only">Type stap</label>
+                <select id="inspKind" name="stepKind" class="craft-select inline-kind-select">
+                  <button>
+                    <selectedcontent></selectedcontent>
+                  </button>
+                  <option value="LeftClick">
+                    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 4 7.07 17 2.51-7.39L21 11.07z"/></svg>
+                    <span>Klik</span>
+                  </option>
+                  <option value="RightClick">
+                    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 3v7"/><path d="M12 10h6"/></svg>
+                    <span>Rechtsklik</span>
+                  </option>
+                  <option value="DoubleClick">
+                    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></svg>
+                    <span>Dubbelklik</span>
+                  </option>
+                  <option value="TypeText">
+                    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
+                    <span>Typen</span>
+                  </option>
+                  <option value="Shortcut">
+                    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></svg>
+                    <span>Sneltoets</span>
+                  </option>
+                  <option value="ManualNote">
+                    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                    <span>Notitie</span>
+                  </option>
                 </select>
                 <span class="step-app-crumb" id="sheetAppCrumb"></span>
               </div>
@@ -584,9 +606,12 @@
           <div class="brand-strip">
             <div class="brand-strip-info">
               <strong id="exportTemplateStatus">Standaard opmaak</strong>
-              <span>Kies een Word-, PowerPoint- of PDF-bestand om je eigen logo, kleur en briefpapier te gebruiken.</span>
+              <span>Kies een Word-sjabloon (.dotx/.docx), PowerPoint-sjabloon (.potx/.pptx), thema (.thmx), PDF of logo.</span>
             </div>
-            <button type="button" class="btn btn-surface" id="btnExportImportBrand">Huisstijl kiezen…</button>
+            <div class="brand-strip-actions">
+              <button type="button" class="btn btn-surface" id="btnExportImportBrand">Huisstijl kiezen…</button>
+              <button type="button" class="btn btn-danger-soft" id="btnExportClearBrand" hidden>Verwijderen</button>
+            </div>
           </div>
           <div class="brand-active-badge" id="exportBrandBadge" hidden></div>
         </div>
@@ -671,15 +696,15 @@
             <div class="brand-import-top">
               <div>
                 <strong>Eigen huisstijl overnemen</strong>
-                <p class="muted-text">Kies een bestaand <strong>Word-document</strong>, <strong>PowerPoint</strong>, <strong>PDF</strong> of <strong>logo</strong>. Kleur, lettertype en logo worden automatisch overgenomen — bij een Word-bestand blijft je eigen briefpapier met kop- en voettekst behouden.</p>
+                <p class="muted-text">Kies een bestaand <strong>Word-sjabloon (.dotx/.docx)</strong>, <strong>PowerPoint-sjabloon (.potx/.pptx)</strong>, <strong>Office-thema (.thmx)</strong>, <strong>PDF</strong> of <strong>logo</strong>. Kleur, lettertype en logo worden automatisch overgenomen — bij een Word-sjabloon blijft je eigen briefpapier met kop- en voettekst behouden.</p>
               </div>
               <div class="brand-logo-preview" id="brandLogoPreview" hidden>
                 <img id="brandLogoImg" alt="Geïmporteerd logo">
               </div>
             </div>
             <div class="brand-import-actions">
-              <button type="button" class="btn btn-ink-pill" id="btnSettingsImportBrand">Bestand kiezen (Word, PowerPoint, PDF of logo)</button>
-              <button type="button" class="btn btn-quiet" id="btnSettingsClearBrand" hidden>Herstel standaard</button>
+              <button type="button" class="btn btn-ink-pill" id="btnSettingsImportBrand">Huisstijl kiezen (.dotx, .potx, PDF of logo)</button>
+              <button type="button" class="btn btn-danger-soft" id="btnSettingsClearBrand" hidden>Huisstijl verwijderen</button>
             </div>
             <div class="brand-active-badge" id="brandTemplateBadge" hidden></div>
           </div>
@@ -704,7 +729,8 @@
 
           <div class="field-group">
             <label for="setIndicatorStyle">Stijl van klikpunt</label>
-            <select id="setIndicatorStyle" class="input">
+            <select id="setIndicatorStyle" name="indicatorStyle" class="input craft-select">
+              <button><selectedcontent></selectedcontent></button>
               <option value="CircleAndBadge">Cirkel met nummer</option>
               <option value="HighlightBox">Kader met punt</option>
               <option value="TargetRing">Doelwit-ring</option>
@@ -753,7 +779,8 @@
         <div id="stab-recording" class="stab-panel" hidden>
           <div class="field-group">
             <label for="setDefCrop">Standaard weergave van afbeeldingen</label>
-            <select id="setDefCrop" class="input">
+            <select id="setDefCrop" name="defaultCrop" class="input craft-select">
+              <button><selectedcontent></selectedcontent></button>
               <option value="SmartZoom">Automatisch inzoomen op de klik</option>
               <option value="ActiveWindow">Alleen het actieve venster</option>
               <option value="FullScreen">Hele scherm</option>

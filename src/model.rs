@@ -367,6 +367,8 @@ pub struct BrandingConfig {
     #[serde(default)]
     pub docx_template_path: Option<String>,
     #[serde(default)]
+    pub pptx_template_path: Option<String>,
+    #[serde(default)]
     pub template_source_name: Option<String>,
 }
 
@@ -386,6 +388,7 @@ impl Default for BrandingConfig {
             font_name: "Segoe UI".to_string(),
             logo_path: None,
             docx_template_path: None,
+            pptx_template_path: None,
             template_source_name: None,
         }
     }

@@ -46,19 +46,41 @@ pub fn import_brand_from_file(
     let assets_dir = brand_assets_dir();
 
     match ext.as_str() {
-        "docx" => import_from_docx(source_path, &source_name, &assets_dir, branding),
-        "pptx" => import_from_pptx(source_path, &source_name, &assets_dir, branding),
+        "dotx" | "dotm" | "docx" | "docm" => {
+            import_from_docx(source_path, &source_name, &assets_dir, branding)
+        }
+        "potx" | "potm" | "pptx" | "pptm" => {
+            import_from_pptx(source_path, &source_name, &assets_dir, branding)
+        }
+        "thmx" => import_from_thmx(source_path, &source_name, branding),
         "pdf" => import_from_pdf(source_path, &source_name, &assets_dir, branding),
-        "png" | "jpg" | "jpeg" => import_from_logo_image(source_path, &source_name, &assets_dir, branding),
+        "png" | "jpg" | "jpeg" => {
+            import_from_logo_image(source_path, &source_name, &assets_dir, branding)
+        }
         other => Err(format!(
-            "Bestandstype '.{other}' wordt niet ondersteund. Kies een .docx, .pptx, .pdf of logo (.png/.jpg)."
+            "Bestandstype '.{other}' wordt niet ondersteund. Kies een Word-sjabloon (.dotx/.dotm/.docx), PowerPoint-sjabloon (.potx/.potm/.pptx), Office-thema (.thmx), PDF of logo (.png/.jpg)."
         )),
     }
 }
 
 pub fn clear_imported_brand(branding: &mut BrandingConfig) {
+    if let Some(ref tpl) = branding.docx_template_path {
+        let _ = fs::remove_file(tpl);
+    }
+    if let Some(ref tpl) = branding.pptx_template_path {
+        let _ = fs::remove_file(tpl);
+    }
+    if let Some(ref logo) = branding.logo_path {
+        let _ = fs::remove_file(logo);
+    }
+    let assets_dir = brand_assets_dir();
+    let _ = fs::remove_file(assets_dir.join("template.docx"));
+    let _ = fs::remove_file(assets_dir.join("template.potx"));
+    let _ = fs::remove_file(assets_dir.join("logo.png"));
+
     branding.logo_path = None;
     branding.docx_template_path = None;
+    branding.pptx_template_path = None;
     branding.template_source_name = None;
     branding.font_name = "Segoe UI".to_string();
 }
@@ -70,8 +92,15 @@ fn import_from_docx(
     branding: &mut BrandingConfig,
 ) -> Result<BrandImportResult, String> {
     let file = File::open(source_path).map_err(|e| format!("Kon Word-bestand niet openen: {e}"))?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("Ongeldig .docx bestand: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|_| {
+        "Dit Word-bestand kan niet worden ingelezen (mogelijk beveiligd met een wachtwoord of geen geldig .docx-bestand)."
+            .to_string()
+    })?;
+    if archive.by_name("word/document.xml").is_err() {
+        return Err(
+            "Dit bestand bevat geen geldig Word-document (word/document.xml ontbreekt).".to_string(),
+        );
+    }
 
     // Copy the full .docx template so Word exports inject content directly into the user's real letterhead!
     let template_dest = assets_dir.join("template.docx");
@@ -151,9 +180,22 @@ fn import_from_pptx(
     assets_dir: &Path,
     branding: &mut BrandingConfig,
 ) -> Result<BrandImportResult, String> {
-    let file = File::open(source_path).map_err(|e| format!("Kon PowerPoint niet openen: {e}"))?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("Ongeldig .pptx bestand: {e}"))?;
+    let file = File::open(source_path).map_err(|e| format!("Kon PowerPoint-bestand niet openen: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|_| {
+        "Dit PowerPoint-bestand kan niet worden ingelezen (mogelijk beveiligd met een wachtwoord of geen geldig .potx/.pptx-bestand)."
+            .to_string()
+    })?;
+    if archive.by_name("ppt/presentation.xml").is_err() {
+        return Err(
+            "Dit bestand bevat geen geldige PowerPoint-presentatie (ppt/presentation.xml ontbreekt)."
+                .to_string(),
+        );
+    }
+
+    let template_dest = assets_dir.join("template.potx");
+    fs::copy(source_path, &template_dest)
+        .map_err(|e| format!("Kon PowerPoint-sjabloon niet opslaan: {e}"))?;
+    branding.pptx_template_path = Some(template_dest.to_string_lossy().to_string());
 
     let mut found_color: Option<[u8; 3]> = None;
     let mut found_font: Option<String> = None;
@@ -188,7 +230,7 @@ fn import_from_pptx(
     }
     branding.template_source_name = Some(source_name.to_string());
 
-    let mut parts = Vec::new();
+    let mut parts = vec!["PowerPoint-sjabloon (thema, kleuren & lettertype) gekoppeld".to_string()];
     if let Some([r, g, b]) = found_color {
         parts.push(format!("accentkleur #{r:02X}{g:02X}{b:02X}"));
     }
@@ -198,15 +240,66 @@ fn import_from_pptx(
     if found_logo {
         parts.push("bedrijfslogo overgenomen".to_string());
     }
-    if parts.is_empty() {
-        parts.push("PowerPoint-thema ingelezen".to_string());
-    }
 
     Ok(BrandImportResult {
         summary: format!("Uit '{source_name}': {}.", parts.join(", ")),
         accent_color: found_color,
         font_name: found_font,
         logo_imported: found_logo,
+        docx_template_attached: branding.docx_template_path.is_some(),
+        source_name: source_name.to_string(),
+    })
+}
+
+fn import_from_thmx(
+    source_path: &Path,
+    source_name: &str,
+    branding: &mut BrandingConfig,
+) -> Result<BrandImportResult, String> {
+    let file = File::open(source_path).map_err(|e| format!("Kon Office-thema niet openen: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Ongeldig .thmx bestand: {e}"))?;
+
+    let mut xml = String::new();
+    let mut loaded = false;
+    if let Ok(mut e) = archive.by_name("theme/theme/theme1.xml") {
+        loaded = e.read_to_string(&mut xml).is_ok();
+    }
+    if !loaded {
+        if let Ok(mut e) = archive.by_name("theme/theme1.xml") {
+            loaded = e.read_to_string(&mut xml).is_ok();
+        }
+    }
+    if !loaded {
+        return Err("Geen geldig Office-thema (theme1.xml) gevonden in dit .thmx-bestand.".to_string());
+    }
+
+    let found_color = extract_ooxml_accent_color(&xml);
+    let found_font = extract_ooxml_major_font(&xml);
+    if let Some(c) = found_color {
+        branding.accent_color = c;
+    }
+    if let Some(ref f) = found_font {
+        branding.font_name = f.clone();
+    }
+    branding.template_source_name = Some(source_name.to_string());
+
+    let mut parts = Vec::new();
+    if let Some([r, g, b]) = found_color {
+        parts.push(format!("accentkleur #{r:02X}{g:02X}{b:02X}"));
+    }
+    if let Some(ref f) = found_font {
+        parts.push(format!("lettertype '{f}'"));
+    }
+    if parts.is_empty() {
+        parts.push("Office-thema ingelezen".to_string());
+    }
+
+    Ok(BrandImportResult {
+        summary: format!("Uit '{source_name}': {}.", parts.join(", ")),
+        accent_color: found_color,
+        font_name: found_font,
+        logo_imported: false,
         docx_template_attached: branding.docx_template_path.is_some(),
         source_name: source_name.to_string(),
     })

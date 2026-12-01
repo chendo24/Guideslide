@@ -9,7 +9,7 @@ use crate::model::{
 use crate::render::apply_privacy_blur;
 use crate::sample;
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::{imageops, ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -52,6 +52,7 @@ struct SharedState {
     project_dir: PathBuf,
     settings: AppSettings,
     raw_cache: HashMap<PathBuf, RgbaImage>,
+    encoded_shot_cache: HashMap<String, (Vec<u8>, &'static str)>,
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
 }
@@ -162,6 +163,7 @@ pub fn run_app() -> Result<(), String> {
         project_dir,
         settings,
         raw_cache: HashMap::new(),
+        encoded_shot_cache: HashMap::new(),
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
     }));
@@ -398,65 +400,118 @@ fn handle_protocol(
             .unwrap(),
         p if p.starts_with("/api/shot/") => {
             let step_id = p.trim_start_matches("/api/shot/");
-            let apply_blur = !query.unwrap_or("").contains("raw=1");
-            let is_thumb = query.unwrap_or("").contains("thumb=1");
+            let q = query.unwrap_or("");
+            let apply_blur = !q.contains("raw=1");
+            let is_thumb = q.contains("thumb=1");
+            let has_content_key = q.contains("k=");
 
             let bytes_opt = (|| -> Option<(Vec<u8>, &'static str)> {
-                let mut st = shared.lock().ok()?;
-                let step = st.project.steps.iter().find(|s| s.id == step_id)?.clone();
-                let shot_path = Project::resolve_screenshot_path(&st.project_dir, &step)?;
-                if !shot_path.exists() {
-                    return None;
-                }
-                if !st.raw_cache.contains_key(&shot_path) {
-                    let img = image::open(&shot_path).ok()?.to_rgba8();
-                    // Keep cache reasonably bounded (~30 screenshots)
-                    if st.raw_cache.len() > 32 {
-                        st.raw_cache.clear();
+                let (shot_path, blur_rects, cache_key) = {
+                    let st = shared.lock().ok()?;
+                    let step = st.project.steps.iter().find(|s| s.id == step_id)?.clone();
+                    let shot_path = Project::resolve_screenshot_path(&st.project_dir, &step)?;
+                    if !shot_path.exists() {
+                        return None;
                     }
-                    st.raw_cache.insert(shot_path.clone(), img);
-                }
-                let mut img = st.raw_cache.get(&shot_path)?.clone();
-                drop(st);
+                    let blur_sig = if apply_blur && !step.blur_rects.is_empty() {
+                        step.blur_rects
+                            .iter()
+                            .map(|b| format!("{:.3},{:.3},{:.3},{:.3}", b.x, b.y, b.w, b.h))
+                            .collect::<Vec<_>>()
+                            .join(";")
+                    } else {
+                        String::new()
+                    };
+                    let key = format!(
+                        "{}|{}|{}",
+                        shot_path.display(),
+                        if is_thumb { "T" } else { "F" },
+                        blur_sig
+                    );
+                    if let Some(hit) = st.encoded_shot_cache.get(&key) {
+                        return Some(hit.clone());
+                    }
+                    (shot_path, if apply_blur { step.blur_rects } else { Vec::new() }, key)
+                };
 
-                if apply_blur && !step.blur_rects.is_empty() {
-                    let (ow, oh) = (img.width(), img.height());
-                    for br in &step.blur_rects {
-                        apply_privacy_blur(
-                            &mut img,
-                            (br.x * ow as f32).round() as u32,
-                            (br.y * oh as f32).round() as u32,
-                            (br.w * ow as f32).round() as u32,
-                            (br.h * oh as f32).round() as u32,
+                // Fast zero-re-encode path: untouched full-res screenshots are already PNG/JPEG on disk!
+                let result: (Vec<u8>, &'static str) = if !is_thumb && blur_rects.is_empty() {
+                    let raw_bytes = std::fs::read(&shot_path).ok()?;
+                    let mime = if raw_bytes.starts_with(&[0xFF, 0xD8]) {
+                        "image/jpeg"
+                    } else {
+                        "image/png"
+                    };
+                    (raw_bytes, mime)
+                } else {
+                    let mut img = {
+                        let mut st = shared.lock().ok()?;
+                        if !st.raw_cache.contains_key(&shot_path) {
+                            let decoded = image::open(&shot_path).ok()?.to_rgba8();
+                            if st.raw_cache.len() > 32 {
+                                st.raw_cache.clear();
+                            }
+                            st.raw_cache.insert(shot_path.clone(), decoded);
+                        }
+                        st.raw_cache.get(&shot_path)?.clone()
+                    };
+
+                    if !blur_rects.is_empty() {
+                        let (ow, oh) = (img.width(), img.height());
+                        for br in &blur_rects {
+                            apply_privacy_blur(
+                                &mut img,
+                                (br.x * ow as f32).round() as u32,
+                                (br.y * oh as f32).round() as u32,
+                                (br.w * ow as f32).round() as u32,
+                                (br.h * oh as f32).round() as u32,
+                            );
+                        }
+                    }
+
+                    if is_thumb {
+                        let thumb = imageops::resize(&img, 240, 135, imageops::FilterType::Triangle);
+                        let rgb = image::DynamicImage::ImageRgba8(thumb).to_rgb8();
+                        let mut out = Vec::new();
+                        let mut enc = JpegEncoder::new_with_quality(&mut out, 78);
+                        enc.encode_image(&rgb).ok()?;
+                        (out, "image/jpeg")
+                    } else {
+                        let mut out = Vec::new();
+                        let enc = PngEncoder::new_with_quality(
+                            Cursor::new(&mut out),
+                            CompressionType::Fast,
+                            PngFilterType::NoFilter,
                         );
+                        enc.write_image(
+                            img.as_raw(),
+                            img.width(),
+                            img.height(),
+                            image::ExtendedColorType::Rgba8,
+                        )
+                        .ok()?;
+                        (out, "image/png")
                     }
-                }
+                };
 
-                if is_thumb {
-                    let thumb = imageops::resize(&img, 240, 135, imageops::FilterType::Triangle);
-                    let rgb = image::DynamicImage::ImageRgba8(thumb).to_rgb8();
-                    let mut out = Vec::new();
-                    let mut enc = JpegEncoder::new_with_quality(&mut out, 78);
-                    enc.encode_image(&rgb).ok()?;
-                    return Some((out, "image/jpeg"));
+                if let Ok(mut st) = shared.lock() {
+                    if st.encoded_shot_cache.len() > 96 {
+                        st.encoded_shot_cache.clear();
+                    }
+                    st.encoded_shot_cache.insert(cache_key, result.clone());
                 }
-
-                let mut out = Vec::new();
-                let enc = PngEncoder::new(Cursor::new(&mut out));
-                enc.write_image(
-                    img.as_raw(),
-                    img.width(),
-                    img.height(),
-                    image::ExtendedColorType::Rgba8,
-                )
-                .ok()?;
-                Some((out, "image/png"))
+                Some(result)
             })();
 
             if let Some((bytes, mime)) = bytes_opt {
+                let cc = if has_content_key {
+                    "private, max-age=3600, immutable"
+                } else {
+                    "no-store"
+                };
                 Response::builder()
                     .header(CONTENT_TYPE, mime)
-                    .header("Cache-Control", "no-store")
+                    .header("Cache-Control", cc)
                     .body(Cow::Owned(bytes))
                     .unwrap()
             } else {
@@ -539,6 +594,7 @@ fn handle_ipc(
                         "document" => push_js(webview, "switch_view", json!({ "view": "editor", "mode": "document" })),
                         "options" => push_js(webview, "switch_view", json!({ "view": "editor", "drawer": "options" })),
                         "ai-menu" => push_js(webview, "switch_view", json!({ "view": "editor", "popover": "ai" })),
+                        "select" => push_js(webview, "switch_view", json!({ "view": "editor", "open_select": "inspKind" })),
                         "progress" => push_js(webview, "progress", json!({ "task": "ai_polish", "progress": 0.48, "text": "Stap 2 van 4 verbeteren…", "cancellable": true })),
                         "export" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "export" })),
                         "export-toast" => {
@@ -1249,9 +1305,15 @@ fn handle_ipc(
         "import_brand" => {
             let Some(path) = rfd::FileDialog::new()
                 .add_filter(
-                    "Huisstijl / Sjabloon (Word, PowerPoint, PDF, Logo)",
-                    &["docx", "pptx", "pdf", "png", "jpg", "jpeg"],
+                    "Alle huisstijlen & sjablonen (.dotx, .potx, .docx, .pptx, .thmx, .pdf, logo)",
+                    &[
+                        "dotx", "dotm", "docx", "docm", "potx", "potm", "pptx", "pptm", "thmx",
+                        "pdf", "png", "jpg", "jpeg",
+                    ],
                 )
+                .add_filter("Word-sjabloon of document (.dotx, .dotm, .docx)", &["dotx", "dotm", "docx", "docm"])
+                .add_filter("PowerPoint-sjabloon of presentatie (.potx, .potm, .pptx)", &["potx", "potm", "pptx", "pptm"])
+                .add_filter("Office-thema, PDF of logo (.thmx, .pdf, .png, .jpg)", &["thmx", "pdf", "png", "jpg", "jpeg"])
                 .pick_file()
             else {
                 return;
@@ -1301,8 +1363,8 @@ fn handle_ipc(
                 "toast",
                 json!({
                     "kind": "info",
-                    "title": "Sjabloon & logo gewist",
-                    "message": "Standaard Guideslide-opmaak is weer actief."
+                    "title": "Huisstijl verwijderd",
+                    "message": "Je eigen sjabloon en logo zijn verwijderd. De standaard opmaak is weer actief."
                 }),
             );
         }
@@ -1863,6 +1925,7 @@ mod tests {
             project_dir: PathBuf::new(),
             settings: AppSettings::default(),
             raw_cache: HashMap::new(),
+            encoded_shot_cache: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };

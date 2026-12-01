@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# GuideSlide (v0.5.3)
+# GuideSlide (v0.5.4)
 
 **Eenvoudige, 100% lokale Windows-app om snel duidelijke handleidingen te maken.**
 
@@ -24,9 +24,10 @@ Klik op **Nieuwe opname**, voer je gewone stappen uit in elk Windows-programma e
   - **Tekst van knop herkennen** leest aangeklikte knoppen direct en lokaal vanaf de afbeelding.
   - **Teksten direct netjes maken** werkt meteen zonder iets te downloaden.
 - **Huisstijl & Sjabloon Importeren**:
-  - Importeer direct vanuit een bestaand **Word (.docx)**, **PowerPoint (.pptx)**, **PDF (.pdf)** of **logo (.png/.jpg)**.
-  - Haalt automatisch je **accentkleur, lettertype en bedrijfslogo** op.
-  - Bij het importeren van een **Word-sjabloon (.docx)** injecteert Guideslide bij Word-export jouw volledige handleiding rechtstreeks in dat sjabloon — met 100% behoud van jouw eigen koptekst, voettekst, marges en briefpapier.
+  - Importeer direct vanuit een **Word-sjabloon (`.dotx`, `.dotm`, `.docx`, `.docm`)**, **PowerPoint-sjabloon (`.potx`, `.potm`, `.pptx`, `.pptm`)**, **Office-thema (`.thmx`)**, **PDF** of **logo (`.png`, `.jpg`)**.
+  - Haalt automatisch je **accentkleur, lettertype en bedrijfslogo** op, en laat je een actieve huisstijl met één klik weer verwijderen vanuit **Exporteren** of **Instellingen**.
+  - Bij een **Word-sjabloon (`.dotx` / `.dotm` / `.docx`)** zet Guideslide het pakket netjes om naar een 100% ECMA-376 geldig `.docx`-bestand (zonder macro-conflicten) met behoud van jouw koptekst, voettekst, marges en briefpapier.
+  - Bij een **PowerPoint-sjabloon (`.potx` / `.potm` / `.pptx`)** neemt Guideslide het thema (`theme1.xml`), de huisstijlkleuren, het lettertype en het logo automatisch mee in je `.pptx`-presentatie.
 - **5 Lokale Exports met Kwaliteitskeuze (geen Office of FFmpeg nodig)**:
   1. **Word Document (`.docx`)** — Bewerkbaar Word-document (standaard of direct in jouw eigen `.docx` sjabloon).
   2. **PDF (`.pdf`)** — Strakke A4-handleiding met voorblad, geïmporteerd bedrijfslogo, tip-blokken en paginanummers.

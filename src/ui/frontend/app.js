@@ -29,7 +29,51 @@ const state = {
   blurDrag: null,
   pendingConfirm: null,
   lastRecordedLabel: '',
+  outlineSignature: '',
+  stageLoadToken: 0,
 };
+
+const preloadedShots = new Map();
+
+function stepShotKey(step) {
+  const blurSig = (step.blur_rects || [])
+    .map((b) => `${b.x.toFixed(3)},${b.y.toFixed(3)},${b.w.toFixed(3)},${b.h.toFixed(3)}`)
+    .join(';');
+  return `${state.projectDirName}|${step.screenshot_file || ''}|${blurSig}`;
+}
+
+function stepShotUrl(step, thumb = false) {
+  const k = encodeURIComponent(stepShotKey(step));
+  return `/api/shot/${step.id}?${thumb ? 'thumb=1&' : ''}k=${k}`;
+}
+
+function preloadShot(url) {
+  if (!url || preloadedShots.has(url)) return;
+  if (preloadedShots.size > 40) {
+    const firstKey = preloadedShots.keys().next().value;
+    if (firstKey) preloadedShots.delete(firstKey);
+  }
+  const loader = new Image();
+  loader.decoding = 'async';
+  loader.src = url;
+  const markReady = () => preloadedShots.set(url, loader);
+  if (typeof loader.decode === 'function') {
+    loader.decode().then(markReady).catch(() => {
+      if (loader.complete && loader.naturalWidth > 0) markReady();
+    });
+  } else {
+    loader.onload = markReady;
+  }
+}
+
+function prefetchAdjacentShots(steps, idx) {
+  for (const offset of [1, -1, 2]) {
+    const neighbor = steps[idx + offset];
+    if (neighbor && neighbor.screenshot_file) {
+      preloadShot(stepShotUrl(neighbor, false));
+    }
+  }
+}
 
 const KIND_LABELS = {
   LeftClick: 'Klik',
@@ -250,6 +294,16 @@ window.__gs_receive = function (msg) {
         requestAnimationFrame(() => showPopoverSafe('optionsDrawer'));
       } else if (data.popover === 'ai') {
         requestAnimationFrame(() => showPopoverSafe('aiPopover'));
+      } else if (data.open_select) {
+        requestAnimationFrame(() => {
+          const selEl = document.getElementById(data.open_select);
+          if (selEl) {
+            selEl.focus();
+            if (typeof selEl.showPicker === 'function') {
+              try { selEl.showPicker(); } catch (_) {}
+            }
+          }
+        });
       }
       break;
     case 'preview_recording_bar':
@@ -540,12 +594,27 @@ function renderEditor() {
 
 function renderOutlineList(steps) {
   const listEl = document.getElementById('stepList');
-  listEl.innerHTML = '';
 
   if (steps.length === 0) {
+    state.outlineSignature = '';
     listEl.innerHTML = `<div class="muted-text" style="padding:18px 8px;text-align:center;font-size:12px">Nog geen stappen.<br>Start een <strong>Nieuwe opname</strong> of voeg een notitie toe.</div>`;
     return;
   }
+
+  // Fast structural signature: when only the active step changes, update `.active` in-place
+  // instead of nuking the DOM and re-fetching every sidebar thumbnail!
+  const sig = steps
+    .map((s) => `${s.id}|${s.title}|${s.kind}|${s.flagged_misclick ? 1 : 0}|${stepShotKey(s)}|${s.show_click_indicator ? 1 : 0}|${s.click_pos ? `${s.click_pos[0].toFixed(2)},${s.click_pos[1].toFixed(2)}` : ''}`)
+    .join('\n');
+
+  if (sig === state.outlineSignature && listEl.children.length === steps.length) {
+    syncOutlineSelection();
+    return;
+  }
+  state.outlineSignature = sig;
+
+  const prevScroll = listEl.scrollTop;
+  listEl.innerHTML = '';
 
   steps.forEach((step, idx) => {
     const isActive =
@@ -560,7 +629,7 @@ function renderOutlineList(steps) {
 
     const hasShot = Boolean(step.screenshot_file);
     const thumbInner = hasShot
-      ? `<img src="/api/shot/${step.id}?thumb=1&v=${state.imgRev}" alt="" loading="lazy">` +
+      ? `<img src="${stepShotUrl(step, true)}" alt="" loading="lazy">` +
         (step.show_click_indicator && step.click_pos
           ? `<span class="outline-thumb-dot" style="left:${step.click_pos[0] * 100}%;top:${step.click_pos[1] * 100}%"></span>`
           : '')
@@ -586,13 +655,14 @@ function renderOutlineList(steps) {
     item.querySelector('.outline-title').textContent = step.title || `Stap ${idx + 1}`;
 
     item.addEventListener('click', () => {
+      flushPendingStepTextSave();
       state.view = 'editor';
       state.selectedStepId = step.id;
       state.editingOverview = false;
       closeRailOverlayIfNarrow();
       renderViewVisibility();
       if (state.editorMode === 'document') {
-        renderOutlineList(state.project.steps);
+        syncOutlineSelection();
         syncOptionsDrawer(getSelectedStep());
         const target = document.getElementById(`doc-step-${step.id}`);
         if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -629,6 +699,25 @@ function renderOutlineList(steps) {
 
     listEl.appendChild(item);
   });
+
+  listEl.scrollTop = prevScroll;
+}
+
+function syncOutlineSelection() {
+  const listEl = document.getElementById('stepList');
+  if (!listEl) return;
+  let activeEl = null;
+  listEl.querySelectorAll('.outline-step').forEach((item) => {
+    const isActive =
+      state.view === 'editor' &&
+      !state.editingOverview &&
+      item.dataset.id === state.selectedStepId;
+    item.classList.toggle('active', isActive);
+    if (isActive) activeEl = item;
+  });
+  if (activeEl) {
+    activeEl.scrollIntoView({ block: 'nearest' });
+  }
 }
 
 function moveStep(fromIdx, toIdx) {
@@ -754,6 +843,7 @@ function renderFocusStage(steps) {
   // Hero Media Block (hidden cleanly on text-only notes!)
   const mediaBlock = document.getElementById('heroMediaBlock');
   if (!step.screenshot_file) {
+    ++state.stageLoadToken;
     mediaBlock.hidden = true;
     refreshFallbackTextareas(stSheet);
     return;
@@ -782,13 +872,44 @@ function renderFocusStage(steps) {
       : 'Sleep een vak over namen, bedragen of gevoelige gegevens om ze onleesbaar te maken.';
 
   const img = document.getElementById('stageImage');
-  const nextSrc = `/api/shot/${step.id}?v=${state.imgRev}`;
-  if (img.dataset.srcKey !== nextSrc) {
+  const nextSrc = stepShotUrl(step, false);
+  const token = ++state.stageLoadToken;
+
+  if (img.dataset.srcKey === nextSrc) {
+    // Same screenshot already loaded: update crop/click/blur overlays synchronously
+    applyStageOverlays(step, idx + 1);
+  } else if (preloadedShots.has(nextSrc)) {
+    // Bitmap is ALREADY decoded in memory: swap src + transform + overlays atomically in 1 frame!
     img.dataset.srcKey = nextSrc;
     img.src = nextSrc;
+    applyStageOverlays(step, idx + 1);
+  } else {
+    // First time showing this shot: decode offscreen BEFORE touching img.src or transform,
+    // so the previous slide's screenshot NEVER jumps to the new slide's crop coordinates!
+    const loader = new Image();
+    loader.decoding = 'async';
+    loader.src = nextSrc;
+    const commit = () => {
+      preloadedShots.set(nextSrc, loader);
+      if (token !== state.stageLoadToken) return;
+      img.dataset.srcKey = nextSrc;
+      img.src = nextSrc;
+      applyStageOverlays(step, idx + 1);
+    };
+    if (typeof loader.decode === 'function') {
+      loader.decode().then(commit).catch(() => {
+        if (token !== state.stageLoadToken) return;
+        img.dataset.srcKey = nextSrc;
+        img.src = nextSrc;
+        applyStageOverlays(step, idx + 1);
+      });
+    } else {
+      loader.onload = commit;
+      loader.onerror = commit;
+    }
   }
 
-  applyStageOverlays(step, idx + 1);
+  prefetchAdjacentShots(steps, idx);
   refreshFallbackTextareas(stSheet);
 }
 
@@ -959,7 +1080,7 @@ function renderDocumentView(steps) {
 
       shotHtml = `
         <div class="doc-step-shot" data-edit-step="${step.id}" title="Klik om in Stap-modus te bewerken">
-          <img src="/api/shot/${step.id}?v=${state.imgRev}" alt="" loading="lazy" style="transform:${imgTransform}">
+          <img src="${stepShotUrl(step, false)}" alt="" loading="lazy" style="transform:${imgTransform}">
           ${markerHtml}
           <span class="doc-step-shot-hover">Klik om afbeelding te bewerken</span>
         </div>
@@ -1144,18 +1265,23 @@ function syncSettingsDialogValues() {
   document.getElementById('setShowNumbers').checked = Boolean(s.branding.show_step_numbers);
 
   const hasLogo = Boolean(s.branding.logo_path);
-  const hasTpl = Boolean(s.branding.docx_template_path);
+  const hasDocxTpl = Boolean(s.branding.docx_template_path);
+  const hasPptxTpl = Boolean(s.branding.pptx_template_path);
   const srcName = s.branding.template_source_name;
+  const hasAnyBrand = hasLogo || hasDocxTpl || hasPptxTpl || Boolean(srcName);
   document.getElementById('brandLogoPreview').hidden = !hasLogo;
   if (hasLogo) {
     document.getElementById('brandLogoImg').src = `/api/brand/logo?v=${state.imgRev}`;
   }
-  document.getElementById('btnSettingsClearBrand').hidden = !hasLogo && !hasTpl && !srcName;
+  document.getElementById('btnSettingsClearBrand').hidden = !hasAnyBrand;
 
   const tplBadge = document.getElementById('brandTemplateBadge');
-  if (hasTpl && srcName) {
+  if (hasDocxTpl && srcName) {
     tplBadge.hidden = false;
-    tplBadge.textContent = `Eigen Word-briefpapier actief: ${srcName} — Word-exports worden direct hierin geplaatst.`;
+    tplBadge.textContent = `Word-sjabloon actief: ${srcName} — Word-exports gebruiken jouw eigen kop- en voettekst en opmaak.`;
+  } else if (hasPptxTpl && srcName) {
+    tplBadge.hidden = false;
+    tplBadge.textContent = `PowerPoint-sjabloon actief: ${srcName} — thema, kleuren en lettertype worden automatisch meegenomen.`;
   } else if (srcName) {
     tplBadge.hidden = false;
     tplBadge.textContent = `Huisstijl overgenomen uit: ${srcName}`;
@@ -1187,19 +1313,31 @@ function syncExportDialogValues() {
   const statusEl = document.getElementById('exportTemplateStatus');
   const docxDesc = document.getElementById('docxCardDesc');
   const expBadge = document.getElementById('exportBrandBadge');
+  const expClearBtn = document.getElementById('btnExportClearBrand');
+  const hasAnyBrand = Boolean(b.docx_template_path || b.pptx_template_path || b.logo_path || b.template_source_name);
+  if (expClearBtn) expClearBtn.hidden = !hasAnyBrand;
+
   if (b.docx_template_path && b.template_source_name) {
-    statusEl.textContent = `Eigen Word-briefpapier actief: ${b.template_source_name}`;
+    statusEl.textContent = `Word-sjabloon actief: ${b.template_source_name}`;
     docxDesc.textContent = `Plaatst je handleiding direct in '${b.template_source_name}' met behoud van kop- en voettekst.`;
     if (expBadge) {
       expBadge.hidden = false;
       expBadge.textContent = `Huisstijl actief uit '${b.template_source_name}' — kop- en voettekst, kleur${b.logo_path ? ' en logo' : ''} worden automatisch meegenomen.`;
     }
-  } else if (b.template_source_name) {
-    statusEl.textContent = `Huisstijl actief uit: ${b.template_source_name}`;
+  } else if (b.pptx_template_path && b.template_source_name) {
+    statusEl.textContent = `PowerPoint-sjabloon actief: ${b.template_source_name}`;
+    docxDesc.textContent = 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en jouw huisstijlkleur.';
+    if (expBadge) {
+      expBadge.hidden = false;
+      expBadge.textContent = `PowerPoint-sjabloon actief uit '${b.template_source_name}' — thema, kleur${b.logo_path ? ' en logo' : ''} worden automatisch meegenomen.`;
+    }
+  } else if (b.template_source_name || b.logo_path) {
+    const label = b.template_source_name || 'eigen logo';
+    statusEl.textContent = `Huisstijl actief uit: ${label}`;
     docxDesc.textContent = 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en jouw eigen huisstijl.';
     if (expBadge) {
       expBadge.hidden = false;
-      expBadge.textContent = `Huisstijl actief uit '${b.template_source_name}' — kleur${b.logo_path ? ' en logo' : ''} zijn overgenomen.`;
+      expBadge.textContent = `Huisstijl actief uit '${label}' — kleur${b.logo_path ? ' en logo' : ''} zijn overgenomen.`;
     }
   } else {
     statusEl.textContent = 'Standaard opmaak';
@@ -1370,16 +1508,37 @@ const saveMetaDebounced = debounce(() => {
   setSaveChipState(true);
 }, 320);
 
-const saveStepTextDebounced = debounce((step) => {
-  sendIpc('update_step', {
+let pendingStepSaveTimer = null;
+let pendingStepSaveSnapshot = null;
+
+function flushPendingStepTextSave() {
+  if (pendingStepSaveTimer && pendingStepSaveSnapshot) {
+    clearTimeout(pendingStepSaveTimer);
+    pendingStepSaveTimer = null;
+    const s = pendingStepSaveSnapshot;
+    pendingStepSaveSnapshot = null;
+    sendIpc('update_step', {
+      id: s.id,
+      title: s.title,
+      description: s.description,
+      tip: s.tip,
+      typed_text: s.typed_text,
+    });
+    setSaveChipState(true);
+  }
+}
+
+function saveStepTextDebounced(step) {
+  pendingStepSaveSnapshot = {
     id: step.id,
     title: step.title,
     description: step.description,
     tip: step.tip,
     typed_text: step.typed_text,
-  });
-  setSaveChipState(true);
-}, 280);
+  };
+  clearTimeout(pendingStepSaveTimer);
+  pendingStepSaveTimer = setTimeout(flushPendingStepTextSave, 280);
+}
 
 /* ============================================================================
    EVENT WIRING
@@ -1841,6 +2000,7 @@ function wireEvents() {
     sendIpc('export_docx', { image_quality: state.settings?.export_image_quality || 92 });
   });
   document.getElementById('btnExportImportBrand').addEventListener('click', () => sendIpc('import_brand'));
+  document.getElementById('btnExportClearBrand').addEventListener('click', () => sendIpc('clear_brand'));
   document.getElementById('btnSettingsImportBrand').addEventListener('click', () => sendIpc('import_brand'));
   document.getElementById('btnSettingsClearBrand').addEventListener('click', () => sendIpc('clear_brand'));
   document.getElementById('btnDoExportPdf').addEventListener('click', () => {
@@ -1966,12 +2126,20 @@ function stepBy(delta) {
   if (!steps.length) return;
   const sel = getSelectedStep();
   const nextIdx = Math.min(steps.length - 1, Math.max(0, (sel ? sel.idx : 0) + delta));
+  if (sel && nextIdx === sel.idx) return;
+
+  flushPendingStepTextSave();
+  // Blur any focused inline input/textarea so setValSafe always populates the new step cleanly
+  const active = document.activeElement;
+  if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT') && active.closest('#stepSheet')) {
+    active.blur();
+  }
+
   state.selectedStepId = steps[nextIdx].id;
   state.editingOverview = false;
   state.editorMode = 'step';
   renderViewVisibility();
   renderEditor();
-  document.getElementById('editorView').scrollTop = 0;
 }
 
 document.addEventListener('DOMContentLoaded', () => {

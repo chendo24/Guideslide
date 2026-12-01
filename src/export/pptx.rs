@@ -185,10 +185,12 @@ pub fn export_pptx(
         SLIDE_LAYOUT_RELS_XML,
         opts,
     )?;
+    let theme_content = load_template_theme_xml(project.branding.pptx_template_path.as_deref())
+        .unwrap_or_else(|| theme_xml(&accent_hex, &project.branding.font_name));
     write_zip_str(
         &mut zip,
         "ppt/theme/theme1.xml",
-        &theme_xml(&accent_hex),
+        &theme_content,
         opts,
     )?;
 
@@ -1138,11 +1140,47 @@ fn rgb_hex(c: [u8; 3]) -> String {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let code = ch as u32;
+        let valid = code == 0x09
+            || code == 0x0A
+            || code == 0x0D
+            || (0x20..=0xD7FF).contains(&code)
+            || (0xE000..=0xFFFD).contains(&code)
+            || (0x10000..=0x10FFFF).contains(&code);
+        if !valid {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn load_template_theme_xml(template_path: Option<&str>) -> Option<String> {
+    use std::io::Read;
+    let p = Path::new(template_path?);
+    if !p.exists() {
+        return None;
+    }
+    let f = File::open(p).ok()?;
+    let mut z = zip::ZipArchive::new(f).ok()?;
+    let mut entry = z.by_name("ppt/theme/theme1.xml").ok()?;
+    let mut xml = String::new();
+    entry.read_to_string(&mut xml).ok()?;
+    let clean = xml.trim_start_matches('\u{FEFF}').to_string();
+    if clean.contains("<a:theme") && clean.contains("</a:theme>") {
+        Some(clean)
+    } else {
+        None
+    }
 }
 
 fn write_zip_str(
@@ -1227,7 +1265,12 @@ const SLIDE_LAYOUT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" stan
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
 </Relationships>"#;
 
-fn theme_xml(accent: &str) -> String {
+fn theme_xml(accent: &str, font_name: &str) -> String {
+    let f = if font_name.trim().is_empty() {
+        "Segoe UI".to_string()
+    } else {
+        xml_escape(font_name.trim())
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Guideslide">
@@ -1247,8 +1290,8 @@ fn theme_xml(accent: &str) -> String {
       <a:folHlink><a:srgbClr val="7C3AED"/></a:folHlink>
     </a:clrScheme>
     <a:fontScheme name="Guideslide">
-      <a:majorFont><a:latin typeface="Segoe UI"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>
-      <a:minorFont><a:latin typeface="Segoe UI"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>
+      <a:majorFont><a:latin typeface="{f}"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>
+      <a:minorFont><a:latin typeface="{f}"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>
     </a:fontScheme>
     <a:fmtScheme name="Guideslide">
       <a:fillStyleLst>

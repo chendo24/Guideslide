@@ -106,11 +106,16 @@ fn export_into_word_template(
     // Skip any previously-injected Guideslide step images so re-importing a Guideslide .docx never duplicates filenames!
     for i in 0..tpl_zip.len() {
         let mut entry = tpl_zip.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().to_string();
-        if entry.is_dir() {
+        let raw_name = entry.name().to_string();
+        let name = raw_name.replace('\\', "/");
+        if entry.is_dir() || name.ends_with('/') {
             continue;
         }
-        if name.starts_with("word/media/gs_step_") {
+        if name.starts_with("word/media/gs_step_")
+            || name == "word/vbaProject.bin"
+            || name == "word/vbaData.xml"
+            || name == "word/_rels/vbaProject.bin.rels"
+        {
             continue;
         }
         if name == "word/document.xml" {
@@ -136,9 +141,28 @@ fn export_into_word_template(
         out_zip.write_all(&buf).map_err(|e| e.to_string())?;
     }
 
-    // Ensure JPEG extension is registered in [Content_Types].xml
-    if !content_types_xml.contains("Extension=\"jpeg\"") && !content_types_xml.contains("Extension=\"jpg\"") {
-        if let Some(pos) = content_types_xml.find("</Types>") {
+    doc_xml = doc_xml.trim_start_matches('\u{FEFF}').to_string();
+    doc_rels_xml = doc_rels_xml.trim_start_matches('\u{FEFF}').to_string();
+    content_types_xml = content_types_xml.trim_start_matches('\u{FEFF}').to_string();
+
+    // Normalize `.dotx` / `.dotm` / `.docm` main content types to standard `.docx`
+    // and strip any VBA overrides so Microsoft Word never rejects macro-template packages saved as `.docx`.
+    for tpl_ct in [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+        "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
+        "application/vnd.ms-word.document.macroEnabled.main+xml",
+    ] {
+        content_types_xml = content_types_xml.replace(
+            tpl_ct,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+        );
+    }
+    if content_types_xml.contains("vbaProject") || content_types_xml.contains("vbaData") {
+        content_types_xml = strip_self_closing_tags_containing(&content_types_xml, "<Override", "vba");
+    }
+    let ct_lower = content_types_xml.to_ascii_lowercase();
+    if !ct_lower.contains("extension=\"jpg\"") {
+        if let Some(pos) = content_types_xml.rfind("</Types>") {
             content_types_xml.insert_str(
                 pos,
                 r#"  <Default Extension="jpg" ContentType="image/jpeg"/>"#,
@@ -146,6 +170,14 @@ fn export_into_word_template(
         }
     }
     write_zip_str(&mut out_zip, "[Content_Types].xml", &content_types_xml, opts)?;
+
+    // Strip any previously-injected Guideslide step relationships & VBA macro relationships safely (works on minified single-line Word XML!)
+    if doc_rels_xml.contains("rIdGsStep") {
+        doc_rels_xml = strip_self_closing_tags_containing(&doc_rels_xml, "<Relationship", "rIdGsStep");
+    }
+    if doc_rels_xml.contains("vbaProject") {
+        doc_rels_xml = strip_self_closing_tags_containing(&doc_rels_xml, "<Relationship", "vbaProject");
+    }
 
     // Write step screenshots into word/media/gs_step_{N}.jpg and add non-colliding rIds
     let mut extra_rels = String::new();
@@ -159,7 +191,14 @@ fn export_into_word_template(
                 .map_err(|e| e.to_string())?;
             out_zip.write_all(bytes).map_err(|e| e.to_string())?;
 
-            let rid = format!("rIdGsStep{}", s.step_num);
+            let mut rid = format!("rIdGsStep{}", s.step_num);
+            let mut bump = 1u32;
+            while doc_rels_xml.contains(&format!("Id=\"{rid}\""))
+                || extra_rels.contains(&format!("Id=\"{rid}\""))
+            {
+                rid = format!("rIdGsStep{}_{bump}", s.step_num);
+                bump += 1;
+            }
             extra_rels.push_str(&format!(
                 r#"  <Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{media_rel}"/>"#
             ));
@@ -168,15 +207,6 @@ fn export_into_word_template(
         } else {
             step_rids.push(None);
         }
-    }
-
-    // Strip any previously-injected Guideslide step relationships if template came from Guideslide
-    if doc_rels_xml.contains("rIdGsStep") {
-        doc_rels_xml = doc_rels_xml
-            .lines()
-            .filter(|line| !line.contains("rIdGsStep"))
-            .collect::<Vec<_>>()
-            .join("\n");
     }
 
     if doc_rels_xml.trim().is_empty() {
@@ -201,37 +231,77 @@ fn export_into_word_template(
     Ok(())
 }
 
+/// Removes individual self-closing XML elements (e.g. `<Relationship .../>` or `<Override .../>`)
+/// whose text contains `needle`, safely handling minified single-line Microsoft Word XML files.
+fn strip_self_closing_tags_containing(xml: &str, tag_prefix: &str, needle: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find(tag_prefix) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        if let Some(end_self) = after.find("/>") {
+            let tag = &after[..end_self + 2];
+            if !tag.contains(needle) {
+                out.push_str(tag);
+            }
+            rest = &after[end_self + 2..];
+        } else {
+            out.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn inject_into_document_xml(template_doc: &str, guide_body: &str) -> String {
-    // Ensure required drawing namespaces exist on <w:document ...>
-    let mut doc = template_doc.to_string();
-    if !doc.contains("xmlns:wp=") {
-        if let Some(pos) = doc.find("<w:document ") {
-            doc.insert_str(
-                pos + 12,
-                r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" "#,
-            );
+    // Ensure required drawing & relationship namespaces exist on <w:document ...>
+    // Check each namespace individually so we NEVER create duplicate XML attributes!
+    let mut doc = template_doc.trim_start_matches('\u{FEFF}').to_string();
+    if let Some(doc_start) = doc.find("<w:document") {
+        if let Some(gt_rel) = doc[doc_start..].find('>') {
+            let open_tag = doc[doc_start..doc_start + gt_rel].to_string();
+            let mut missing_ns = String::new();
+            let required = [
+                ("xmlns:r=", r#" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#),
+                ("xmlns:wp=", r#" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing""#),
+                ("xmlns:a=", r#" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#),
+                ("xmlns:pic=", r#" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture""#),
+            ];
+            for (marker, decl) in required {
+                if !open_tag.contains(marker) {
+                    missing_ns.push_str(decl);
+                }
+            }
+            if !missing_ns.is_empty() {
+                doc.insert_str(doc_start + gt_rel, &missing_ns);
+            }
         }
     }
 
-    // Preserve <w:sectPr>...</w:sectPr> at the end of <w:body> (carries headers, footers & page margins!)
-    let sect_pr = if let (Some(s_start), Some(s_end)) = (doc.rfind("<w:sectPr"), doc.rfind("</w:sectPr>")) {
-        doc[s_start..s_end + "</w:sectPr>".len()].to_string()
-    } else {
-        DEFAULT_SECT_PR.to_string()
+    // Preserve final body-level <w:sectPr>...</w:sectPr> (carries headers, footers & page margins!)
+    let sect_pr = match (doc.rfind("<w:sectPr"), doc.rfind("</w:sectPr>")) {
+        (Some(s_start), Some(s_end)) if s_start < s_end => {
+            doc[s_start..s_end + "</w:sectPr>".len()].to_string()
+        }
+        _ => DEFAULT_SECT_PR.to_string(),
     };
 
     if let (Some(b_open_start), Some(b_close)) = (doc.find("<w:body"), doc.rfind("</w:body>")) {
         if let Some(gt_rel) = doc[b_open_start..].find('>') {
             let body_content_start = b_open_start + gt_rel + 1;
-            let mut out = String::with_capacity(doc.len() + guide_body.len());
-            out.push_str(&doc[..body_content_start]);
-            out.push('\n');
-            out.push_str(guide_body);
-            out.push('\n');
-            out.push_str(&sect_pr);
-            out.push('\n');
-            out.push_str(&doc[b_close..]);
-            return out;
+            if body_content_start <= b_close {
+                let mut out = String::with_capacity(doc.len() + guide_body.len());
+                out.push_str(&doc[..body_content_start]);
+                out.push('\n');
+                out.push_str(guide_body);
+                out.push('\n');
+                out.push_str(&sect_pr);
+                out.push('\n');
+                out.push_str(&doc[b_close..]);
+                return out;
+            }
         }
     }
 
@@ -370,7 +440,7 @@ fn build_guide_body_xml(
     };
 
     let mut body = String::new();
-    let mut docpr_id = 10u32;
+    let mut docpr_id = 10_001u32;
 
     // Optional imported company logo at top
     if let Some((rid, lw, lh)) = logo_info {
@@ -381,27 +451,30 @@ fn build_guide_body_xml(
         docpr_id += 1;
     }
 
-    // Hero Title Banner Table (brand accent left border + soft tint)
+    // Hero Title Banner Table (strict ECMA-376 order: tblPr -> tblBorders[top,left,bottom,right] -> tblCellMar -> tblGrid -> tr -> tc[tcW, shd])
     body.push_str(&format!(
         r#"<w:tbl>
   <w:tblPr>
     <w:tblW w:w="9360" w:type="dxa"/>
     <w:tblBorders>
-      <w:top w:val="none"/><w:right w:val="none"/><w:bottom w:val="none"/>
+      <w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>
       <w:left w:val="single" w:sz="36" w:space="0" w:color="{accent}"/>
+      <w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+      <w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>
     </w:tblBorders>
     <w:tblCellMar><w:top w:w="180" w:type="dxa"/><w:left w:w="240" w:type="dxa"/><w:bottom w:w="180" w:type="dxa"/><w:right w:w="220" w:type="dxa"/></w:tblCellMar>
   </w:tblPr>
+  <w:tblGrid><w:gridCol w:w="9360"/></w:tblGrid>
   <w:tr><w:tc>
-    <w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/></w:tcPr>
+    <w:tcPr><w:tcW w:w="9360" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/></w:tcPr>
     <w:p><w:pPr><w:spacing w:after="60"/></w:pPr>
-      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="{accent}"/><w:sz w:val="18"/></w:rPr><w:t>HANDLEIDING  •  {comp}  •  {cnt} STAPPEN  •  {date}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="{accent}"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">HANDLEIDING  •  {comp}  •  {cnt} STAPPEN  •  {date}</w:t></w:r>
     </w:p>
     <w:p><w:pPr><w:spacing w:after="80"/></w:pPr>
-      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="0F172A"/><w:sz w:val="44"/></w:rPr><w:t>{title}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="0F172A"/><w:sz w:val="44"/></w:rPr>{title}</w:r>
     </w:p>
     <w:p><w:pPr><w:spacing w:after="0"/></w:pPr>
-      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="475569"/><w:sz w:val="22"/></w:rPr><w:t>{sub}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="475569"/><w:sz w:val="22"/></w:rPr>{sub}</w:r>
     </w:p>
   </w:tc></w:tr>
 </w:tbl>
@@ -411,19 +484,19 @@ fn build_guide_body_xml(
         comp = xml_escape(&company.to_uppercase()),
         cnt = steps.len(),
         date = date_str,
-        title = xml_escape(&project.title),
-        sub = xml_escape(&project.subtitle),
+        title = xml_multiline_text(&project.title),
+        sub = xml_multiline_text(&project.subtitle),
     ));
 
     // Introduction paragraph
     if !project.introduction.trim().is_empty() {
         body.push_str(&format!(
             r#"<w:p><w:pPr><w:spacing w:before="200" w:after="220" w:line="280" w:lineRule="auto"/></w:pPr>
-  <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="334155"/><w:sz w:val="21"/></w:rPr><w:t xml:space="preserve">{intro}</w:t></w:r>
+  <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="334155"/><w:sz w:val="21"/></w:rPr>{intro}</w:r>
 </w:p>
 "#,
             f = xml_escape(font),
-            intro = xml_escape(project.introduction.trim()),
+            intro = xml_multiline_text(project.introduction.trim()),
         ));
     }
 
@@ -435,23 +508,23 @@ fn build_guide_body_xml(
             format!("{} • {}", s.action_label, s.app_name)
         };
 
-        // Step heading paragraph
+        // Step heading paragraph (ECMA-376 pPr order: keepNext -> pBdr -> spacing)
         body.push_str(&format!(
             r#"<w:p>
   <w:pPr>
     <w:keepNext/>
-    <w:spacing w:before="280" w:after="80"/>
     <w:pBdr><w:bottom w:val="single" w:sz="6" w:space="4" w:color="E2E8F0"/></w:pBdr>
+    <w:spacing w:before="280" w:after="80"/>
   </w:pPr>
   <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="{accent}"/><w:sz w:val="26"/></w:rPr><w:t xml:space="preserve">Stap {num}  </w:t></w:r>
-  <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="0F172A"/><w:sz w:val="26"/></w:rPr><w:t>{title}</w:t></w:r>
+  <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="0F172A"/><w:sz w:val="26"/></w:rPr>{title}</w:r>
   <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="64748B"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">   ({tag})</w:t></w:r>
 </w:p>
 "#,
             f = xml_escape(font),
             accent = accent,
             num = s.step_num,
-            title = xml_escape(&s.title),
+            title = xml_multiline_text(&s.title),
             tag = xml_escape(&meta_tag),
         ));
 
@@ -460,23 +533,26 @@ fn build_guide_body_xml(
             body.push_str(&format!(
                 r#"<w:p>
   <w:pPr><w:keepNext/><w:spacing w:before="60" w:after="120" w:line="276" w:lineRule="auto"/></w:pPr>
-  <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="1E293B"/><w:sz w:val="21"/></w:rPr><w:t xml:space="preserve">{desc}</w:t></w:r>
+  <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="1E293B"/><w:sz w:val="21"/></w:rPr>{desc}</w:r>
 </w:p>
 "#,
                 f = xml_escape(font),
-                desc = xml_escape(s.description.trim()),
+                desc = xml_multiline_text(s.description.trim()),
             ));
         }
 
-        // Screenshot image fitted cleanly inside margins
+        // Screenshot image fitted cleanly inside margins (ECMA-376 pPr order: spacing -> jc)
         if let Some(rid) = rid_opt {
             if s.img_w > 0 && s.img_h > 0 {
                 let aspect = s.img_w as f64 / s.img_h as f64;
                 let w_emu = IMG_MAX_W_EMU;
-                let h_emu = ((w_emu as f64) / aspect).round().min(4_200_000.0) as i64;
-                let final_w = ((h_emu as f64) * aspect).round().min(IMG_MAX_W_EMU as f64) as i64;
+                let h_emu = ((w_emu as f64) / aspect).round().min(4_200_000.0).max(10_000.0) as i64;
+                let final_w = ((h_emu as f64) * aspect)
+                    .round()
+                    .min(IMG_MAX_W_EMU as f64)
+                    .max(10_000.0) as i64;
                 body.push_str(&format!(
-                    r#"<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="40" w:after="140"/></w:pPr>{}</w:p>
+                    r#"<w:p><w:pPr><w:spacing w:before="40" w:after="140"/><w:jc w:val="center"/></w:pPr>{}</w:p>
 "#,
                     inline_image_run(rid, docpr_id, &format!("Stap{}", s.step_num), final_w, h_emu)
                 ));
@@ -484,39 +560,49 @@ fn build_guide_body_xml(
             }
         }
 
-        // Tip callout table (amber)
+        // Tip callout table (amber, strict ECMA-376 tblGrid + border order + trailing paragraph)
         if !s.tip.trim().is_empty() {
             body.push_str(&format!(
                 r#"<w:tbl>
   <w:tblPr>
     <w:tblW w:w="9360" w:type="dxa"/>
     <w:tblBorders>
-      <w:top w:val="none"/><w:right w:val="none"/><w:bottom w:val="none"/>
+      <w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>
       <w:left w:val="single" w:sz="24" w:space="0" w:color="F59E0B"/>
+      <w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+      <w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>
     </w:tblBorders>
     <w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:left w:w="180" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:right w:w="160" w:type="dxa"/></w:tblCellMar>
   </w:tblPr>
+  <w:tblGrid><w:gridCol w:w="9360"/></w:tblGrid>
   <w:tr><w:tc>
-    <w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="FEF3C7"/></w:tcPr>
+    <w:tcPr><w:tcW w:w="9360" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="FEF3C7"/></w:tcPr>
     <w:p><w:pPr><w:spacing w:after="0"/></w:pPr>
       <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="92400E"/><w:sz w:val="19"/></w:rPr><w:t xml:space="preserve">Tip: </w:t></w:r>
-      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="92400E"/><w:sz w:val="19"/></w:rPr><w:t xml:space="preserve">{tip}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="92400E"/><w:sz w:val="19"/></w:rPr>{tip}</w:r>
     </w:p>
   </w:tc></w:tr>
 </w:tbl>
+<w:p><w:pPr><w:spacing w:before="0" w:after="40"/></w:pPr></w:p>
 "#,
                 f = xml_escape(font),
-                tip = xml_escape(s.tip.trim()),
+                tip = xml_multiline_text(s.tip.trim()),
             ));
         }
+    }
+
+    // Microsoft Word requires a trailing paragraph before <w:sectPr> (never end a section directly on </w:tbl>).
+    if body.trim_end().ends_with("</w:tbl>") || body.is_empty() {
+        body.push_str("<w:p/>\n");
     }
 
     body
 }
 
 fn inline_image_run(rid: &str, id: u32, name: &str, cx: i64, cy: i64) -> String {
+    let safe_name = xml_escape(name);
     format!(
-        r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="{name}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{id}" name="{name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="{safe_name}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{id}" name="{safe_name}.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
     )
 }
 
@@ -547,7 +633,7 @@ fn build_styles_xml(font: &str, accent: &str) -> String {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:docDefaults>
-    <w:rPrDefault><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:sz w:val="21"/><w:color w:val="1E293B"/></w:rPr></w:rPrDefault>
+    <w:rPrDefault><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="1E293B"/><w:sz w:val="21"/></w:rPr></w:rPrDefault>
   </w:docDefaults>
   <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
     <w:name w:val="Normal"/>
@@ -566,8 +652,8 @@ fn build_header_xml(project: &Project, font: &str, accent: &str) -> String {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:p>
-    <w:pPr><w:jc w:val="right"/><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="{accent}"/></w:pBdr></w:pPr>
-    <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="64748B"/><w:sz w:val="16"/></w:rPr><w:t>{title}  •  {comp}</w:t></w:r>
+    <w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="{accent}"/></w:pBdr><w:jc w:val="right"/></w:pPr>
+    <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="64748B"/><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{title}  •  {comp}</w:t></w:r>
   </w:p>
 </w:hdr>"#,
         title = xml_escape(&project.title),
@@ -598,12 +684,49 @@ fn rgb_hex(c: [u8; 3]) -> String {
     format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
 
+/// Escapes text for XML 1.0 and strips illegal XML 1.0 control characters
+/// (which can otherwise appear in captured Windows UIA/keyboard strings and corrupt Word).
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let code = ch as u32;
+        // XML 1.0 valid Char production
+        let valid = code == 0x09
+            || code == 0x0A
+            || code == 0x0D
+            || (0x20..=0xD7FF).contains(&code)
+            || (0xE000..=0xFFFD).contains(&code)
+            || (0x10000..=0x10FFFF).contains(&code);
+        if !valid {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Emits `<w:t xml:space="preserve">...</w:t>` runs separated by `<w:br/>` for newlines.
+fn xml_multiline_text(s: &str) -> String {
+    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push_str("<w:br/>");
+        }
+        out.push_str(r#"<w:t xml:space="preserve">"#);
+        out.push_str(&xml_escape(line));
+        out.push_str("</w:t>");
+    }
+    out
 }
 
 fn write_zip_str(
@@ -641,7 +764,6 @@ const STANDALONE_ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" stand
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brand_import;
     use crate::model::BrandingConfig;
     use crate::sample;
     use std::collections::HashSet;
@@ -651,21 +773,68 @@ mod tests {
         let tmp = std::env::temp_dir().join("guideslide_docx_test");
         let _ = std::fs::remove_dir_all(&tmp);
         let mut proj = sample::create_demo_project(&tmp, BrandingConfig::default()).unwrap();
+        // Inject control char + multiline text + final-step tip to stress-test XML validity
+        proj.steps[0].title = "Klik op\x0B '+ Nieuwe\x1B factuur'".to_string();
+        proj.steps[0].description = "Eerste regel.\nTweede regel met & <tekens>.".to_string();
+        if let Some(last) = proj.steps.last_mut() {
+            last.tip = "Controleer alles nog één keer.".to_string();
+        }
 
         // 1. Standalone export
         let standalone = tmp.join("standalone.docx");
         export_docx(&proj, &tmp, &standalone, 90).unwrap();
         assert_valid_docx_archive(&standalone);
 
-        // 2. Import that standalone.docx as a company letterhead template & re-export into it!
-        let mut new_brand = BrandingConfig::default();
-        let imp = brand_import::import_brand_from_file(&standalone, &mut new_brand).unwrap();
-        assert!(imp.docx_template_attached);
-        proj.branding = new_brand;
+        // 2. Simulate a real minified Microsoft Word corporate template with tricky edge cases:
+        //    - single-line XML with UTF-8 BOM
+        //    - [Content_Types].xml has Extension="jpeg" ONLY (missing "jpg") + dotx content-type
+        //    - <w:document> already declares xmlns:a= and xmlns:r= (missing xmlns:wp= and xmlns:pic=)
+        //    - single-line document.xml.rels containing a previous rIdGsStep1 entry
+        let corp_tpl = tmp.join("corporate_template.docx");
+        {
+            let f = File::create(&corp_tpl).unwrap();
+            let mut z = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            write_zip_str(
+                &mut z,
+                "[Content_Types].xml",
+                "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml\"/><Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/><Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/></Types>",
+                opts,
+            ).unwrap();
+            write_zip_str(&mut z, "_rels/.rels", STANDALONE_ROOT_RELS, opts).unwrap();
+            write_zip_str(
+                &mut z,
+                "word/_rels/document.xml.rels",
+                "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/><Relationship Id=\"rIdGsStep1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/gs_step_1.jpg\"/></Relationships>",
+                opts,
+            ).unwrap();
+            write_zip_str(&mut z, "word/header1.xml", &build_header_xml(&proj, "Calibri", "2B59F0"), opts).unwrap();
+            write_zip_str(&mut z, "word/footer1.xml", &build_footer_xml(&proj, "Calibri"), opts).unwrap();
+            write_zip_str(
+                &mut z,
+                "word/document.xml",
+                "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><w:body><w:p><w:r><w:t>Template placeholder</w:t></w:r></w:p><w:sectPr><w:headerReference w:type=\"default\" r:id=\"rId2\"/><w:footerReference w:type=\"default\" r:id=\"rId3\"/><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr></w:body></w:document>",
+                opts,
+            ).unwrap();
+            z.finish().unwrap();
+        }
 
+        proj.branding.docx_template_path = Some(corp_tpl.to_string_lossy().to_string());
         let injected = tmp.join("injected_template.docx");
         export_docx(&proj, &tmp, &injected, 90).unwrap();
         assert_valid_docx_archive(&injected);
+
+        // Optional E2E verification with a genuine Microsoft Word .dotx template when env vars are set
+        if let (Ok(real_tpl), Ok(out_inj), Ok(out_std)) = (
+            std::env::var("GS_VERIFY_TPL"),
+            std::env::var("GS_VERIFY_OUT"),
+            std::env::var("GS_VERIFY_STANDALONE"),
+        ) {
+            proj.branding.docx_template_path = None;
+            export_docx(&proj, &tmp, Path::new(&out_std), 90).unwrap();
+            proj.branding.docx_template_path = Some(real_tpl);
+            export_docx(&proj, &tmp, Path::new(&out_inj), 90).unwrap();
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -681,5 +850,37 @@ mod tests {
         assert!(names.contains("word/header1.xml"));
         assert!(names.contains("word/footer1.xml"));
         assert!(names.contains("word/media/gs_step_1.jpg"));
+
+        // Verify [Content_Types].xml explicitly registers Extension="jpg" and uses document.main+xml
+        let mut ct = String::new();
+        z.by_name("[Content_Types].xml").unwrap().read_to_string(&mut ct).unwrap();
+        assert!(ct.to_ascii_lowercase().contains("extension=\"jpg\""));
+        assert!(ct.contains("wordprocessingml.document.main+xml"));
+        assert!(!ct.contains("wordprocessingml.template.main+xml"));
+
+        // Verify document.xml.rels preserved header/footer rels and has rIdGsStep1 once
+        let mut rels = String::new();
+        z.by_name("word/_rels/document.xml.rels").unwrap().read_to_string(&mut rels).unwrap();
+        assert!(rels.contains("header1.xml"));
+        assert!(rels.contains("footer1.xml"));
+        assert_eq!(rels.matches("Id=\"rIdGsStep1\"").count(), 1);
+
+        // Verify document.xml has no duplicate xmlns attrs on <w:document>, has <w:tblGrid>, and strips control chars
+        let mut doc = String::new();
+        z.by_name("word/document.xml").unwrap().read_to_string(&mut doc).unwrap();
+        assert!(!doc.starts_with('\u{FEFF}'));
+        assert!(!doc.contains('\x0B'));
+        assert!(!doc.contains('\x1B'));
+        assert!(doc.contains("<w:tblGrid>"));
+        assert!(doc.contains("<wp:effectExtent"));
+        let doc_open_end = doc.find('>').unwrap();
+        let doc_tag_start = doc.find("<w:document").unwrap();
+        let doc_tag_end = doc_tag_start + doc[doc_tag_start..].find('>').unwrap();
+        let _ = doc_open_end;
+        let open_tag = &doc[doc_tag_start..doc_tag_end];
+        assert_eq!(open_tag.matches("xmlns:a=").count(), 1);
+        assert_eq!(open_tag.matches("xmlns:r=").count(), 1);
+        assert_eq!(open_tag.matches("xmlns:wp=").count(), 1);
+        assert_eq!(open_tag.matches("xmlns:pic=").count(), 1);
     }
 }
