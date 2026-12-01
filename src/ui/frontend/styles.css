@@ -162,6 +162,9 @@ button:focus-visible { outline: 2px solid var(--ink-primary); outline-offset: 2p
    ============================================================================ */
 
 body.recording-mode { background: var(--bg-surface); }
+body.recording-mode :is(.toast-stack, .progress-pill, .craft-popover, dialog) {
+  display: none !important;
+}
 
 .recorder-pill {
   width: 100vw;
@@ -1324,6 +1327,41 @@ body.recording-mode { background: var(--bg-surface); }
   position: absolute; border: 1.5px solid var(--rec-red);
   background: rgba(220, 38, 38, 0.18); border-radius: 4px; pointer-events: none;
 }
+.drag-highlight-preview {
+  position: absolute; border: 2.5px dashed var(--accent);
+  background: rgba(var(--accent-r), var(--accent-g), var(--accent-b), 0.14);
+  border-radius: 8px;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.9);
+  pointer-events: none;
+}
+.field-highlight {
+  position: absolute;
+  border: 3px solid var(--accent);
+  border-radius: 9px;
+  background: rgba(var(--accent-r), var(--accent-g), var(--accent-b), 0.09);
+  box-shadow: 0 0 0 2.5px rgba(255, 255, 255, 0.94), 0 4px 14px rgba(0, 0, 0, 0.22);
+  pointer-events: none;
+  box-sizing: border-box;
+}
+.field-highlight-badge {
+  position: absolute; width: 21px; height: 21px; border-radius: 50%;
+  background: var(--accent); color: #fff; font-family: var(--font-mono);
+  font-size: 10.5px; font-weight: 700; display: grid; place-items: center;
+  border: 2px solid #fff; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+  top: -11px; right: -11px;
+}
+.field-highlight-badge.flip-bottom { top: auto; bottom: -11px; }
+.field-highlight-badge.flip-left { right: auto; left: -11px; }
+.field-highlight-del {
+  position: absolute; top: -10px; left: -10px; width: 20px; height: 20px; border-radius: 50%;
+  border: 1.5px solid #fff; background: var(--rec-red); color: #fff;
+  font-size: 12px; font-weight: 700; display: grid; place-items: center; cursor: pointer; padding: 0;
+  pointer-events: auto;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+}
+.shot-crop-mask.pan-cursor { cursor: grab; }
+.shot-crop-mask.panning { cursor: grabbing; }
+.shot-crop-mask.box-cursor { cursor: crosshair; }
 .click-marker {
   position: absolute; width: 34px; height: 34px; transform: translate(-50%, -50%);
   border-radius: 50%; border: 3px solid var(--accent); background: var(--accent-soft);
@@ -1872,6 +1910,54 @@ dialog::backdrop {
   flex-shrink: 0; padding: 11px 22px;
   background: var(--bg-inset); border-top: 1px solid var(--border-hairline);
   display: flex; justify-content: flex-end; gap: 8px;
+}
+.modal-foot.settings-foot {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.settings-transfer-actions,
+.modal-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.settings-transfer-banner {
+  flex-shrink: 0;
+  margin: 0 22px 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+.settings-transfer-banner.ok {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.08);
+}
+.settings-transfer-banner.err {
+  border-color: rgba(220, 38, 38, 0.35);
+  background: var(--rec-red-soft);
+}
+.settings-transfer-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.settings-transfer-text strong { font-size: 12.2px; color: var(--ink-primary); }
+.settings-transfer-text span { color: var(--ink-secondary); line-height: 1.35; }
+.settings-transfer-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .field-group { display: flex; flex-direction: column; gap: 5px; }

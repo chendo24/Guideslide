@@ -18,7 +18,7 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.5.11',
+  appVersion: '0.5.12',
   installModeLabel: '',
   latestUpdate: null,
   updateChecking: false,
@@ -33,10 +33,12 @@ const state = {
   railCollapsed: false,
   railOverlayOpen: false,
 
-  tool: 'move',          // 'move' | 'blur'
+  tool: 'move',          // 'move' | 'box' | 'blur'
   imgRev: 1,
   draggingStepId: null,
   blurDrag: null,
+  boxDrag: null,
+  panDrag: null,
   pendingConfirm: null,
   lastRecordedLabel: '',
   outlineSignature: '',
@@ -300,6 +302,7 @@ window.__gs_receive = function (msg) {
         preloadedShots.clear();
       }
       if (!prevRecording && state.recording) {
+        dismissOverlaysForRecording();
         state.lastRecordedLabel = '';
         const recLastEl = document.getElementById('recLast');
         if (recLastEl) recLastEl.textContent = "Klik op het scherm om dia's vast te leggen";
@@ -316,6 +319,9 @@ window.__gs_receive = function (msg) {
       renderAll();
       state.forceSyncInputs = false;
       setSaveChipState(true);
+      if (prevRecording && !state.recording) {
+        flushQueuedToastsIfNoModal();
+      }
       break;
     }
     case 'history':
@@ -437,6 +443,9 @@ window.__gs_receive = function (msg) {
       if (data.clear_progress !== false) hideProgress();
       showToast('error', 'Melding', data.message || 'Er ging iets mis.');
       break;
+    case 'settings_bundle_done':
+      handleSettingsBundleDone(data);
+      break;
   }
 };
 
@@ -537,6 +546,7 @@ function renderAll() {
   document.getElementById('studioShell').hidden = state.recording;
 
   if (state.recording) {
+    dismissOverlaysForRecording();
     renderRecorderPill();
     return;
   }
@@ -1040,6 +1050,7 @@ function renderFocusStage(steps) {
 
   // Sync Docked Media Strip
   document.getElementById('toolMoveClick').classList.toggle('active', state.tool === 'move');
+  document.getElementById('toolDrawBox')?.classList.toggle('active', state.tool === 'box');
   document.getElementById('toolDrawBlur').classList.toggle('active', state.tool === 'blur');
   syncClickDotToggle(step);
 
@@ -1056,16 +1067,30 @@ function renderFocusStage(steps) {
   document.getElementById('btnClearBlurs').hidden = blurCount === 0;
   document.getElementById('blurCount').textContent = blurCount;
 
-  const isTypingHighlightMode = step.kind === 'TypeText' && !step.show_click_indicator;
+  const hasCustomBox = step.kind !== 'TypeText' && shouldShowFieldHighlight(step) && Boolean(effectiveFieldRect(step));
+  const clearBoxBtn = document.getElementById('btnClearBox');
+  if (clearBoxBtn) clearBoxBtn.hidden = !hasCustomBox;
+
   const moveLbl = document.getElementById('toolMoveClickLabel');
-  if (moveLbl) moveLbl.textContent = isTypingHighlightMode ? 'Focus' : 'Klikpunt';
+  if (moveLbl) moveLbl.textContent = step.show_click_indicator ? 'Klikpunt' : 'Focus';
+
+  const canPanZoom = state.tool === 'move' && !step.show_click_indicator && step.crop_mode === 'SmartZoom' && (step.zoom_level || 1.55) > 1.05;
+  const maskEl = document.getElementById('shotCropMask');
+  if (maskEl) {
+    maskEl.classList.toggle('pan-cursor', canPanZoom);
+    maskEl.classList.toggle('box-cursor', state.tool === 'box' || state.tool === 'blur');
+  }
 
   document.getElementById('stageHint').textContent =
     state.tool === 'move'
-      ? isTypingHighlightMode
-        ? 'Klik op het invoerveld in de afbeelding om de zoomfocus te verplaatsen.'
-        : 'Klik op de afbeelding om het klikpunt te verplaatsen.'
-      : 'Sleep een vak over namen, bedragen of gevoelige gegevens om ze onleesbaar te maken.';
+      ? step.show_click_indicator
+        ? 'Klik op de afbeelding om het klikpunt en de zoomfocus te verplaatsen.'
+        : canPanZoom
+          ? 'Klik om te centreren of sleep over de afbeelding om het zoomgebied te verschuiven (zonder cirkel).'
+          : 'Klik op de afbeelding om het focuspunt te verplaatsen (zonder cirkel).'
+      : state.tool === 'box'
+        ? 'Sleep een kader om een invoerveld of stuk tekst (zoals een code) te omranden.'
+        : 'Sleep een vak over namen, bedragen of gevoelige gegevens om ze onleesbaar te maken.';
 
   const img = document.getElementById('stageImage');
   const nextSrc = stepShotUrl(step, false);
@@ -1105,13 +1130,45 @@ function renderFocusStage(steps) {
   refreshFallbackTextareas(stSheet);
 }
 
+function shouldShowFieldHighlight(step) {
+  if (!step) return false;
+  if (step.show_field_highlight !== null && step.show_field_highlight !== undefined) {
+    return Boolean(step.show_field_highlight);
+  }
+  return step.kind === 'TypeText';
+}
+
+function effectiveFieldRect(step) {
+  if (!step) return null;
+  if (step.ui_info?.element_rect) return step.ui_info.element_rect;
+  if (step.kind === 'TypeText' && step.click_pos) {
+    const rw = 0.26;
+    const rh = 0.062;
+    return {
+      x: Math.min(1 - rw - 0.015, Math.max(0.015, step.click_pos[0] - rw * 0.5)),
+      y: Math.min(1 - rh - 0.015, Math.max(0.015, step.click_pos[1] - rh * 0.5)),
+      w: rw,
+      h: rh,
+    };
+  }
+  return null;
+}
+
 function syncClickDotToggle(step) {
   const btn = document.getElementById('btnToggleClickDot');
   const lbl = document.getElementById('btnToggleClickDotLabel');
   if (!btn || !lbl) return;
-  const on = Boolean(step.show_click_indicator);
-  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-  lbl.textContent = on ? 'Cirkel aan' : 'Cirkel uit';
+  if (step.kind === 'TypeText') {
+    const on = shouldShowFieldHighlight(step);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.title = 'Kader rond het invoerveld tonen of verbergen';
+    lbl.textContent = on ? 'Kader aan' : 'Kader uit';
+  } else {
+    const on = Boolean(step.show_click_indicator);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.title = 'Klik-cirkel op deze dia tonen of verbergen';
+    lbl.textContent = on ? 'Cirkel aan' : 'Cirkel uit';
+  }
 }
 
 function applyStageOverlays(step, stepNum) {
@@ -1165,6 +1222,40 @@ function applyStageOverlays(step, stepNum) {
     if (x1 - x0 < 0.004 || y1 - y0 < 0.004) return null;
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   };
+
+  // Rounded input-field / region outline (`Kader / Omringing`)
+  const fieldBox = document.getElementById('fieldHighlight');
+  const fieldBadge = document.getElementById('fieldHighlightBadge');
+  const fieldDel = document.getElementById('btnRemoveFieldHighlight');
+  if (fieldBox) {
+    const rawRect = shouldShowFieldHighlight(step) ? effectiveFieldRect(step) : null;
+    const mappedBox = rawRect ? mapRect(rawRect) : null;
+    if (mappedBox) {
+      fieldBox.hidden = false;
+      const padX = 0.005;
+      const padY = 0.008;
+      const bx = Math.max(0.005, mappedBox.x - padX);
+      const by = Math.max(0.006, mappedBox.y - padY);
+      const bw = Math.min(0.99 - bx, mappedBox.w + padX * 2);
+      const bh = Math.min(0.988 - by, mappedBox.h + padY * 2);
+      fieldBox.style.left = `${bx * 100}%`;
+      fieldBox.style.top = `${by * 100}%`;
+      fieldBox.style.width = `${bw * 100}%`;
+      fieldBox.style.height = `${bh * 100}%`;
+      if (fieldBadge) {
+        const showBadge = Boolean(state.settings?.branding?.show_step_numbers) && !step.show_click_indicator;
+        fieldBadge.hidden = !showBadge;
+        fieldBadge.textContent = stepNum;
+        fieldBadge.classList.toggle('flip-bottom', by < 0.08);
+        fieldBadge.classList.toggle('flip-left', bx + bw > 0.94);
+      }
+      if (fieldDel) {
+        fieldDel.hidden = state.tool !== 'box';
+      }
+    } else {
+      fieldBox.hidden = true;
+    }
+  }
 
   // Click circle + auto-flipping badge
   const marker = document.getElementById('clickMarker');
@@ -1281,6 +1372,27 @@ function renderDocumentView(steps) {
       const cropAspect = ((crop.w * natW) / Math.max(1, crop.h * natH)).toFixed(4);
       const imgStyle = `position:absolute;left:${(-crop.x / crop.w) * 100}%;top:${(-crop.y / crop.h) * 100}%;width:${(1 / crop.w) * 100}%;height:${(1 / crop.h) * 100}%;max-width:none;`;
 
+      let fieldBoxHtml = '';
+      const docRawRect = shouldShowFieldHighlight(step) ? effectiveFieldRect(step) : null;
+      if (docRawRect) {
+        const x0 = Math.max(0, Math.min(1, (docRawRect.x - crop.x) / crop.w));
+        const y0 = Math.max(0, Math.min(1, (docRawRect.y - crop.y) / crop.h));
+        const x1 = Math.max(0, Math.min(1, (docRawRect.x + docRawRect.w - crop.x) / crop.w));
+        const y1 = Math.max(0, Math.min(1, (docRawRect.y + docRawRect.h - crop.y) / crop.h));
+        if (x1 - x0 >= 0.006 && y1 - y0 >= 0.006) {
+          const bx = Math.max(0.005, x0 - 0.005);
+          const by = Math.max(0.006, y0 - 0.008);
+          const bw = Math.min(0.99 - bx, (x1 - x0) + 0.01);
+          const bh = Math.min(0.988 - by, (y1 - y0) + 0.016);
+          const fB = by < 0.08 ? ' flip-bottom' : '';
+          const fL = bx + bw > 0.94 ? ' flip-left' : '';
+          const badgeHtml = (showStepNumbers && !step.show_click_indicator)
+            ? `<span class="field-highlight-badge${fB}${fL}">${idx + 1}</span>`
+            : '';
+          fieldBoxHtml = `<div class="field-highlight" style="left:${bx * 100}%;top:${by * 100}%;width:${bw * 100}%;height:${bh * 100}%">${badgeHtml}</div>`;
+        }
+      }
+
       let markerHtml = '';
       if (step.show_click_indicator && step.click_pos) {
         const mx = (step.click_pos[0] - crop.x) / crop.w;
@@ -1299,6 +1411,7 @@ function renderDocumentView(steps) {
       shotHtml = `
         <div class="doc-step-shot" data-edit-step="${step.id}" style="aspect-ratio:${cropAspect}" title="Klik om in Dia-modus te bewerken">
           <img src="${stepShotUrl(step, false)}" alt="" loading="lazy" style="${imgStyle}">
+          ${fieldBoxHtml}
           ${markerHtml}
           <span class="doc-step-shot-hover">Klik om afbeelding te bewerken</span>
         </div>
@@ -1410,9 +1523,125 @@ function setValSafe(id, value) {
 function openSettingsModal(stab = 'branding') {
   if (!state.settings) return;
   state.settingsDraft = cloneJson(state.settings);
+  hideSettingsTransferBanner();
   syncSettingsDialogValues();
   switchSettingsTab(stab);
   openDialogSafe(document.getElementById('settingsDialog'));
+}
+
+function hideSettingsTransferBanner() {
+  const banner = document.getElementById('settingsTransferBanner');
+  if (banner) {
+    banner.hidden = true;
+    banner.classList.remove('ok', 'err');
+  }
+}
+
+function showSettingsTransferBanner(kind, title, msg, buttons = []) {
+  const banner = document.getElementById('settingsTransferBanner');
+  const tEl = document.getElementById('settingsTransferTitle');
+  const mEl = document.getElementById('settingsTransferMsg');
+  const bEl = document.getElementById('settingsTransferBtns');
+  if (!banner || !tEl || !mEl || !bEl) return;
+  banner.classList.toggle('ok', kind === 'ok');
+  banner.classList.toggle('err', kind === 'err');
+  tEl.textContent = title;
+  mEl.textContent = msg;
+  bEl.innerHTML = '';
+  buttons.forEach((b) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-surface btn-xs';
+    btn.textContent = b.label;
+    btn.addEventListener('click', b.onClick);
+    bEl.appendChild(btn);
+  });
+  banner.hidden = false;
+}
+
+function handleSettingsBundleDone(data) {
+  if (!data) return;
+  if (!data.ok) {
+    const errMsg = data.error || 'Actie mislukt.';
+    if (document.getElementById('settingsDialog')?.open) {
+      showSettingsTransferBanner('err', 'Kon bestand niet verwerken', errMsg);
+    } else {
+      showToast('error', 'Instellingen', errMsg);
+    }
+    return;
+  }
+
+  if (data.action === 'export') {
+    const btns = [];
+    if (data.folder) {
+      btns.push({
+        label: 'Map openen',
+        onClick: () => sendIpc('open_path', { path: data.folder }),
+      });
+    }
+    if (document.getElementById('settingsDialog')?.open) {
+      showSettingsTransferBanner(
+        'ok',
+        `Opgeslagen als ${data.filename || 'GuideSlide-Instellingen.gsconfig'}`,
+        `Bevat ${data.summary || 'alle instellingen'}. Deel dit ene bestand zodat collega's alles in 1× kunnen importeren.`,
+        btns
+      );
+    } else {
+      showToast('success', 'Instellingen geëxporteerd', `${data.filename} (${data.summary})`, btns);
+    }
+  } else if (data.action === 'import') {
+    if (state.settings) {
+      state.settingsDraft = cloneJson(state.settings);
+      applyBrandingAndTheme();
+      syncSettingsDialogValues();
+      syncExportDialogValues();
+    }
+    const btns = [];
+    let extra = '';
+    if (data.ai_preset_installed === false) {
+      extra = ' Het gekozen taalmodel is op deze pc nog niet gedownload.';
+      btns.push({
+        label: 'Naar Schrijfhulp',
+        onClick: () => switchSettingsTab('ai'),
+      });
+    }
+    if (document.getElementById('settingsDialog')?.open) {
+      showSettingsTransferBanner(
+        'ok',
+        'Alle instellingen overgenomen!',
+        `Geïmporteerd uit ${data.filename || 'bestand'}: ${data.summary || 'alle voorkeuren'}.${extra}`,
+        btns
+      );
+    } else {
+      showToast('success', 'Instellingen geïmporteerd', `${data.summary || 'Alle voorkeuren'} overgenomen.`);
+    }
+  }
+}
+
+function collectSettingsDraftFromDom() {
+  const s = state.settingsDraft || (state.settings ? cloneJson(state.settings) : null);
+  if (!s) return null;
+  const prof = getActiveProfile(s);
+  if (prof) {
+    const nameEl = document.getElementById('setProfileName');
+    const compEl = document.getElementById('setCompany');
+    const numEl = document.getElementById('setShowNumbers');
+    if (nameEl) prof.name = nameEl.value.trim() || prof.name || 'Standaard';
+    if (compEl) prof.branding.company_name = compEl.value.trim();
+    if (numEl) prof.branding.show_step_numbers = numEl.checked;
+    syncActiveProfileBranding(s);
+  }
+  const toneEl = document.getElementById('setAiTone');
+  const instrEl = document.getElementById('setAiInstructions');
+  const cropEl = document.getElementById('setDefCrop');
+  const scEl = document.getElementById('setCaptureShortcuts');
+  const updEl = document.getElementById('setAutoCheckUpdates');
+  if (toneEl) s.ai.tone = toneEl.value;
+  if (instrEl) s.ai.custom_instructions = instrEl.value.trim();
+  if (cropEl) s.default_crop_mode = cropEl.value;
+  if (scEl) s.capture_shortcuts = scEl.checked;
+  if (updEl) s.auto_check_updates = updEl.checked;
+  return s;
 }
 
 function switchSettingsTab(stab) {
@@ -1664,7 +1893,21 @@ function promoteTopLayer(el) {
   } catch (_) {}
 }
 
+function dismissOverlaysForRecording() {
+  const stack = document.getElementById('toastStack');
+  if (stack) {
+    stack.innerHTML = '';
+    hidePopoverSafe('toastStack');
+  }
+  hideProgress();
+  hidePopoverSafe('aiPopover');
+  document.querySelectorAll('dialog[open]').forEach((dlg) => {
+    try { dlg.close(); } catch (_) {}
+  });
+}
+
 function showProgress(frac, text, cancellable = false) {
+  if (state.recording) return;
   const pill = document.getElementById('progressPill');
   const wasOpen = pill.matches(':popover-open');
   document.getElementById('progressText').textContent = text || 'Bezig…';
@@ -1700,12 +1943,17 @@ function hideProgress() {
 }
 
 function flushQueuedToastsIfNoModal() {
-  if (document.querySelector('dialog[open]') || state.queuedToasts.length === 0) return;
+  if (state.recording || document.querySelector('dialog[open]') || state.queuedToasts.length === 0) return;
   const queued = state.queuedToasts.splice(0);
   queued.forEach((t) => showToast(t.kind, t.title, t.message, t.actions, { ...t.options, suppressWhenModalOpen: false }));
 }
 
 function showToast(kind, title, message, actions = [], options = {}) {
+  // Never surface top-layer toasts over the compact floating recording bar; queue until recording stops
+  if (state.recording) {
+    state.queuedToasts.push({ kind, title, message, actions, options });
+    return;
+  }
   // Suppress background toasts while a modal dialog is open; show once dismissed (WCAG/top-layer)
   if (options.suppressWhenModalOpen && document.querySelector('dialog[open]')) {
     state.queuedToasts.push({ kind, title, message, actions, options });
@@ -1967,16 +2215,19 @@ function wireEvents() {
   // 'Nieuwe opname' ALWAYS starts a fresh manual; 'Verder opnemen' appends to current manual!
   document.getElementById('btnRecord').addEventListener('click', () => {
     flushAllPendingSaves();
+    dismissOverlaysForRecording();
     closeRailOverlayIfNarrow();
     sendIpc('start_recording', { new_guide: true });
   });
   document.getElementById('btnContinueRecord').addEventListener('click', () => {
     flushAllPendingSaves();
+    dismissOverlaysForRecording();
     closeRailOverlayIfNarrow();
     sendIpc('start_recording', { new_guide: false });
   });
   document.getElementById('btnEmptyRecord').addEventListener('click', () => {
     flushAllPendingSaves();
+    dismissOverlaysForRecording();
     sendIpc('start_recording', { new_guide: false });
   });
   document.getElementById('btnEmptyDemo').addEventListener('click', () => sendIpc('load_demo_guide'));
@@ -2172,10 +2423,14 @@ function wireEvents() {
     const payload = { id: sel.step.id, kind: sel.step.kind };
     if (sel.step.kind === 'TypeText') {
       sel.step.show_click_indicator = false;
+      sel.step.show_field_highlight = true;
       payload.show_click_indicator = false;
+      payload.show_field_highlight = true;
     } else if (sel.step.kind === 'LeftClick' || sel.step.kind === 'RightClick' || sel.step.kind === 'DoubleClick') {
       sel.step.show_click_indicator = true;
+      sel.step.show_field_highlight = false;
       payload.show_click_indicator = true;
+      payload.show_field_highlight = false;
     }
     sendIpc('update_step', payload);
     renderEditor();
@@ -2195,6 +2450,10 @@ function wireEvents() {
     state.tool = 'move';
     renderEditor();
   });
+  document.getElementById('toolDrawBox')?.addEventListener('click', () => {
+    state.tool = 'box';
+    renderEditor();
+  });
   document.getElementById('toolDrawBlur').addEventListener('click', () => {
     state.tool = 'blur';
     renderEditor();
@@ -2203,13 +2462,43 @@ function wireEvents() {
   document.getElementById('btnToggleClickDot').addEventListener('click', () => {
     const sel = getSelectedStep();
     if (!sel) return;
-    sel.step.show_click_indicator = !sel.step.show_click_indicator;
-    syncClickDotToggle(sel.step);
-    applyStageOverlays(sel.step, sel.idx + 1);
+    if (sel.step.kind === 'TypeText') {
+      const nextOn = !shouldShowFieldHighlight(sel.step);
+      sel.step.show_field_highlight = nextOn;
+      sel.step.show_click_indicator = false;
+      syncClickDotToggle(sel.step);
+      applyStageOverlays(sel.step, sel.idx + 1);
+      sendIpc('update_step', {
+        id: sel.step.id,
+        show_field_highlight: nextOn,
+        show_click_indicator: false,
+      });
+    } else {
+      sel.step.show_click_indicator = !sel.step.show_click_indicator;
+      renderFocusStage(state.project.steps);
+      sendIpc('update_step', {
+        id: sel.step.id,
+        show_click_indicator: sel.step.show_click_indicator,
+      });
+    }
+  });
+
+  const clearFieldHighlight = () => {
+    const sel = getSelectedStep();
+    if (!sel) return;
+    sel.step.show_field_highlight = false;
+    if (sel.step.ui_info) sel.step.ui_info.element_rect = null;
+    renderFocusStage(state.project.steps);
     sendIpc('update_step', {
       id: sel.step.id,
-      show_click_indicator: sel.step.show_click_indicator,
+      show_field_highlight: false,
+      element_rect: null,
     });
+  };
+  document.getElementById('btnClearBox')?.addEventListener('click', clearFieldHighlight);
+  document.getElementById('btnRemoveFieldHighlight')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    clearFieldHighlight();
   });
 
   document.querySelectorAll('#cropGroup [data-crop]').forEach((btn) => {
@@ -2227,6 +2516,11 @@ function wireEvents() {
     if (!sel) return;
     sel.step.zoom_level = parseFloat(e.target.value);
     document.getElementById('zoomVal').textContent = `${sel.step.zoom_level.toFixed(2)}×`;
+    const maskEl = document.getElementById('shotCropMask');
+    if (maskEl) {
+      const canPan = state.tool === 'move' && !sel.step.show_click_indicator && sel.step.crop_mode === 'SmartZoom' && sel.step.zoom_level > 1.05;
+      maskEl.classList.toggle('pan-cursor', canPan);
+    }
     applyStageOverlays(sel.step, sel.idx + 1);
   });
   document.getElementById('zoomSlider').addEventListener('change', (e) => {
@@ -2246,9 +2540,10 @@ function wireEvents() {
   document.getElementById('btnPrevStep').addEventListener('click', () => stepBy(-1));
   document.getElementById('btnNextStep').addEventListener('click', () => stepBy(1));
 
-  // Pointer-Captured Screenshot Click & Drag-to-Blur (left-click only, stepId-locked!)
+  // Pointer-Captured Screenshot Focus/Pan, Drag-to-Highlight (`Kader`) & Drag-to-Blur (stepId-locked!)
   const mask = document.getElementById('shotCropMask');
   const dragBox = document.getElementById('dragBlurPreview');
+  const dragHighlightBox = document.getElementById('dragHighlightPreview');
 
   function screenToOrig(clientX, clientY, step) {
     const rect = mask.getBoundingClientRect();
@@ -2265,91 +2560,205 @@ function wireEvents() {
 
   mask.addEventListener('pointerdown', (ev) => {
     if (ev.button !== 0) return;
-    if (ev.target.closest('.blur-box-del')) return;
+    if (ev.target.closest('.blur-box-del') || ev.target.closest('.field-highlight-del')) return;
     const sel = getSelectedStep();
     if (!sel || !sel.step.screenshot_file) return;
     const pt = screenToOrig(ev.clientX, ev.clientY, sel.step);
 
     if (state.tool === 'move') {
-      if (sel.step.kind === 'TypeText' && !sel.step.show_click_indicator) {
-        sel.step.click_pos = [pt.ox, pt.oy];
-        if (sel.step.ui_info) sel.step.ui_info.element_rect = null;
-        applyStageOverlays(sel.step, sel.idx + 1);
-        sendIpc('update_step', {
-          id: sel.step.id,
-          click_pos: [pt.ox, pt.oy],
-          element_rect: null,
-        });
+      const canPan = !sel.step.show_click_indicator
+        && sel.step.crop_mode === 'SmartZoom'
+        && (sel.step.zoom_level || 1.55) > 1.05;
+      if (canPan) {
+        const crop = computeNormalizedCrop(sel.step);
+        const startCenter = [crop.x + crop.w * 0.5, crop.y + crop.h * 0.5];
+        state.panDrag = {
+          stepId: sel.step.id,
+          pointerId: ev.pointerId,
+          startX: ev.clientX,
+          startY: ev.clientY,
+          startCrop: crop,
+          startCenter,
+          clickOrig: [pt.ox, pt.oy],
+          moved: false,
+        };
+        try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
+        mask.classList.add('panning');
       } else {
+        // Move focus / click position ONLY — NEVER reactivate `show_click_indicator` when turned off!
         sel.step.click_pos = [pt.ox, pt.oy];
-        sel.step.show_click_indicator = true;
-        syncClickDotToggle(sel.step);
         applyStageOverlays(sel.step, sel.idx + 1);
         sendIpc('update_step', {
           id: sel.step.id,
           click_pos: [pt.ox, pt.oy],
-          show_click_indicator: true,
         });
+      }
+    } else if (state.tool === 'box') {
+      state.boxDrag = { stepId: sel.step.id, pointerId: ev.pointerId, start: pt, cur: pt };
+      try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
+      if (dragHighlightBox) {
+        dragHighlightBox.hidden = false;
+        updateRectPreview(dragHighlightBox, state.boxDrag);
       }
     } else if (state.tool === 'blur') {
       state.blurDrag = { stepId: sel.step.id, pointerId: ev.pointerId, start: pt, cur: pt };
       try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
       dragBox.hidden = false;
-      updateDragPreview();
+      updateRectPreview(dragBox, state.blurDrag);
     }
   });
 
   mask.addEventListener('pointermove', (ev) => {
-    if (!state.blurDrag || state.blurDrag.pointerId !== ev.pointerId) return;
-    const sel = getSelectedStep();
-    if (!sel || sel.step.id !== state.blurDrag.stepId) {
-      cancelBlurDrag();
+    if (state.panDrag && state.panDrag.pointerId === ev.pointerId) {
+      const sel = getSelectedStep();
+      if (!sel || sel.step.id !== state.panDrag.stepId) {
+        cancelAllDrags();
+        return;
+      }
+      const dxPx = ev.clientX - state.panDrag.startX;
+      const dyPx = ev.clientY - state.panDrag.startY;
+      if (!state.panDrag.moved && Math.hypot(dxPx, dyPx) < 5) return;
+      state.panDrag.moved = true;
+      const rect = mask.getBoundingClientRect();
+      const { startCrop, startCenter } = state.panDrag;
+      const nx = Math.min(1, Math.max(0, startCenter[0] - (dxPx / Math.max(1, rect.width)) * startCrop.w));
+      const ny = Math.min(1, Math.max(0, startCenter[1] - (dyPx / Math.max(1, rect.height)) * startCrop.h));
+      sel.step.click_pos = [nx, ny];
+      applyStageOverlays(sel.step, sel.idx + 1);
       return;
     }
-    state.blurDrag.cur = screenToOrig(ev.clientX, ev.clientY, sel.step);
-    updateDragPreview();
+
+    if (state.boxDrag && state.boxDrag.pointerId === ev.pointerId) {
+      const sel = getSelectedStep();
+      if (!sel || sel.step.id !== state.boxDrag.stepId) {
+        cancelAllDrags();
+        return;
+      }
+      state.boxDrag.cur = screenToOrig(ev.clientX, ev.clientY, sel.step);
+      if (dragHighlightBox) updateRectPreview(dragHighlightBox, state.boxDrag);
+      return;
+    }
+
+    if (state.blurDrag && state.blurDrag.pointerId === ev.pointerId) {
+      const sel = getSelectedStep();
+      if (!sel || sel.step.id !== state.blurDrag.stepId) {
+        cancelAllDrags();
+        return;
+      }
+      state.blurDrag.cur = screenToOrig(ev.clientX, ev.clientY, sel.step);
+      updateRectPreview(dragBox, state.blurDrag);
+    }
   });
 
-  const finishBlurDrag = (ev) => {
-    if (!state.blurDrag || state.blurDrag.pointerId !== ev.pointerId) return;
-    const { stepId, start, cur, pointerId } = state.blurDrag;
-    state.blurDrag = null;
-    dragBox.hidden = true;
-    try { mask.releasePointerCapture(pointerId); } catch (_) {}
+  const finishPointerDrag = (ev) => {
+    if (state.panDrag && state.panDrag.pointerId === ev.pointerId) {
+      const pan = state.panDrag;
+      state.panDrag = null;
+      mask.classList.remove('panning');
+      try { mask.releasePointerCapture(pan.pointerId); } catch (_) {}
+      const sel = getSelectedStep();
+      if (!sel || sel.step.id !== pan.stepId) return;
+      if (!pan.moved) {
+        sel.step.click_pos = pan.clickOrig;
+        applyStageOverlays(sel.step, sel.idx + 1);
+      }
+      if (sel.step.click_pos) {
+        sendIpc('update_step', {
+          id: sel.step.id,
+          click_pos: sel.step.click_pos,
+        });
+      }
+      return;
+    }
 
-    const sel = getSelectedStep();
-    if (!sel || sel.step.id !== stepId) return;
-    const x = Math.min(start.ox, cur.ox);
-    const y = Math.min(start.oy, cur.oy);
-    const w = Math.abs(cur.ox - start.ox);
-    const h = Math.abs(cur.oy - start.oy);
-    if (w > 0.008 && h > 0.008) {
-      const next = [...(sel.step.blur_rects || []), { x, y, w, h }];
-      sel.step.blur_rects = next;
-      sendIpc('update_step', { id: sel.step.id, blur_rects: next });
+    if (state.boxDrag && state.boxDrag.pointerId === ev.pointerId) {
+      const { stepId, start, cur, pointerId } = state.boxDrag;
+      state.boxDrag = null;
+      if (dragHighlightBox) dragHighlightBox.hidden = true;
+      try { mask.releasePointerCapture(pointerId); } catch (_) {}
+      const sel = getSelectedStep();
+      if (!sel || sel.step.id !== stepId) return;
+
+      let x = Math.min(start.ox, cur.ox);
+      let y = Math.min(start.oy, cur.oy);
+      let w = Math.abs(cur.ox - start.ox);
+      let h = Math.abs(cur.oy - start.oy);
+      if (w < 0.014 || h < 0.010) {
+        // Single click in Kader tool places a clean default-sized input box right where clicked
+        w = 0.24;
+        h = 0.056;
+        x = Math.min(1 - w - 0.015, Math.max(0.015, start.ox - w * 0.5));
+        y = Math.min(1 - h - 0.015, Math.max(0.015, start.oy - h * 0.5));
+      }
+      const box = { x, y, w, h };
+      if (!sel.step.ui_info) sel.step.ui_info = {};
+      sel.step.ui_info.element_rect = box;
+      sel.step.show_field_highlight = true;
+      const payload = {
+        id: sel.step.id,
+        element_rect: box,
+        show_field_highlight: true,
+      };
+      if (!sel.step.click_pos) {
+        sel.step.click_pos = [x + w * 0.5, y + h * 0.5];
+        payload.click_pos = sel.step.click_pos;
+      }
+      renderFocusStage(state.project.steps);
+      sendIpc('update_step', payload);
+      return;
+    }
+
+    if (state.blurDrag && state.blurDrag.pointerId === ev.pointerId) {
+      const { stepId, start, cur, pointerId } = state.blurDrag;
+      state.blurDrag = null;
+      dragBox.hidden = true;
+      try { mask.releasePointerCapture(pointerId); } catch (_) {}
+
+      const sel = getSelectedStep();
+      if (!sel || sel.step.id !== stepId) return;
+      const x = Math.min(start.ox, cur.ox);
+      const y = Math.min(start.oy, cur.oy);
+      const w = Math.abs(cur.ox - start.ox);
+      const h = Math.abs(cur.oy - start.oy);
+      if (w > 0.008 && h > 0.008) {
+        const next = [...(sel.step.blur_rects || []), { x, y, w, h }];
+        sel.step.blur_rects = next;
+        sendIpc('update_step', { id: sel.step.id, blur_rects: next });
+      }
     }
   };
 
-  function cancelBlurDrag() {
-    if (!state.blurDrag) return;
-    try { mask.releasePointerCapture(state.blurDrag.pointerId); } catch (_) {}
-    state.blurDrag = null;
-    dragBox.hidden = true;
+  function cancelAllDrags() {
+    if (state.panDrag) {
+      try { mask.releasePointerCapture(state.panDrag.pointerId); } catch (_) {}
+      state.panDrag = null;
+      mask.classList.remove('panning');
+    }
+    if (state.boxDrag) {
+      try { mask.releasePointerCapture(state.boxDrag.pointerId); } catch (_) {}
+      state.boxDrag = null;
+      if (dragHighlightBox) dragHighlightBox.hidden = true;
+    }
+    if (state.blurDrag) {
+      try { mask.releasePointerCapture(state.blurDrag.pointerId); } catch (_) {}
+      state.blurDrag = null;
+      dragBox.hidden = true;
+    }
   }
 
-  mask.addEventListener('pointerup', finishBlurDrag);
-  mask.addEventListener('pointercancel', cancelBlurDrag);
+  mask.addEventListener('pointerup', finishPointerDrag);
+  mask.addEventListener('pointercancel', cancelAllDrags);
 
-  function updateDragPreview() {
-    const { start, cur } = state.blurDrag;
+  function updateRectPreview(el, drag) {
+    const { start, cur } = drag;
     const x = Math.min(start.u, cur.u);
     const y = Math.min(start.v, cur.v);
     const w = Math.abs(cur.u - start.u);
     const h = Math.abs(cur.v - start.v);
-    dragBox.style.left = `${x * 100}%`;
-    dragBox.style.top = `${y * 100}%`;
-    dragBox.style.width = `${w * 100}%`;
-    dragBox.style.height = `${h * 100}%`;
+    el.style.left = `${x * 100}%`;
+    el.style.top = `${y * 100}%`;
+    el.style.width = `${w * 100}%`;
+    el.style.height = `${h * 100}%`;
   }
 
   // Export Modal Controls
@@ -2570,26 +2979,23 @@ function wireEvents() {
     sendIpc('delete_builtin_ai', { preset });
   });
 
+  document.getElementById('btnExportSettings')?.addEventListener('click', () => {
+    const s = collectSettingsDraftFromDom();
+    if (!s) return;
+    sendIpc('export_settings_bundle', s);
+  });
+
+  document.getElementById('btnImportSettings')?.addEventListener('click', () => {
+    sendIpc('import_settings_bundle');
+  });
+
   document.getElementById('btnCancelSettings').addEventListener('click', () => {
     closeDialogAnimated(document.getElementById('settingsDialog'));
   });
 
   document.getElementById('btnSaveSettings').addEventListener('click', () => {
-    if (!state.settingsDraft) return;
-    const s = state.settingsDraft;
-    const prof = getActiveProfile(s);
-    if (prof) {
-      prof.name = document.getElementById('setProfileName').value.trim() || prof.name || 'Standaard';
-      prof.branding.company_name = document.getElementById('setCompany').value.trim();
-      prof.branding.show_step_numbers = document.getElementById('setShowNumbers').checked;
-      syncActiveProfileBranding(s);
-    }
-    s.ai.tone = document.getElementById('setAiTone').value;
-    s.ai.custom_instructions = document.getElementById('setAiInstructions').value.trim();
-    s.default_crop_mode = document.getElementById('setDefCrop').value;
-    s.capture_shortcuts = document.getElementById('setCaptureShortcuts').checked;
-    s.auto_check_updates = document.getElementById('setAutoCheckUpdates').checked;
-
+    const s = collectSettingsDraftFromDom();
+    if (!s) return;
     state.settings = cloneJson(s);
     state.settingsDraft = null;
     applyBrandingAndTheme();

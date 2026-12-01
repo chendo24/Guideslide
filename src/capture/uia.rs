@@ -223,7 +223,7 @@ impl UiaInspector {
                         // Browser omnibox / combobox sometimes reports input + full open dropdown height combined:
                         // clamp cleanly to the top single-line input strip (~44px)!
                         let strip_h = 44.min(bh);
-                        if bw < (monitor.width as f32 * 0.85) as i32 {
+                        if bw < (monitor.width as f32 * 0.96) as i32 {
                             info.element_rect = NormRect::from_pixels(
                                 rect.left - monitor.left,
                                 rect.top - monitor.top,

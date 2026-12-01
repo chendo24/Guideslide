@@ -136,6 +136,9 @@ pub struct Step {
 
     /// Typed text or shortcut string (internal capture/AI context)
     pub typed_text: Option<String>,
+    /// Optional copied or pasted text captured during Ctrl+C / Ctrl+X / Ctrl+V shortcuts
+    #[serde(default)]
+    pub clipboard_text: Option<String>,
     pub mask_typed_text: bool,
 
     /// Visual styling & privacy
@@ -143,6 +146,10 @@ pub struct Step {
     /// Zoom factor for SmartZoom (1.0 = full screen, 3.0 = close-up)
     pub zoom_level: f32,
     pub show_click_indicator: bool,
+    /// Optional explicit toggle for the rounded input-field highlight frame (`Kader`).
+    /// `None` defaults to `true` for `TypeText` steps (backwards-compatible!) and `false` otherwise.
+    #[serde(default)]
+    pub show_field_highlight: Option<bool>,
     pub blur_rects: Vec<NormRect>,
 
     /// Duration in seconds for MP4 export (overridden cleanly by Export video tempo)
@@ -176,10 +183,12 @@ impl Step {
             click_pos: None,
             ui_info: UiElementInfo::default(),
             typed_text: None,
+            clipboard_text: None,
             mask_typed_text: false,
             crop_mode: CropMode::FullScreen,
             zoom_level: 1.55,
             show_click_indicator: false,
+            show_field_highlight: Some(false),
             blur_rects: Vec::new(),
             duration_secs: 4.0,
             flagged_misclick: false,
@@ -305,10 +314,119 @@ impl Step {
                 )
             }
             StepKind::ManualNote => (
-                "Uitleg / Tussenstap".to_string(),
+                "Uitleg / Notitie".to_string(),
                 "Voeg hier je eigen uitleg toe.".to_string(),
             ),
         }
+    }
+
+    /// Returns whether this step should display a rounded accent outline box (`Kader`) around
+    /// its input field or marked region. Backwards-compatible with older project files!
+    pub fn should_show_field_highlight(&self) -> bool {
+        self.show_field_highlight
+            .unwrap_or(self.kind == StepKind::TypeText)
+    }
+
+    /// Generates rich, human-friendly Dutch text for keyboard shortcuts — specifically showing
+    /// WHAT the user copied, cut, or pasted on `Ctrl + C`, `Ctrl + X`, and `Ctrl + V`!
+    pub fn build_shortcut_text_nl(
+        keys: &str,
+        ui: &UiElementInfo,
+        clipboard_text: Option<&str>,
+        mask_sensitive: bool,
+    ) -> (String, String) {
+        let k_low = keys.trim().to_lowercase();
+        let app_suffix = if !ui.app_name.trim().is_empty() {
+            format!(" in {}", ui.app_name.trim())
+        } else {
+            String::new()
+        };
+        let clip_clean = if mask_sensitive || ui.is_password {
+            None
+        } else {
+            clipboard_text
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_str(s, 56))
+        };
+        let field_name = ui.name.trim();
+        let field_clean = if !field_name.is_empty()
+            && !crate::local_ocr::is_weak_or_noisy_ui_label(field_name)
+        {
+            Some(truncate_str(field_name, 38))
+        } else {
+            None
+        };
+
+        if k_low == "ctrl + c" {
+            if let Some(txt) = clip_clean {
+                return (
+                    format!("Kopieer '{}'", truncate_str(&txt, 36)),
+                    format!(
+                        "Selecteer '{}' en druk op Ctrl + C{} om deze tekst te kopiëren.",
+                        txt, app_suffix
+                    ),
+                );
+            }
+            return (
+                "Kopieer de geselecteerde tekst (Ctrl + C)".to_string(),
+                format!(
+                    "Selecteer de gewenste tekst en druk op Ctrl + C{} om deze te kopiëren.",
+                    app_suffix
+                ),
+            );
+        }
+
+        if k_low == "ctrl + x" {
+            if let Some(txt) = clip_clean {
+                return (
+                    format!("Knip '{}'", truncate_str(&txt, 38)),
+                    format!(
+                        "Selecteer '{}' en druk op Ctrl + X{} om deze tekst te knippen.",
+                        txt, app_suffix
+                    ),
+                );
+            }
+            return (
+                "Knip de geselecteerde tekst (Ctrl + X)".to_string(),
+                format!(
+                    "Selecteer de gewenste tekst en druk op Ctrl + X{} om deze te knippen.",
+                    app_suffix
+                ),
+            );
+        }
+
+        if k_low == "ctrl + v" {
+            return match (clip_clean, field_clean) {
+                (Some(txt), Some(fld)) => (
+                    format!("Plak '{}' in '{}'", truncate_str(&txt, 26), truncate_str(&fld, 22)),
+                    format!(
+                        "Plak '{}' in het veld '{}' met Ctrl + V{}.",
+                        txt, fld, app_suffix
+                    ),
+                ),
+                (Some(txt), None) => (
+                    format!("Plak '{}'", truncate_str(&txt, 38)),
+                    format!(
+                        "Plak de gekopieerde tekst '{}' met Ctrl + V{}.",
+                        txt, app_suffix
+                    ),
+                ),
+                (None, Some(fld)) => (
+                    format!("Plak in '{}'", truncate_str(&fld, 34)),
+                    format!(
+                        "Plak de gekopieerde gegevens in het veld '{}' met Ctrl + V{}.",
+                        fld, app_suffix
+                    ),
+                ),
+                (None, None) => (
+                    "Plak de gekopieerde tekst (Ctrl + V)".to_string(),
+                    format!("Plak de gekopieerde tekst met Ctrl + V{}.", app_suffix),
+                ),
+            };
+        }
+
+        Self::build_auto_text_nl(StepKind::Shortcut, ui, Some(keys), mask_sensitive)
     }
 }
 

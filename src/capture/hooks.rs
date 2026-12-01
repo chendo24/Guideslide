@@ -412,10 +412,12 @@ fn run_capture_worker(
                 click_pos,
                 ui_info,
                 typed_text: stored,
+                clipboard_text: None,
                 mask_typed_text: mask,
                 crop_mode: config.default_crop_mode,
                 zoom_level: 1.55,
                 show_click_indicator: false,
+                show_field_highlight: Some(true),
                 blur_rects,
                 duration_secs: 4.0,
                 flagged_misclick: false,
@@ -533,18 +535,80 @@ fn run_capture_worker(
                     &event_tx,
                     &config,
                 );
+                let k_low = keys.trim().to_lowercase();
+                let is_copy_or_cut = k_low == "ctrl + c" || k_low == "ctrl + x";
+                let is_paste = k_low == "ctrl + v";
+                if is_copy_or_cut {
+                    // Let the target app populate the Windows clipboard before reading it
+                    thread::sleep(Duration::from_millis(85));
+                } else if is_paste {
+                    // Let the target app render the pasted value inside the field before screenshot
+                    thread::sleep(Duration::from_millis(75));
+                }
+
                 if let Ok(cap) = capture_foreground_monitor() {
                     last_active_monitor = Some(cap.monitor);
-                    let ui_info = uia.inspect_focused(cap.monitor);
-                    let (title, description) = Step::build_auto_text_nl(
-                        StepKind::Shortcut,
+                    let mut ui_info = uia.inspect_focused(cap.monitor);
+                    let mask_clip = ui_info.is_password;
+                    let clipboard_text = if (is_copy_or_cut || is_paste) && !mask_clip {
+                        read_clipboard_text_trimmed()
+                    } else {
+                        None
+                    };
+
+                    if is_paste && ui_info.element_rect.is_none() {
+                        if let Some(ref lc) = last_click {
+                            if lc.time.elapsed() < Duration::from_secs(20) {
+                                ui_info.element_rect =
+                                    synth_input_rect_around_click(lc.x, lc.y, cap.monitor);
+                            }
+                        }
+                    }
+
+                    let click_pos = if is_paste {
+                        ui_info.element_rect.map(typing_focus_point)
+                    } else if is_copy_or_cut {
+                        ui_info.element_rect.map(|r| r.center()).or_else(|| {
+                            last_click
+                                .as_ref()
+                                .filter(|lc| lc.time.elapsed() < Duration::from_secs(20))
+                                .and_then(|lc| {
+                                    let mon = cap.monitor;
+                                    if lc.x >= mon.left
+                                        && lc.x < mon.left + mon.width
+                                        && lc.y >= mon.top
+                                        && lc.y < mon.top + mon.height
+                                    {
+                                        Some((
+                                            ((lc.x - mon.left) as f32 / mon.width.max(1) as f32)
+                                                .clamp(0.0, 1.0),
+                                            ((lc.y - mon.top) as f32 / mon.height.max(1) as f32)
+                                                .clamp(0.0, 1.0),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                })
+                        })
+                    } else {
+                        None
+                    };
+
+                    let (title, description) = Step::build_shortcut_text_nl(
+                        &keys,
                         &ui_info,
-                        Some(&keys),
-                        false,
+                        clipboard_text.as_deref(),
+                        mask_clip,
                     );
                     let step_id = Uuid::new_v4().to_string();
                     let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
                     let _ = cap.image.save(config.project_dir.join(&rel_path));
+                    let mut blur_rects = Vec::new();
+                    if mask_clip {
+                        if let Some(er) = ui_info.element_rect {
+                            blur_rects.push(er);
+                        }
+                    }
                     let step = Step {
                         id: step_id,
                         kind: StepKind::Shortcut,
@@ -555,14 +619,20 @@ fn run_capture_worker(
                         screenshot_file: Some(rel_path),
                         image_width: cap.image.width(),
                         image_height: cap.image.height(),
-                        click_pos: None,
+                        click_pos,
                         ui_info,
                         typed_text: Some(keys),
-                        mask_typed_text: false,
-                        crop_mode: CropMode::FullScreen,
-                        zoom_level: 1.0,
+                        clipboard_text,
+                        mask_typed_text: mask_clip,
+                        crop_mode: if is_paste {
+                            config.default_crop_mode
+                        } else {
+                            CropMode::FullScreen
+                        },
+                        zoom_level: if is_paste { 1.55 } else { 1.0 },
                         show_click_indicator: false,
-                        blur_rects: Vec::new(),
+                        show_field_highlight: Some(is_paste),
+                        blur_rects,
                         duration_secs: 4.0,
                         flagged_misclick: false,
                         check_note: String::new(),
@@ -713,10 +783,12 @@ fn run_capture_worker(
                     click_pos: Some((nx, ny)),
                     ui_info: ui_info.clone(),
                     typed_text: None,
+                    clipboard_text: None,
                     mask_typed_text: ui_info.is_password,
                     crop_mode: config.default_crop_mode,
                     zoom_level: 1.55,
                     show_click_indicator: true,
+                    show_field_highlight: Some(false),
                     blur_rects,
                     duration_secs: 4.0,
                     flagged_misclick: false,
@@ -1026,4 +1098,57 @@ fn vk_to_shortcut_name(vk: u16) -> Option<&'static str> {
         0x2E => Some("Delete"),
         _ => None,
     }
+}
+
+/// Safely reads plain UTF-16 text from the Windows clipboard (`CF_UNICODETEXT`),
+/// collapsing whitespace and capping length for clean copy/paste step labels.
+#[cfg(windows)]
+fn read_clipboard_text_trimmed() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    for _ in 0..4 {
+        let opened = unsafe { OpenClipboard(None).is_ok() };
+        if !opened {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        let result = (|| -> Option<String> {
+            let handle = unsafe { GetClipboardData(CF_UNICODETEXT).ok()? };
+            if handle.is_invalid() || handle.0.is_null() {
+                return None;
+            }
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = unsafe { GlobalLock(hglobal) } as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            const MAX_U16: usize = 512;
+            while len < MAX_U16 && unsafe { *ptr.add(len) } != 0 {
+                len += 1;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let raw = String::from_utf16_lossy(slice);
+            let _ = unsafe { GlobalUnlock(hglobal) };
+            let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            let trimmed = collapsed.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(crate::model::truncate_str(trimmed, 120))
+            }
+        })();
+        let _ = unsafe { CloseClipboard() };
+        return result;
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn read_clipboard_text_trimmed() -> Option<String> {
+    None
 }

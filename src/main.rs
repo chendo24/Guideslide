@@ -10,6 +10,7 @@ mod local_ocr;
 mod model;
 mod render;
 mod sample;
+mod settings_bundle;
 mod ui;
 mod updater;
 

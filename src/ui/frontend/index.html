@@ -330,6 +330,11 @@
                   <img id="stageImage" alt="Afbeelding bij dia" draggable="false">
                   <div id="blurLayer" class="overlay-layer"></div>
                   <div id="dragBlurPreview" class="drag-blur-preview" hidden></div>
+                  <div id="dragHighlightPreview" class="drag-highlight-preview" hidden></div>
+                  <div id="fieldHighlight" class="field-highlight" hidden>
+                    <span class="field-highlight-badge" id="fieldHighlightBadge">1</span>
+                    <button type="button" class="field-highlight-del" id="btnRemoveFieldHighlight" title="Kader verwijderen" aria-label="Kader verwijderen" hidden>×</button>
+                  </div>
                   <div id="clickMarker" class="click-marker" hidden>
                     <span class="click-badge" id="clickBadge">1</span>
                   </div>
@@ -340,9 +345,13 @@
               <div class="media-dock" id="stageToolbar">
                 <div class="media-dock-left">
                   <div class="seg-mini">
-                    <button type="button" class="seg-mini-btn active" id="toolMoveClick" data-tool="move">
+                    <button type="button" class="seg-mini-btn active" id="toolMoveClick" data-tool="move" title="Klik om te focussen of sleep bij zoom om te verschuiven">
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/></svg>
-                      <span id="toolMoveClickLabel">Klikpunt</span>
+                      <span id="toolMoveClickLabel">Focus</span>
+                    </button>
+                    <button type="button" class="seg-mini-btn" id="toolDrawBox" data-tool="box" title="Sleep een kader om een invoerveld of stuk tekst te omranden">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/></svg>
+                      <span>Kader</span>
                     </button>
                     <button type="button" class="seg-mini-btn" id="toolDrawBlur" data-tool="blur" title="Sleep een vak over gevoelige gegevens">
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="3" stroke-dasharray="3 3"/><path d="M9 9h6v6H9z"/></svg>
@@ -368,6 +377,9 @@
                 </div>
 
                 <div class="media-dock-right">
+                  <button type="button" class="dock-action-btn danger" id="btnClearBox" hidden>
+                    <span>Wis kader</span>
+                  </button>
                   <button type="button" class="dock-action-btn danger" id="btnClearBlurs" hidden>
                     <span>Wis vervaging (<span id="blurCount">0</span>)</span>
                   </button>
@@ -806,7 +818,7 @@
           <div class="update-card">
             <div class="update-card-head">
               <div>
-                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.5.11</strong>
+                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.5.12</strong>
                 <span class="update-mode-sub" id="updateInstallMode">Geïnstalleerde app</span>
               </div>
               <span class="ai-pill-status" id="updateStatusBadge">Nog niet gecontroleerd</span>
@@ -846,9 +858,29 @@
         </div>
       </div>
 
-      <div class="modal-foot">
-        <button type="button" class="btn btn-quiet" id="btnCancelSettings">Annuleren</button>
-        <button type="button" class="btn btn-ink-pill" id="btnSaveSettings">Opslaan &amp; Sluiten</button>
+      <div id="settingsTransferBanner" class="settings-transfer-banner" role="status" aria-live="polite" hidden>
+        <div class="settings-transfer-text">
+          <strong id="settingsTransferTitle"></strong>
+          <span id="settingsTransferMsg"></span>
+        </div>
+        <div class="settings-transfer-btns" id="settingsTransferBtns"></div>
+      </div>
+
+      <div class="modal-foot settings-foot">
+        <div class="settings-transfer-actions">
+          <button type="button" class="btn btn-surface btn-xs" id="btnExportSettings" title="Sla alle sjablonen, logo's, schrijfinstructies en voorkeuren op in 1 bestand om te delen met collega's">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <span>Instellingen exporteren</span>
+          </button>
+          <button type="button" class="btn btn-surface btn-xs" id="btnImportSettings" title="Laad een eerder geëxporteerd GuideSlide-instellingenbestand (.gsconfig) in één keer in">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>Importeren…</span>
+          </button>
+        </div>
+        <div class="modal-foot-right">
+          <button type="button" class="btn btn-quiet" id="btnCancelSettings">Annuleren</button>
+          <button type="button" class="btn btn-ink-pill" id="btnSaveSettings">Opslaan &amp; Sluiten</button>
+        </div>
       </div>
     </div>
   </dialog>

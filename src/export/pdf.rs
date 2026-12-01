@@ -562,24 +562,30 @@ fn truncate_pdf(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Converts UTF-8 text (including all Dutch accents, €, •, —, …) into PDF WinAnsi (CP1252) bytes.
+/// Converts UTF-8 text (including all Dutch accents, €, •, ·, —, …, exotic dots & arrows)
+/// into PDF WinAnsi (CP1252) bytes without ever dropping or garbling symbols.
 fn to_winansi(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
-    for ch in s.chars() {
-        let b = match ch {
-            '\u{20AC}' => 0x80, // €
-            '\u{2026}' => 0x85, // …
-            '\u{2018}' => 0x91, // ‘
-            '\u{2019}' => 0x92, // ’
-            '\u{201C}' => 0x93, // “
-            '\u{201D}' => 0x94, // ”
-            '\u{2022}' => 0x95, // •
-            '\u{2013}' => 0x96, // –
-            '\u{2014}' => 0x97, // —
-            c if (c as u32) >= 0x20 && (c as u32) <= 0xFF => c as u8,
-            _ => b' ',
+    for raw_ch in s.chars() {
+        let Some(ch) = crate::render::normalize_render_char(raw_ch) else {
+            continue;
         };
-        out.push(b);
+        match ch {
+            '\u{20AC}' => out.push(0x80), // €
+            '\u{2026}' => out.push(0x85), // …
+            '\u{2018}' => out.push(0x91), // ‘
+            '\u{2019}' => out.push(0x92), // ’
+            '\u{201C}' => out.push(0x93), // “
+            '\u{201D}' => out.push(0x94), // ”
+            '\u{2022}' => out.push(0x95), // •
+            '\u{2013}' => out.push(0x96), // –
+            '\u{2014}' => out.push(0x97), // —
+            '→' | '➜' | '➔' | '⟶' => out.extend_from_slice(b"->"),
+            '←' | '⟵' => out.extend_from_slice(b"<-"),
+            '✓' | '✔' => out.push(b'v'),
+            c if (c as u32) >= 0x20 && (c as u32) <= 0xFF => out.push(c as u8),
+            _ => out.push(b' '),
+        }
     }
     out
 }

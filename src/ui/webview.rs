@@ -9,6 +9,7 @@ use crate::model::{
 };
 use crate::render::apply_privacy_blur;
 use crate::sample;
+use crate::settings_bundle;
 use crate::updater::{self, PreparedUpdate, UpdateCheckResult};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
@@ -976,6 +977,7 @@ fn handle_ipc(
                     && msg.payload.get("crop_mode").is_none()
                     && msg.payload.get("zoom_level").is_none()
                     && msg.payload.get("show_click_indicator").is_none()
+                    && msg.payload.get("show_field_highlight").is_none()
                     && msg.payload.get("click_pos").is_none()
                     && msg.payload.get("element_rect").is_none()
                     && msg.payload.get("blur_rects").is_none()
@@ -1013,6 +1015,16 @@ fn handle_ipc(
                     }
                     if let Some(v) = msg.payload["show_click_indicator"].as_bool() {
                         step.show_click_indicator = v;
+                    }
+                    if let Some(v) = msg.payload["show_field_highlight"].as_bool() {
+                        step.show_field_highlight = Some(v);
+                    }
+                    if let Some(v) = msg.payload.get("clipboard_text") {
+                        if v.is_null() {
+                            step.clipboard_text = None;
+                        } else if let Some(s) = v.as_str() {
+                            step.clipboard_text = if s.is_empty() { None } else { Some(s.to_string()) };
+                        }
                     }
                     if let Some(v) = msg.payload["mask_typed_text"].as_bool() {
                         step.mask_typed_text = v;
@@ -1422,6 +1434,106 @@ fn handle_ipc(
                         "message": format!("'{name}' en de gekoppelde bestanden zijn verwijderd.")
                     }),
                 );
+            }
+        }
+        "export_settings_bundle" => {
+            let candidate_settings = serde_json::from_value::<AppSettings>(msg.payload.clone())
+                .ok()
+                .map(|mut s| {
+                    s.ensure_profiles_consistent();
+                    s
+                })
+                .or_else(|| shared.lock().ok().map(|st| st.settings.clone()));
+            let Some(settings_to_export) = candidate_settings else {
+                return;
+            };
+            let default_name = settings_bundle::suggested_export_filename(&settings_to_export);
+            if let Some(dest) = parented_dialog(window)
+                .set_file_name(&default_name)
+                .add_filter("GuideSlide Instellingen", &["gsconfig"])
+                .save_file()
+            {
+                let dest = if dest.extension().is_none() {
+                    dest.with_extension("gsconfig")
+                } else {
+                    dest
+                };
+                match settings_bundle::export_settings_bundle(&settings_to_export, &dest) {
+                    Ok(summary) => {
+                        let folder = dest
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let filename = dest
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("GuideSlide-Instellingen.gsconfig")
+                            .to_string();
+                        push_js(
+                            webview,
+                            "settings_bundle_done",
+                            json!({
+                                "action": "export",
+                                "ok": true,
+                                "filename": filename,
+                                "path": dest.to_string_lossy(),
+                                "folder": folder,
+                                "summary": summary.summary_nl(),
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        push_js(
+                            webview,
+                            "settings_bundle_done",
+                            json!({ "action": "export", "ok": false, "error": e }),
+                        );
+                    }
+                }
+            }
+        }
+        "import_settings_bundle" => {
+            if let Some(src) = parented_dialog(window)
+                .add_filter("GuideSlide Instellingen", &["gsconfig"])
+                .pick_file()
+            {
+                match settings_bundle::import_settings_bundle(&src) {
+                    Ok((imported, summary)) => {
+                        let preset = imported.ai.builtin_preset;
+                        let preset_ready = ai::is_builtin_ai_installed(preset);
+                        if let Ok(mut st) = shared.lock() {
+                            st.project.branding = imported.branding.clone();
+                            st.settings = imported;
+                            let _ = st.settings.save();
+                            let dir = st.project_dir.clone();
+                            let _ = st.project.save_to_dir(&dir);
+                        }
+                        push_snapshot(shared, webview, recorder.as_ref());
+                        let filename = src
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("instellingen.gsconfig")
+                            .to_string();
+                        push_js(
+                            webview,
+                            "settings_bundle_done",
+                            json!({
+                                "action": "import",
+                                "ok": true,
+                                "filename": filename,
+                                "summary": summary.summary_nl(),
+                                "ai_preset_installed": preset_ready,
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        push_js(
+                            webview,
+                            "settings_bundle_done",
+                            json!({ "action": "import", "ok": false, "error": e }),
+                        );
+                    }
+                }
             }
         }
         // --- AI Actions ---
@@ -2204,8 +2316,9 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
                 if let Some(cp) = click_pos {
                     s.click_pos = Some(cp);
                 }
-                // Hide click bullseye on typing steps so nothing covers the typed text
+                // Show clean rounded field outline (`Kader`) instead of a blocking click circle
                 s.show_click_indicator = false;
+                s.show_field_highlight = Some(true);
 
                 // Replace the pre-typing empty-field screenshot with the fresh pre-Enter/post-typing shot
                 if let Some(new_rel) = screenshot_file {

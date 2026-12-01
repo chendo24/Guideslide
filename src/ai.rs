@@ -653,9 +653,11 @@ fn build_offline_polish_from_analyses(
             }
             StepKind::Shortcut => {
                 let k = format_typed_for_prompt(step).unwrap_or_else(|| "de sneltoets".to_string());
-                (
-                    format!("Gebruik {k}"),
-                    format!("Druk op {k} op je toetsenbord{app_in}{next_clause}."),
+                Step::build_shortcut_text_nl(
+                    &k,
+                    &step.ui_info,
+                    step.clipboard_text.as_deref(),
+                    step.mask_typed_text,
                 )
             }
             StepKind::ManualNote => (
@@ -845,7 +847,7 @@ pub fn polish_project_with_ai_with_progress(
             &step_sys,
             &user_prompt,
             "Titel:",
-            115,
+            150,
             step_timeout,
             has_complete_step_lines,
             |sub| {
@@ -872,7 +874,7 @@ pub fn polish_project_with_ai_with_progress(
         }
         consecutive_timeouts = 0;
 
-        let (ai_title, ai_desc, _ai_tip) = parse_step_lines(&outcome.text);
+        let (ai_title, ai_desc, ai_tip) = parse_step_lines(&outcome.text);
 
         let accepted_title = ai_title.filter(|t| {
             is_valid_dutch_output(t, 4)
@@ -883,12 +885,21 @@ pub fn polish_project_with_ai_with_progress(
                     .as_deref()
                     .map_or(true, |scr| !t.eq_ignore_ascii_case(scr.trim()))
         });
+        let action_hint = if step.kind == StepKind::Shortcut && !step.mask_typed_text {
+            step.clipboard_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(typed_shown.as_deref())
+        } else {
+            typed_shown.as_deref()
+        };
         let accepted_desc = ai_desc.filter(|d| {
             is_valid_dutch_output(d, 18)
                 && description_matches_action_or_context(
                     d,
                     eff_label,
-                    typed_shown.as_deref(),
+                    action_hint,
                     &an.context_snippets,
                 )
         });
@@ -906,8 +917,29 @@ pub fn polish_project_with_ai_with_progress(
             final_desc.push('.');
         }
 
-        let final_tip = if !step.tip.trim().is_empty() {
+        let explicit_no_tip = ai_tip.as_deref().is_some_and(is_empty_tip_sentinel);
+        let accepted_tip = ai_tip
+            .map(|t| clean_tip_line(&t))
+            .filter(|t| !is_empty_tip_sentinel(t))
+            .filter(|t| {
+                let low = t.to_lowercase();
+                is_valid_dutch_output(t, 14)
+                    && t.chars().count() <= 170
+                    && !t.eq_ignore_ascii_case(&final_desc)
+                    && !low.contains("neem contact")
+                    && !low.contains("als je de actie niet goed begrijpt")
+                    && !low.contains("correct is ingedrukt")
+            })
+            .map(ensure_sentence_end);
+
+        let final_tip = if let Some(t) = accepted_tip {
+            t
+        } else if !step.tip.trim().is_empty() {
+            // Preserve the author's existing tip if the model omitted or invalidated it
             step.tip.trim().to_string()
+        } else if explicit_no_tip {
+            // Respect the AI's judgment: only include a tip when it genuinely adds value
+            String::new()
         } else {
             smart_contextual_tip(step, eff_label)
         };
@@ -1050,8 +1082,9 @@ fn build_step_system_prompt(project: &Project, cfg: &AiConfig) -> String {
         "Je bent een Nederlandse handleidingschrijver ({tone_nl}). \
 Schrijf concreet, natuurlijk Nederlands in de gebiedende wijs (nooit 'Je zult', 'De gebruiker' of vage zinnen zoals 'om de actie te volgen'). \
 Gebruik de context van de handleiding en de zichtbare schermtekst om duidelijk uit te leggen wat iemand doet en waarom, maar verzin niets wat niet op het scherm staat. Herhaal nooit het woord 'schermnaam' of losse veldlabels met dubbele punten. Geen HTML. \
-Geef exact twee regels: eerst 'Titel:' met een korte concrete actietitel van 3 tot 6 woorden zonder punt (niet de schermnaam), \
-daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop-, link- of veldnaam."
+Geef exact drie regels: eerst 'Titel:' met een korte concrete actietitel van 3 tot 6 woorden zonder punt (niet de schermnaam), \
+daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop-, link- of veldnaam, \
+en als derde regel 'Tip:' — schrijf bij gewone klikstappen meestal letterlijk 'Tip: geen'; geef alleen een korte praktische tip bij een echt aandachtspunt, waarschuwing of bestaande auteurstip (herhaal nooit de uitleg en verzin geen extra e-mails of personen)."
     );
 
     let title = project.title.trim();
@@ -1167,7 +1200,25 @@ fn build_step_user_prompt(
         },
         StepKind::Shortcut => {
             let k = typed_shown.as_deref().unwrap_or("een sneltoets");
-            format!("Druk op sneltoets {k}")
+            let k_low = k.to_lowercase();
+            let clip = if step.mask_typed_text || step.ui_info.is_password {
+                None
+            } else {
+                step.clipboard_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_str(s, 64))
+            };
+            match (k_low.as_str(), clip) {
+                ("ctrl + c", Some(c)) => format!("Kopieer '{c}' met sneltoets {k}"),
+                ("ctrl + x", Some(c)) => format!("Knip '{c}' met sneltoets {k}"),
+                ("ctrl + v", Some(c)) if !eff_label.is_empty() => {
+                    format!("Plak '{c}' in het veld '{eff_label}' met sneltoets {k}")
+                }
+                ("ctrl + v", Some(c)) => format!("Plak '{c}' met sneltoets {k}"),
+                _ => format!("Druk op sneltoets {k}"),
+            }
         }
         StepKind::ManualNote => format!("Toelichting: {}", truncate_str(step.title.trim(), 64)),
     };
@@ -1221,8 +1272,8 @@ fn build_step_user_prompt(
     }
     if !step.tip.trim().is_empty() {
         lines.push(format!(
-            "Tip bij deze stap: {}",
-            truncate_str(step.tip.trim(), 120)
+            "Bestaande tip van auteur (verbeter of behoud): {}",
+            truncate_str(step.tip.trim(), 140)
         ));
     }
 
@@ -1375,15 +1426,52 @@ fn strip_key_prefix<'a>(line: &'a str, keys: &[&str]) -> Option<&'a str> {
     None
 }
 
+fn clean_tip_line(raw: &str) -> String {
+    let mut s = raw.trim();
+    // Strip any accidental doubled "Tip: Tip: ..." prefix
+    while let Some(rest) = strip_key_prefix(s, &["tip", "aandachtspunt", "let op"]) {
+        s = rest.trim();
+    }
+    let clean = sanitize_plain_line(s);
+    let mut chars = clean.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn is_empty_tip_sentinel(raw: &str) -> bool {
+    let low = raw
+        .trim()
+        .trim_end_matches(['.', '!', ':'])
+        .trim()
+        .to_lowercase();
+    low.is_empty()
+        || matches!(
+            low.as_str(),
+            "geen"
+                | "geen tip"
+                | "geen tip nodig"
+                | "n.v.t"
+                | "nvt"
+                | "niet nodig"
+                | "niet van toepassing"
+                | "none"
+                | "-"
+                | "—"
+        )
+}
+
 fn has_complete_step_lines(partial: &str) -> bool {
     let mut saw_title = false;
     let mut saw_desc = false;
-    let mut after_desc_line = false;
+    let mut saw_tip = false;
+    let mut after_tip_line = false;
 
     for line in partial.lines() {
         let t = line.trim();
         if t.is_empty() {
-            if saw_desc {
+            if saw_tip {
                 return true;
             }
             continue;
@@ -1394,12 +1482,16 @@ fn has_complete_step_lines(partial: &str) -> bool {
             if rest.chars().count() >= 18 {
                 saw_desc = true;
             }
-        } else if saw_desc {
-            after_desc_line = true;
+        } else if let Some(rest) = strip_key_prefix(t, &["tip", "aandachtspunt", "let op"]) {
+            if !rest.trim().is_empty() {
+                saw_tip = true;
+            }
+        } else if saw_tip {
+            after_tip_line = true;
         }
     }
 
-    saw_title && saw_desc && (after_desc_line || partial.ends_with('\n'))
+    saw_title && saw_desc && saw_tip && (after_tip_line || partial.ends_with('\n'))
 }
 
 fn has_complete_cover_lines(partial: &str) -> bool {
@@ -1674,6 +1766,21 @@ mod tests {
         assert!(user.contains("Vorige stap: Open Reddit News"));
         assert!(user.contains("Volgend scherm: 'Deadline Artikel'"));
         assert!(!is_valid_dutch_output("De schermnaam toont iets | BTW.", 10));
+        assert!(is_empty_tip_sentinel("geen"));
+        assert!(is_empty_tip_sentinel("Geen tip nodig."));
+        assert!(!is_empty_tip_sentinel("De inlogcode verloopt na 10 minuten."));
+
+        // Verify copy/paste clipboard context flows into both automatic Dutch copy and LLM prompt
+        let mut copy_step = Step::new_manual("Druk op Ctrl + C", "");
+        copy_step.kind = StepKind::Shortcut;
+        copy_step.typed_text = Some("Ctrl + C".to_string());
+        copy_step.clipboard_text = Some("484039".to_string());
+        copy_step.ui_info.app_name = "Brave Browser".to_string();
+        let (ct, cd) = Step::build_shortcut_text_nl("Ctrl + C", &copy_step.ui_info, Some("484039"), false);
+        assert!(ct.contains("484039"));
+        assert!(cd.contains("484039") && cd.contains("Ctrl + C"));
+        let copy_prompt = build_step_user_prompt(0, 2, &copy_step, "", &ScreenshotAnalysis::default(), None, None, None);
+        assert!(copy_prompt.contains("Kopieer '484039'"));
     }
 
     #[test]

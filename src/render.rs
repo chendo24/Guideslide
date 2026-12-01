@@ -7,6 +7,7 @@ use std::path::Path;
 pub struct FontSet {
     pub regular: Option<Font>,
     pub bold: Option<Font>,
+    pub fallback: Option<Font>,
 }
 
 impl FontSet {
@@ -29,7 +30,16 @@ impl FontSet {
                 r"C:\Windows\Fonts\arial.ttf",
             ])
         });
-        Self { regular, bold }
+        let fallback = load_first_font(&[
+            r"C:\Windows\Fonts\seguisym.ttf",
+            r"C:\Windows\Fonts\cambria.ttc",
+            r"C:\Windows\Fonts\arial.ttf",
+        ]);
+        Self {
+            regular,
+            bold,
+            fallback,
+        }
     }
 
     pub fn pick(&self, bold: bool) -> Option<&Font> {
@@ -38,6 +48,66 @@ impl FontSet {
         } else {
             self.regular.as_ref().or(self.bold.as_ref())
         }
+    }
+
+    /// Resolves a character to a font that ACTUALLY contains a real glyph (never `.notdef` tofu `▯`!).
+    pub fn pick_glyph(&self, bold: bool, raw_ch: char) -> Option<(&Font, char)> {
+        let ch = normalize_render_char(raw_ch)?;
+        let primary = self.pick(bold)?;
+        if ch.is_whitespace() || primary.lookup_glyph_index(ch) != 0 {
+            return Some((primary, ch));
+        }
+        if let Some(ref fb) = self.fallback {
+            if fb.lookup_glyph_index(ch) != 0 {
+                return Some((fb, ch));
+            }
+        }
+        if let Some(ascii_fb) = ascii_fallback_char(ch) {
+            if primary.lookup_glyph_index(ascii_fb) != 0 {
+                return Some((primary, ascii_fb));
+            }
+        }
+        None
+    }
+}
+
+/// Normalizes exotic Unicode punctuation/dots/spaces (like Cloudflare's U+30FB `・` or U+2219 `∙`)
+/// into standard glyphs supported across Windows fonts and PDF WinAnsi, and strips invisible format chars.
+pub fn normalize_render_char(ch: char) -> Option<char> {
+    match ch {
+        // Zero-width spaces, joiners, BOM, variation selectors, soft hyphen -> skip silently
+        '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}'
+        | '\u{00AD}' => None,
+        // Non-breaking & Unicode typographic spaces -> regular space
+        '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
+            Some(' ')
+        }
+        // Exotic middle dots & bullets (e.g. Cloudflare "Sign in ・ Cloudflare Access") -> standard middle dot
+        '\u{30FB}' | '\u{FF65}' | '\u{2219}' | '\u{22C5}' | '\u{2027}' | '\u{25CF}' | '\u{25AA}'
+        | '\u{25E6}' | '\u{2024}' => Some('·'),
+        // Exotic hyphens & minus signs -> standard hyphen
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2212}' => Some('-'),
+        other => Some(other),
+    }
+}
+
+fn ascii_fallback_char(ch: char) -> Option<char> {
+    match ch {
+        '·' | '•' => Some('-'),
+        '—' | '–' => Some('-'),
+        '‘' | '’' | '‚' => Some('\''),
+        '“' | '”' | '„' => Some('"'),
+        '→' | '➜' | '➔' | '⟶' | '▸' | '▶' => Some('>'),
+        '←' | '⟵' | '◂' | '◀' => Some('<'),
+        '×' | '✕' | '✖' => Some('x'),
+        '✓' | '✔' | '☑' => Some('v'),
+        '…' => Some('.'),
+        '★' | '☆' => Some('*'),
+        _ => None,
     }
 }
 
@@ -251,9 +321,91 @@ pub fn draw_step_annotations(
     let h = img.height() as f32;
     let scale = (w.min(h) / 720.0).clamp(0.65, 2.2);
     let [ar, ag, ab] = branding.accent_color;
-    let _ = mapped_elem;
 
-    // Click indicator + step number badge (unified signature click circle everywhere!)
+    // 1. Rounded accent field/region outline (`Kader / Omringing`) for typing steps & marked areas!
+    if step.should_show_field_highlight() {
+        let effective_rect = mapped_elem.or_else(|| {
+            if step.kind == crate::model::StepKind::TypeText {
+                mapped_click.map(|(cx_n, cy_n)| {
+                    let rw = 0.26f32;
+                    let rh = 0.062f32;
+                    NormRect::new(
+                        (cx_n - rw * 0.5).clamp(0.015, 1.0 - rw - 0.015),
+                        (cy_n - rh * 0.5).clamp(0.015, 1.0 - rh - 0.015),
+                        rw,
+                        rh,
+                    )
+                })
+            } else {
+                None
+            }
+        });
+
+        if let Some(er) = effective_rect {
+            let pad = 4.0 * scale;
+            let rx = (er.x * w - pad).clamp(3.0 * scale, (w - 24.0 * scale).max(3.0 * scale));
+            let ry = (er.y * h - pad).clamp(3.0 * scale, (h - 20.0 * scale).max(3.0 * scale));
+            let rw = (er.w * w + pad * 2.0).clamp(24.0 * scale, (w - rx - 3.0 * scale).max(24.0 * scale));
+            let rh = (er.h * h + pad * 2.0).clamp(20.0 * scale, (h - ry - 3.0 * scale).max(20.0 * scale));
+            let radius = (9.0 * scale).min(rw * 0.35).min(rh * 0.45);
+
+            // Soft animated outer glow during MP4 (subtle static aura in static exports)
+            if ripple_phase > 0.01 {
+                let expand = (2.0 + 6.0 * ripple_phase) * scale;
+                let glow_alpha = ((1.0 - ripple_phase * 0.65) * 95.0).clamp(15.0, 100.0) as u8;
+                draw_rounded_rect_outline_aa(
+                    img,
+                    rx - expand,
+                    ry - expand,
+                    rw + expand * 2.0,
+                    rh + expand * 2.0,
+                    radius + expand * 0.5,
+                    2.5 * scale,
+                    Rgba([ar, ag, ab, glow_alpha]),
+                );
+            }
+
+            // Very gentle interior tint so typed text remains 100% crisp and readable
+            draw_rounded_rect_filled_aa(img, rx, ry, rw, rh, radius, Rgba([ar, ag, ab, 22]));
+            // Crisp white outer contrast halo (pops equally well on dark Brave & light apps!)
+            draw_rounded_rect_outline_aa(
+                img,
+                rx - 1.5 * scale,
+                ry - 1.5 * scale,
+                rw + 3.0 * scale,
+                rh + 3.0 * scale,
+                radius + 1.5 * scale,
+                5.4 * scale,
+                Rgba([255, 255, 255, 235]),
+            );
+            // Vibrant signature accent border
+            draw_rounded_rect_outline_aa(
+                img,
+                rx,
+                ry,
+                rw,
+                rh,
+                radius,
+                3.2 * scale,
+                Rgba([ar, ag, ab, 255]),
+            );
+
+            if branding.show_step_numbers && step_number > 0 && !step.show_click_indicator {
+                let badge_r = 15.0 * scale;
+                let margin = badge_r + 6.0 * scale;
+                let bx = (rx + rw - 2.0 * scale).clamp(margin, (w - margin).max(margin));
+                let by = (if ry > margin + 8.0 * scale {
+                    ry - 2.0 * scale
+                } else {
+                    ry + rh + 2.0 * scale
+                })
+                .clamp(margin, (h - margin).max(margin));
+                draw_step_badge_at(img, bx, by, badge_r, scale, [ar, ag, ab], fonts, step_number);
+            }
+        }
+    }
+
+    // 2. Click indicator + step number badge (unified signature click circle everywhere!)
     if step.show_click_indicator {
         if let Some((cx_n, cy_n)) = mapped_click {
             let cx = cx_n * w;
@@ -443,6 +595,88 @@ pub fn draw_rect_outline(
     draw_filled_rect(img, x + w - t, y + t, t, (h - 2 * t).max(0), color);
 }
 
+#[inline]
+fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, half_w: f32, half_h: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (half_w - r).max(0.0);
+    let qy = (py - cy).abs() - (half_h - r).max(0.0);
+    let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    out + inside - r
+}
+
+pub fn draw_rounded_rect_filled_aa(
+    img: &mut RgbaImage,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: Rgba<u8>,
+) {
+    if w <= 1.0 || h <= 1.0 || color[3] == 0 {
+        return;
+    }
+    let half_w = w * 0.5;
+    let half_h = h * 0.5;
+    let cx = x + half_w;
+    let cy = y + half_h;
+    let r = radius.clamp(0.0, half_w.min(half_h));
+
+    let min_x = (x - 1.5).floor().max(0.0) as i32;
+    let max_x = (x + w + 1.5).ceil().min(img.width() as f32 - 1.0) as i32;
+    let min_y = (y - 1.5).floor().max(0.0) as i32;
+    let max_y = (y + h + 1.5).ceil().min(img.height() as f32 - 1.0) as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let d = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, cx, cy, half_w, half_h, r);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let a = (color[3] as f32 * cov).round() as u8;
+                blend_pixel(img, px, py, Rgba([color[0], color[1], color[2], a]));
+            }
+        }
+    }
+}
+
+pub fn draw_rounded_rect_outline_aa(
+    img: &mut RgbaImage,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    thickness: f32,
+    color: Rgba<u8>,
+) {
+    if w <= 1.0 || h <= 1.0 || thickness <= 0.2 || color[3] == 0 {
+        return;
+    }
+    let half_w = w * 0.5;
+    let half_h = h * 0.5;
+    let cx = x + half_w;
+    let cy = y + half_h;
+    let r = radius.clamp(0.0, half_w.min(half_h));
+    let half_t = thickness * 0.5;
+
+    let min_x = (x - half_t - 1.5).floor().max(0.0) as i32;
+    let max_x = (x + w + half_t + 1.5).ceil().min(img.width() as f32 - 1.0) as i32;
+    let min_y = (y - half_t - 1.5).floor().max(0.0) as i32;
+    let max_y = (y + h + half_t + 1.5).ceil().min(img.height() as f32 - 1.0) as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let d = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, cx, cy, half_w, half_h, r);
+            let dist_to_stroke = d.abs() - half_t;
+            let cov = (0.5 - dist_to_stroke).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let a = (color[3] as f32 * cov).round() as u8;
+                blend_pixel(img, px, py, Rgba([color[0], color[1], color[2], a]));
+            }
+        }
+    }
+}
+
 pub fn draw_filled_circle_aa(img: &mut RgbaImage, cx: f32, cy: f32, radius: f32, color: Rgba<u8>) {
     let min_x = (cx - radius - 1.5).floor() as i32;
     let max_x = (cx + radius + 1.5).ceil() as i32;
@@ -494,13 +728,15 @@ pub fn draw_ring_aa(
 }
 
 pub fn measure_text_width(fonts: &FontSet, bold: bool, size: f32, text: &str) -> f32 {
-    let Some(font) = fonts.pick(bold) else {
+    if fonts.pick(bold).is_none() {
         return text.chars().count() as f32 * size * 0.55;
-    };
+    }
     let mut width = 0.0f32;
     for ch in text.chars() {
-        let metrics = font.metrics(ch, size);
-        width += metrics.advance_width;
+        if let Some((font, resolved)) = fonts.pick_glyph(bold, ch) {
+            let metrics = font.metrics(resolved, size);
+            width += metrics.advance_width;
+        }
     }
     width
 }
@@ -515,10 +751,10 @@ pub fn draw_text_rgba(
     text: &str,
     color: Rgba<u8>,
 ) {
-    let Some(font) = fonts.pick(bold) else {
+    let Some(primary) = fonts.pick(bold) else {
         return;
     };
-    let ascent = font
+    let ascent = primary
         .horizontal_line_metrics(size)
         .map(|m| m.ascent)
         .unwrap_or(size * 0.8);
@@ -526,7 +762,10 @@ pub fn draw_text_rgba(
     let mut cursor_x = x as f32;
 
     for ch in text.chars() {
-        let (metrics, bitmap) = font.rasterize(ch, size);
+        let Some((font, resolved)) = fonts.pick_glyph(bold, ch) else {
+            continue;
+        };
+        let (metrics, bitmap) = font.rasterize(resolved, size);
         let gx0 = (cursor_x + metrics.xmin as f32).round() as i32;
         let gy0 = (baseline - metrics.ymin as f32 - metrics.height as f32).round() as i32;
 
@@ -668,6 +907,51 @@ mod tests {
         let r = NormRect::from_pixels(-50, 10, 200, 100, 1000, 500).unwrap();
         assert_eq!(r.x, 0.0);
         assert!((r.w - 0.15).abs() < 0.01);
+    }
+
+    #[test]
+    fn type_text_draws_rounded_field_highlight_without_click_circle() {
+        let mut img = RgbaImage::from_pixel(640, 360, Rgba([24, 24, 28, 255]));
+        let mut step = Step::new_manual("Typ 'tuta'", "Typ 'tuta' in de adresbalk");
+        step.kind = crate::model::StepKind::TypeText;
+        step.show_click_indicator = false;
+        step.show_field_highlight = None; // Backwards-compatible default = true for TypeText
+        let field = NormRect::new(0.15, 0.12, 0.55, 0.10);
+        step.ui_info.element_rect = Some(field);
+        let branding = BrandingConfig::default();
+        let fonts = FontSet::load();
+
+        draw_step_annotations(&mut img, &step, 2, Some((0.25, 0.17)), Some(field), &branding, &fonts, 0.0);
+
+        // Top border of the rounded field outline should be bright (white halo or accent), not dark bg!
+        let border_px = img.get_pixel((0.35 * 640.0) as u32, ((0.12 * 360.0) as u32).saturating_sub(4));
+        assert!(
+            border_px[0] > 40 || border_px[1] > 40 || border_px[2] > 120,
+            "Expected visible field highlight outline, got {:?}",
+            border_px
+        );
+    }
+
+    #[test]
+    fn unicode_middle_dot_and_symbols_never_resolve_to_tofu() {
+        let fonts = FontSet::load();
+        if fonts.pick(false).is_some() {
+            // Cloudflare's Katakana middle dot U+30FB & bullet operator U+2219 MUST resolve to real non-zero glyphs!
+            for ch in ['\u{30FB}', '\u{2219}', '\u{2022}', '\u{00B7}', '→', '✓'] {
+                let resolved = fonts.pick_glyph(false, ch);
+                assert!(resolved.is_some(), "Expected clean glyph for {:?}", ch);
+                let (font, mapped) = resolved.unwrap();
+                assert_ne!(
+                    font.lookup_glyph_index(mapped),
+                    0,
+                    "Char {:?} (mapped {:?}) fell back to .notdef tofu box!",
+                    ch,
+                    mapped
+                );
+            }
+            // Zero-width space must be stripped cleanly
+            assert!(fonts.pick_glyph(false, '\u{200B}').is_none());
+        }
     }
 }
 
