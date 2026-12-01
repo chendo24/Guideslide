@@ -420,7 +420,8 @@ function renderAll() {
 }
 
 function syncAiMenuState() {
-  const aiReady = Boolean(state.aiInstalled);
+  const preset = state.settings?.ai?.builtin_preset || 'Qwen15B';
+  const aiReady = state.aiInstalledPresets.includes(preset);
   document.getElementById('aiStatusDot').classList.toggle('ready', aiReady);
 
   const popStatus = document.getElementById('popAiStatus');
@@ -429,12 +430,11 @@ function syncAiMenuState() {
 
   const primaryTitle = document.getElementById('popAiPrimaryTitle');
   const primarySub = document.getElementById('popAiPrimarySub');
-  const preset = state.settings?.ai?.builtin_preset || 'Qwen05B';
-  const sizeLabel = preset === 'Qwen15B' ? '~1 GB' : '~400 MB';
+  const sizeLabel = preset === 'Qwen3B' ? '~1,9 GB' : preset === 'Qwen15B' ? '~1 GB' : '~400 MB';
 
   if (aiReady) {
-    primaryTitle.textContent = 'Alle teksten herschrijven';
-    primarySub.textContent = 'Maakt heldere titels, uitleg en tips op je eigen pc';
+    primaryTitle.textContent = 'Foto\'s checken & teksten herschrijven';
+    primarySub.textContent = 'Leest je screenshots, checkt foutjes en schrijft vlotte uitleg + tips';
   } else {
     primaryTitle.textContent = 'Schrijfhulp downloaden';
     primarySub.textContent = `Eenmalig ${sizeLabel} • Alles op je eigen computer`;
@@ -617,7 +617,7 @@ function renderOutlineList(steps) {
   // Fast structural signature: when only the active step changes, update `.active` in-place
   // instead of nuking the DOM and re-fetching every sidebar thumbnail!
   const sig = steps
-    .map((s) => `${s.id}|${s.title}|${s.kind}|${s.flagged_misclick ? 1 : 0}|${stepShotKey(s)}|${s.show_click_indicator ? 1 : 0}|${s.click_pos ? `${s.click_pos[0].toFixed(2)},${s.click_pos[1].toFixed(2)}` : ''}`)
+    .map((s) => `${s.id}|${s.title}|${s.kind}|${s.flagged_misclick ? 1 : 0}|${s.check_note ? 1 : 0}|${stepShotKey(s)}|${s.show_click_indicator ? 1 : 0}|${s.click_pos ? `${s.click_pos[0].toFixed(2)},${s.click_pos[1].toFixed(2)}` : ''}`)
     .join('\n');
 
   if (sig === state.outlineSignature && listEl.children.length === steps.length) {
@@ -660,7 +660,7 @@ function renderOutlineList(steps) {
         <div class="outline-title"></div>
         <div class="outline-meta">
           <span>${escapeHtml(metaParts.join(' · '))}</span>
-          ${step.flagged_misclick ? `<span class="outline-dot-warn">· Mis-klik?</span>` : ''}
+          ${step.flagged_misclick || (step.check_note && step.check_note.trim()) ? `<span class="outline-dot-warn">· Controleer</span>` : ''}
         </div>
       </div>
     `;
@@ -855,7 +855,16 @@ function renderFocusStage(steps) {
 
   document.getElementById('btnStepUp').disabled = idx === 0;
   document.getElementById('btnStepDown').disabled = idx === steps.length - 1;
-  document.getElementById('misclickAlert').hidden = !step.flagged_misclick;
+  const checkNote = (step.check_note || '').trim();
+  const showAlert = Boolean(step.flagged_misclick || checkNote);
+  document.getElementById('misclickAlert').hidden = !showAlert;
+  if (showAlert) {
+    document.getElementById('misclickTitle').textContent = step.flagged_misclick
+      ? 'Foto-controle · Aandachtspunt'
+      : 'Foto-controle · Tip';
+    document.getElementById('misclickMsg').textContent =
+      checkNote || 'Dit lijkt op een dubbele klik op dezelfde plek.';
+  }
 
   // Inline Editorial Title, Description, Typed text & Tip Callout
   setValSafe('inspTitle', step.title || '');
@@ -1643,8 +1652,10 @@ function wireEvents() {
   });
   document.getElementById('btnPopAiPrimary').addEventListener('click', () => {
     hidePopoverSafe('aiPopover');
-    if (!state.aiInstalled) {
-      sendIpc('install_builtin_ai', { preset: state.settings?.ai?.builtin_preset || 'Qwen05B' });
+    const preset = state.settings?.ai?.builtin_preset || 'Qwen15B';
+    const aiReady = state.aiInstalledPresets.includes(preset);
+    if (!aiReady) {
+      sendIpc('install_builtin_ai', { preset });
     } else {
       sendIpc('polish_ai');
     }
@@ -1830,7 +1841,8 @@ function wireEvents() {
     const sel = getSelectedStep();
     if (!sel) return;
     sel.step.flagged_misclick = false;
-    sendIpc('update_step', { id: sel.step.id, flagged_misclick: false });
+    sel.step.check_note = '';
+    sendIpc('update_step', { id: sel.step.id, flagged_misclick: false, check_note: '' });
     renderEditor();
   });
 
@@ -2069,7 +2081,7 @@ function wireEvents() {
   });
 
   document.getElementById('btnSettingsInstallAi').addEventListener('click', () => {
-    const preset = state.settings?.ai?.builtin_preset || 'Qwen05B';
+    const preset = state.settings?.ai?.builtin_preset || 'Qwen15B';
     sendIpc('install_builtin_ai', { preset });
   });
 

@@ -167,8 +167,13 @@ pub struct Step {
     /// Duration in seconds for MP4 export
     pub duration_secs: f32,
 
-    /// Whether AI flagged this as a possible accidental click
+    /// Whether AI flagged this as a possible accidental click or visual check warning
     pub flagged_misclick: bool,
+
+    /// Human-readable Dutch explanation from automatic screenshot checking
+    /// (e.g. unchanged screen, blank click, missing typed text, or unblurred sensitive info).
+    #[serde(default)]
+    pub check_note: String,
 }
 
 impl Step {
@@ -194,6 +199,7 @@ impl Step {
             blur_rects: Vec::new(),
             duration_secs: 4.0,
             flagged_misclick: false,
+            check_note: String::new(),
         }
     }
 
@@ -407,6 +413,7 @@ impl Default for BrandingConfig {
 pub enum BuiltInModelPreset {
     Qwen05B,
     Qwen15B,
+    Qwen3B,
 }
 
 #[allow(dead_code)]
@@ -414,7 +421,8 @@ impl BuiltInModelPreset {
     pub fn label(&self) -> &'static str {
         match self {
             BuiltInModelPreset::Qwen05B => "Snel & licht (~400 MB)",
-            BuiltInModelPreset::Qwen15B => "Extra mooi Nederlands (~1 GB)",
+            BuiltInModelPreset::Qwen15B => "Aanbevolen · Mooi Nederlands (~1 GB)",
+            BuiltInModelPreset::Qwen3B => "Extra slim & grondig (~1,9 GB)",
         }
     }
 
@@ -422,6 +430,7 @@ impl BuiltInModelPreset {
         match self {
             BuiltInModelPreset::Qwen05B => "qwen2.5-0.5b-instruct-q4_0.gguf",
             BuiltInModelPreset::Qwen15B => "qwen2.5-1.5b-instruct-q4_0.gguf",
+            BuiltInModelPreset::Qwen3B => "qwen2.5-3b-instruct-q4_0.gguf",
         }
     }
 
@@ -432,6 +441,9 @@ impl BuiltInModelPreset {
             }
             BuiltInModelPreset::Qwen15B => {
                 "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_0.gguf"
+            }
+            BuiltInModelPreset::Qwen3B => {
+                "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_0.gguf"
             }
         }
     }
@@ -446,7 +458,7 @@ pub struct AiConfig {
 }
 
 fn default_builtin_preset() -> BuiltInModelPreset {
-    BuiltInModelPreset::Qwen05B
+    BuiltInModelPreset::Qwen15B
 }
 
 fn default_ai_tone() -> String {
@@ -456,7 +468,7 @@ fn default_ai_tone() -> String {
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            builtin_preset: BuiltInModelPreset::Qwen05B,
+            builtin_preset: BuiltInModelPreset::Qwen15B,
             tone: default_ai_tone(),
         }
     }

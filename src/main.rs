@@ -43,7 +43,7 @@ fn run_export_selftest(out_dir: &std::path::Path, skip_mp4: bool) -> Result<(), 
     let project_dir = out_dir.join("demo-project");
     let mut project = sample::create_demo_project(&project_dir, model::BrandingConfig::default())?;
 
-    let polished = ai::smart_offline_polish(&project);
+    let polished = ai::smart_offline_polish(&project, &project_dir);
     if polished.steps.len() != project.steps.len() {
         return Err("Offline polish step count mismatch.".to_string());
     }

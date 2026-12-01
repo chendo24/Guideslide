@@ -281,6 +281,7 @@ pub fn run_app() -> Result<(), String> {
                     );
                 }
                 UserEvent::BgAiPolishDone(res) => {
+                    let summary = format_polish_summary(&res);
                     if let Ok(mut st) = shared.lock() {
                         st.record_undo();
                         apply_ai_polish(&mut st.project, res);
@@ -294,7 +295,7 @@ pub fn run_app() -> Result<(), String> {
                         json!({
                             "kind": "success",
                             "title": "Handleiding verbeterd!",
-                            "message": "Alle teksten, inleiding en tips zijn bijgewerkt. Met Ctrl+Z kun je dit ongedaan maken."
+                            "message": summary
                         }),
                     );
                 }
@@ -814,6 +815,9 @@ fn handle_ipc(
                     if let Some(v) = msg.payload["flagged_misclick"].as_bool() {
                         step.flagged_misclick = v;
                     }
+                    if let Some(v) = msg.payload["check_note"].as_str() {
+                        step.check_note = v.to_string();
+                    }
                     if let Some(v) = msg.payload.get("typed_text") {
                         if v.is_null() {
                             step.typed_text = None;
@@ -1137,11 +1141,15 @@ fn handle_ipc(
         }
         // --- AI Actions ---
         "smart_offline_polish" => {
+            let mut summary =
+                "Titels, inleiding en foto-controle zijn bijgewerkt. Met Ctrl+Z kun je dit ongedaan maken."
+                    .to_string();
             if let Ok(mut st) = shared.lock() {
                 st.record_undo();
-                let res = ai::smart_offline_polish(&st.project);
-                apply_ai_polish(&mut st.project, res);
                 let dir = st.project_dir.clone();
+                let res = ai::smart_offline_polish(&st.project, &dir);
+                summary = format_polish_summary(&res);
+                apply_ai_polish(&mut st.project, res);
                 let _ = st.project.save_to_dir(&dir);
             }
             push_snapshot(shared, webview, recorder.as_ref());
@@ -1150,8 +1158,8 @@ fn handle_ipc(
                 "toast",
                 json!({
                     "kind": "success",
-                    "title": "Teksten netjes gemaakt",
-                    "message": "Titels, inleiding en tips zijn direct bijgewerkt. Met Ctrl+Z kun je dit ongedaan maken."
+                    "title": "Teksten en foto's gecontroleerd",
+                    "message": summary
                 }),
             );
         }
@@ -1171,7 +1179,7 @@ fn handle_ipc(
                     shared
                         .lock()
                         .map(|s| s.settings.ai.builtin_preset)
-                        .unwrap_or(BuiltInModelPreset::Qwen05B)
+                        .unwrap_or(BuiltInModelPreset::Qwen15B)
                 });
 
             if let Ok(mut st) = shared.lock() {
@@ -1228,12 +1236,16 @@ fn handle_ipc(
                 );
                 return;
             }
-            let (proj, cfg) = {
+            let (proj, pdir, cfg) = {
                 let Ok(st) = shared.lock() else {
                     AI_TASK_RUNNING.store(false, Ordering::SeqCst);
                     return;
                 };
-                (st.project.clone(), st.settings.ai.clone())
+                (
+                    st.project.clone(),
+                    st.project_dir.clone(),
+                    st.settings.ai.clone(),
+                )
             };
             if proj.steps.is_empty() {
                 AI_TASK_RUNNING.store(false, Ordering::SeqCst);
@@ -1247,13 +1259,13 @@ fn handle_ipc(
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "ai_polish".to_string(),
-                progress: 0.05,
-                text: "Schrijfhulp opstarten…".to_string(),
+                progress: 0.03,
+                text: "Foto's bekijken en schrijfhulp opstarten…".to_string(),
             });
             thread::spawn(move || {
                 let p_prog = p.clone();
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ai::polish_project_with_ai_with_progress(&proj, &cfg, move |frac, text| {
+                    ai::polish_project_with_ai_with_progress(&proj, &pdir, &cfg, move |frac, text| {
                         let _ = p_prog.send_event(UserEvent::BgProgress {
                             task: "ai_polish".to_string(),
                             progress: frac,
@@ -1748,7 +1760,11 @@ fn push_snapshot(
         .to_string();
 
     let mut installed_presets = Vec::new();
-    for p in [BuiltInModelPreset::Qwen05B, BuiltInModelPreset::Qwen15B] {
+    for p in [
+        BuiltInModelPreset::Qwen05B,
+        BuiltInModelPreset::Qwen15B,
+        BuiltInModelPreset::Qwen3B,
+    ] {
         if ai::is_builtin_ai_installed(p) {
             installed_presets.push(p);
         }
@@ -1824,7 +1840,45 @@ fn apply_ai_polish(project: &mut Project, res: AiPolishResult) {
                 step.tip = ps.tip;
             }
             step.flagged_misclick = ps.flagged_misclick;
+            step.check_note = ps.check_note;
         }
+    }
+}
+
+fn format_polish_summary(res: &AiPolishResult) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if res.photos_checked > 0 {
+        let lbl = if res.photos_checked == 1 {
+            "1 foto gecontroleerd".to_string()
+        } else {
+            format!("{} foto's gecontroleerd", res.photos_checked)
+        };
+        parts.push(lbl);
+    }
+    if res.labels_from_photos > 0 {
+        let lbl = if res.labels_from_photos == 1 {
+            "1 knopnaam uit foto gelezen".to_string()
+        } else {
+            format!("{} knopnamen uit foto's gelezen", res.labels_from_photos)
+        };
+        parts.push(lbl);
+    }
+    if res.warnings_found > 0 {
+        let lbl = if res.warnings_found == 1 {
+            "1 aandachtspunt gevonden".to_string()
+        } else {
+            format!("{} aandachtspunten gevonden", res.warnings_found)
+        };
+        parts.push(lbl);
+    }
+    if parts.is_empty() {
+        "Alle teksten, inleiding en tips zijn bijgewerkt. Met Ctrl+Z kun je dit ongedaan maken."
+            .to_string()
+    } else {
+        format!(
+            "{}. Met Ctrl+Z kun je wijzigingen ongedaan maken.",
+            parts.join(" • ")
+        )
     }
 }
 

@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# GuideSlide (v0.5.6)
+# GuideSlide (v0.5.7)
 
 **Eenvoudige, 100% lokale Windows-app om snel duidelijke handleidingen te maken.**
 
@@ -19,10 +19,10 @@ Klik op **Nieuwe opname**, voer je gewone stappen uit in elk Windows-programma e
 - **Document-eerst werkruimte (Licht & Donker)**: Geïnspireerd op Craft — werk direct op de rustige witte pagina zelf met inline bewerkbare titels, uitleg en tips, een inklapbare warme zijbalk, schakelen tussen **Stap**- en **Document**-weergave, en een uitschuifbaar **Opties**-paneel zonder drukke formulierkolommen.
 - **Compacte opnamebalk bovenaan het scherm (onzichtbaar op screenshots)**: Blijft tijdens het opnemen altijd zichtbaar voor jouw ogen bovenaan je scherm met live stapteller, pauze en stop, terwijl Windows de balk automatisch uit alle screenshots weglaat zodat de tabbladen en adresbalk erachter altijd volledig zichtbaar blijven.
 - **Ingebouwde Bibliotheek**: Al je handleidingen worden automatisch bewaard in `Documenten\Guideslide-Projecten\`.
-- **Ingebouwde Schrijfhulp (100% op je eigen computer)**:
-  - Kies met één klik voor **Snel & licht (~400 MB)** of **Extra mooi Nederlands (~1 GB)** — draait volledig binnen GuideSlide zelf (geen losse servers, geen account, geen Windows-beveiligingsmeldingen).
-  - **Tekst van knop herkennen** leest aangeklikte knoppen direct en lokaal vanaf de afbeelding.
-  - **Teksten direct netjes maken** werkt meteen zonder iets te downloaden.
+- **Ingebouwde Schrijfhulp met foto-lezer & foto-controle (100% op je eigen computer)**:
+  - Bekijkt en controleert automatisch elke schermafbeelding via lokale Windows-tekstherkenning (~0,1 s per foto, 0 MB extra download): leest echte knop- en veldnamen direct van de foto en controleert op dubbele schermen, lege kliks, ontbrekende invoer en onvervaagde privacygevoelige gegevens (zoals IBAN of e-mailadressen).
+  - Kies met één klik voor **Snel & licht (~400 MB)**, **Aanbevolen · Mooi Nederlands (~1 GB)** of **Extra slim & grondig (~1,9 GB)** — draait volledig binnen GuideSlide zelf (geen losse servers, geen account, geen Windows-beveiligingsmeldingen).
+  - **Foto's controleren & snel netjes maken** werkt direct zonder iets te downloaden.
 - **Huisstijl & Sjabloon Importeren**:
   - Importeer direct vanuit een **Word-sjabloon (`.dotx`, `.dotm`, `.docx`, `.docm`)**, **PowerPoint-sjabloon (`.potx`, `.potm`, `.pptx`, `.pptm`)**, **Office-thema (`.thmx`)**, **PDF** of **logo (`.png`, `.jpg`)**.
   - Haalt automatisch je **accentkleur, lettertype en bedrijfslogo** op, en laat je een actieve huisstijl met één klik weer verwijderen vanuit **Exporteren** of **Instellingen**.

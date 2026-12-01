@@ -340,8 +340,8 @@
 
             <div id="misclickAlert" class="misclick-banner" hidden>
               <div>
-                <strong>Mogelijke mis-klik</strong>
-                <span>Dit lijkt op een dubbele klik op dezelfde plek.</span>
+                <strong id="misclickTitle">Foto-controle</strong>
+                <span id="misclickMsg">Dit lijkt op een dubbele klik op dezelfde plek.</span>
               </div>
               <button type="button" class="btn btn-surface btn-xs" id="btnDismissMisclick">Negeer</button>
             </div>
@@ -461,8 +461,8 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20 15 9"/><path d="m14 4 6 6"/><path d="M9 4v2"/><path d="M4 9h2"/><path d="M19 14v2"/></svg>
         </span>
         <span class="pop-item-text">
-          <strong>Teksten direct netjes maken</strong>
-          <span>Meteen klaar, zonder iets te downloaden</span>
+          <strong>Foto's controleren &amp; snel netjes maken</strong>
+          <span>Leest knoppen uit foto's en checkt op foutjes — direct klaar</span>
         </span>
       </button>
 
@@ -472,7 +472,7 @@
         </span>
         <span class="pop-item-text">
           <strong id="popAiPrimaryTitle">Schrijfhulp downloaden</strong>
-          <span id="popAiPrimarySub">Eenmalig ~400 MB • Alles op je eigen computer</span>
+          <span id="popAiPrimarySub">Eenmalig ~1 GB • Alles op je eigen computer</span>
         </span>
       </button>
     </div>
@@ -800,20 +800,27 @@
             <div class="builtin-status-row">
               <span class="ai-pill-status" id="settingsAiBadge">Nog niet gedownload</span>
             </div>
-            <p class="muted-text">GuideSlide kan je stappen automatisch in helder Nederlands herschrijven — volledig op je eigen computer, zonder account en zonder dat je gegevens worden gedeeld.</p>
+            <p class="muted-text">GuideSlide bekijkt en controleert je schermafbeeldingen (op zichtbare knopnamen, dubbele schermen, ontbrekende invoer en privacygevoelige gegevens) en herschrijft alle stappen in vlot Nederlands — 100% op je eigen computer.</p>
             <div class="preset-list">
               <label class="preset-card">
                 <input type="radio" name="builtinPreset" value="Qwen05B">
                 <div>
                   <strong>Snel &amp; licht</strong>
-                  <span>~400 MB • Snel klaar, geschikt voor elke laptop</span>
+                  <span>~400 MB • Snel klaar, geschikt voor oudere laptops</span>
                 </div>
               </label>
               <label class="preset-card">
                 <input type="radio" name="builtinPreset" value="Qwen15B">
                 <div>
-                  <strong>Extra mooi Nederlands</strong>
-                  <span>~1 GB • Nog mooiere zinnen en tips (iets langzamer)</span>
+                  <strong>Aanbevolen · Mooi Nederlands</strong>
+                  <span>~1 GB • Sterke, natuurlijke stappen en praktische tips</span>
+                </div>
+              </label>
+              <label class="preset-card">
+                <input type="radio" name="builtinPreset" value="Qwen3B">
+                <div>
+                  <strong>Extra slim &amp; grondig</strong>
+                  <span>~1,9 GB • Hoogste schrijfkwaliteit (voor snelle pc's)</span>
                 </div>
               </label>
             </div>

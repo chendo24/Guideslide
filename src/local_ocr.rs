@@ -1,5 +1,6 @@
-use crate::model::{NormRect, Step};
+use crate::model::{NormRect, Project, Step, StepKind};
 use image::{imageops, RgbaImage};
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct LocalOcrButtonResult {
@@ -10,6 +11,129 @@ pub struct LocalOcrButtonResult {
     pub tip: String,
 }
 
+/// Complete local visual understanding + quality check result for a single step's screenshot.
+/// Runs 100% locally via Windows' built-in signed `Windows.Media.Ocr` + Rust pixel analysis
+/// (0 MB extra download, ~80-150 ms per screenshot, zero cloud calls).
+#[derive(Debug, Clone, Default)]
+pub struct ScreenshotAnalysis {
+    /// Exact button / link / label text visibly printed AT the click position
+    pub clicked_label: Option<String>,
+    /// True if `clicked_label` directly overlaps the click marker (high confidence)
+    pub clicked_label_exact: bool,
+    /// Detected form label directly above or to the left of a TypeText input box
+    pub input_field_label: Option<String>,
+    /// Prominent page/window headings visible near the top of the screenshot
+    pub screen_headings: Vec<String>,
+    /// Notable visible UI items near the user's action (gives the LLM screen context)
+    pub context_snippets: Vec<String>,
+    /// True when this screenshot is visually almost identical to the previous step's screenshot
+    pub same_as_previous_screen: bool,
+    /// True when the screenshot appears completely flat/blank/black (e.g. UAC / failed capture)
+    pub looks_blank_screen: bool,
+    /// True when a click landed on uniform empty space with no nearby text or UI label
+    pub click_on_empty_space: bool,
+    /// For TypeText steps: Some(true) = typed text confirmed visible on photo,
+    /// Some(false) = typed text NOT visible on photo, None = masked/N/A/OCR unavailable.
+    pub typed_text_visible: Option<bool>,
+    /// Unblurred sensitive info categories spotted on the photo (e.g. "e-mailadres", "IBAN")
+    pub sensitive_hits: Vec<String>,
+    /// Human-readable Dutch check warning/notice (empty when everything looks clean)
+    pub check_warning: String,
+    /// Whether the step should be actively flagged (`flagged_misclick = true`) for review
+    pub should_flag: bool,
+    /// Whether screenshot image existed and was inspected
+    pub photo_checked: bool,
+    /// Whether Windows OCR ran successfully on this screenshot
+    pub ocr_available: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OcrGroup {
+    text: String,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+impl OcrGroup {
+    fn height(&self) -> f32 {
+        (self.max_y - self.min_y).max(1.0)
+    }
+    fn center_x(&self) -> f32 {
+        (self.min_x + self.max_x) * 0.5
+    }
+    fn center_y(&self) -> f32 {
+        (self.min_y + self.max_y) * 0.5
+    }
+}
+
+/// Checks if a Windows UI Automation label is empty, generic, a container name, or noisy
+/// so that real OCR text read directly from the screenshot should take priority.
+pub fn is_weak_or_noisy_ui_label(label: &str) -> bool {
+    let t = label.trim();
+    if t.len() < 2 {
+        return true;
+    }
+    let low = t.to_lowercase();
+    if low == "pane"
+        || low == "document"
+        || low == "window"
+        || low == "desktop"
+        || low == "groep"
+        || low == "group"
+        || low == "webgebied"
+        || low == "chrome legacy window"
+        || low == "microsoft edge"
+        || low == "google chrome"
+        || low == "mozilla firefox"
+        || low == "het gemarkeerde punt"
+        || low == "het invoerveld"
+        || low == "google"
+        || low.starts_with("page ") && low.ends_with(" content")
+        || low.starts_with("pagina ") && low.ends_with(" inhoud")
+        || low.ends_with(".docx")
+        || low.ends_with(".pptx")
+        || low.ends_with(".pdf")
+        || low.ends_with(".xlsx")
+    {
+        return true;
+    }
+    // Check for ugly duplicated browser accessibility names like "Hyves Hyves hyves..."
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if words.len() >= 2 && words[0].eq_ignore_ascii_case(words[1]) {
+        return true;
+    }
+    if t.chars().count() > 55 {
+        return true;
+    }
+    false
+}
+
+/// Collapses ugly duplicated UIA labels like "Hyves Hyves hyves.nl" -> "Hyves".
+pub fn clean_ui_label(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '|' | '[' | ']' | '{' | '}' | '`' | '~'));
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    // Deduplicate consecutive repeated words (case-insensitive), common in Edge/Chrome UIA
+    let mut dedup: Vec<&str> = Vec::with_capacity(words.len());
+    for w in words {
+        if let Some(prev) = dedup.last() {
+            let p_clean = prev.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+            let w_clean = w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+            if !p_clean.is_empty() && (p_clean == w_clean || w_clean.starts_with(&format!("{p_clean}."))) {
+                continue;
+            }
+        }
+        dedup.push(w);
+    }
+    dedup.join(" ")
+}
+
 /// Recognizes the clicked UI button/label 100% locally using Windows' built-in signed
 /// `Windows.Media.Ocr.OcrEngine` (0 MB download, ~30 ms, zero cloud APIs, never blocked by
 /// Windows Smart App Control).
@@ -18,17 +142,12 @@ pub fn recognize_clicked_button_local(
     shot: &RgbaImage,
     step: &Step,
 ) -> Result<LocalOcrButtonResult, String> {
-    use windows::Globalization::Language;
-    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
-    use windows::Media::Ocr::OcrEngine;
-    use windows::Security::Cryptography::CryptographicBuffer;
-    use windows::core::HSTRING;
-
     let (img_w, img_h) = shot.dimensions();
     if img_w < 8 || img_h < 8 {
         return Err("Screenshot is te klein voor lokale tekstherkenning.".to_string());
     }
 
+    let engine = create_ocr_engine()?;
     let (cx_norm, cy_norm) = step.click_pos.unwrap_or((0.5, 0.5));
     let cx_px = (cx_norm * img_w as f32).round() as i32;
     let cy_px = (cy_norm * img_h as f32).round() as i32;
@@ -42,7 +161,6 @@ pub fn recognize_clicked_button_local(
     let ch = crop_h as u32;
 
     let cropped = imageops::crop_imm(shot, x0, y0, cw, ch).to_image();
-    // Upscale 2x so small 11-13px Windows UI labels read cleanly
     let scale = 2u32;
     let up = imageops::resize(
         &cropped,
@@ -50,174 +168,19 @@ pub fn recognize_clicked_button_local(
         ch * scale,
         imageops::FilterType::CatmullRom,
     );
-    let (up_w, up_h) = up.dimensions();
 
-    // Windows.Media.Ocr requires BGRA8 (premultiplied)
-    let mut bgra = up.into_raw();
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-        px[3] = 255;
-    }
-
-    let buffer = CryptographicBuffer::CreateFromByteArray(&bgra)
-        .map_err(|_| "Kon de afbeelding niet klaarmaken voor tekstherkenning.".to_string())?;
-    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
-        &buffer,
-        BitmapPixelFormat::Bgra8,
-        up_w as i32,
-        up_h as i32,
-    )
-    .map_err(|_| "Kon de afbeelding niet klaarmaken voor tekstherkenning.".to_string())?;
-
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
-        .or_else(|_| {
-            let lang = Language::CreateLanguage(&HSTRING::from("nl-NL"))?;
-            OcrEngine::TryCreateFromLanguage(&lang)
-        })
-        .or_else(|_| {
-            let lang = Language::CreateLanguage(&HSTRING::from("en-US"))?;
-            OcrEngine::TryCreateFromLanguage(&lang)
-        })
-        .or_else(|_| {
-            let langs = OcrEngine::AvailableRecognizerLanguages()?;
-            let first = langs.GetAt(0)?;
-            OcrEngine::TryCreateFromLanguage(&first)
-        })
-        .map_err(|_| {
-            "Tekstherkenning is niet beschikbaar op deze Windows-installatie. Controleer of het Nederlandse of Engelse taalpakket in Windows is geïnstalleerd."
-                .to_string()
-        })?;
-
-    let ocr_res = engine
-        .RecognizeAsync(&bitmap)
-        .map_err(|_| "Tekstherkenning starten is niet gelukt.".to_string())?
-        .get()
-        .map_err(|_| "Tekstherkenning is niet gelukt.".to_string())?;
-
+    let groups = run_ocr_groups(&engine, &up)?;
     let click_in_up_x = (cx_px as f32 - x0 as f32) * scale as f32;
     let click_in_up_y = (cy_px as f32 - y0 as f32) * scale as f32;
 
-    struct Candidate {
-        text: String,
-        dist: f32,
-        contains_click: bool,
-        min_x: f32,
-        min_y: f32,
-        max_x: f32,
-        max_y: f32,
-    }
-
-    let mut best: Option<Candidate> = None;
-
-    if let Ok(lines) = ocr_res.Lines() {
-        let line_count = lines.Size().unwrap_or(0);
-        for li in 0..line_count {
-            let Ok(line) = lines.GetAt(li) else { continue };
-            let Ok(words) = line.Words() else { continue };
-            let word_count = words.Size().unwrap_or(0);
-            if word_count == 0 {
-                continue;
-            }
-
-            // Collect word rects so we can cluster adjacent button words (e.g. "+ Nieuwe factuur")
-            let mut word_items: Vec<(String, f32, f32, f32, f32)> = Vec::new();
-            for wi in 0..word_count {
-                let Ok(w) = words.GetAt(wi) else { continue };
-                let txt = w.Text().map(|t| t.to_string()).unwrap_or_default();
-                let Ok(r) = w.BoundingRect() else { continue };
-                if !txt.trim().is_empty() && r.Width > 0.0 && r.Height > 0.0 {
-                    word_items.push((txt, r.X, r.Y, r.X + r.Width, r.Y + r.Height));
-                }
-            }
-            if word_items.is_empty() {
-                continue;
-            }
-
-            // Group words separated by small horizontal gaps (< 2.2 * line height) into discrete UI labels
-            let mut groups: Vec<Vec<(String, f32, f32, f32, f32)>> = Vec::new();
-            for item in word_items {
-                if let Some(last_group) = groups.last_mut() {
-                    let prev = last_group.last().unwrap();
-                    let gap = item.1 - prev.3;
-                    let avg_h = ((prev.4 - prev.2) + (item.4 - item.2)) * 0.5;
-                    if gap >= -avg_h * 0.5 && gap <= avg_h * 2.2 {
-                        last_group.push(item);
-                        continue;
-                    }
-                }
-                groups.push(vec![item]);
-            }
-
-            for grp in groups {
-                let text = grp
-                    .iter()
-                    .map(|g| g.0.trim())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let cleaned = clean_ocr_label(&text);
-                if cleaned.is_empty() {
-                    continue;
-                }
-                let min_x = grp.iter().map(|g| g.1).fold(f32::INFINITY, f32::min);
-                let min_y = grp.iter().map(|g| g.2).fold(f32::INFINITY, f32::min);
-                let max_x = grp.iter().map(|g| g.3).fold(f32::NEG_INFINITY, f32::max);
-                let max_y = grp.iter().map(|g| g.4).fold(f32::NEG_INFINITY, f32::max);
-
-                // Pad box slightly for typical button padding around text
-                let pad_x = 18.0 * scale as f32;
-                let pad_y = 10.0 * scale as f32;
-                let contains = click_in_up_x >= (min_x - pad_x)
-                    && click_in_up_x <= (max_x + pad_x)
-                    && click_in_up_y >= (min_y - pad_y)
-                    && click_in_up_y <= (max_y + pad_y);
-
-                let dx = if click_in_up_x < min_x {
-                    min_x - click_in_up_x
-                } else if click_in_up_x > max_x {
-                    click_in_up_x - max_x
-                } else {
-                    0.0
-                };
-                let dy = if click_in_up_y < min_y {
-                    min_y - click_in_up_y
-                } else if click_in_up_y > max_y {
-                    click_in_up_y - max_y
-                } else {
-                    0.0
-                };
-                // Weight vertical distance slightly heavier so labels on the same row win
-                let dist = (dx * dx + (dy * 1.45) * (dy * 1.45)).sqrt();
-
-                let cand = Candidate {
-                    text: cleaned,
-                    dist,
-                    contains_click: contains,
-                    min_x,
-                    min_y,
-                    max_x,
-                    max_y,
-                };
-
-                let is_better = match &best {
-                    None => true,
-                    Some(prev) => {
-                        if cand.contains_click && !prev.contains_click {
-                            true
-                        } else if !cand.contains_click && prev.contains_click {
-                            false
-                        } else {
-                            cand.dist < prev.dist
-                        }
-                    }
-                };
-                if is_better {
-                    best = Some(cand);
-                }
-            }
-        }
-    }
-
-    let Some(chosen) = best.filter(|c| c.contains_click || c.dist < 140.0 * scale as f32) else {
+    let Some((chosen, _exact)) = find_best_group_near_point(
+        &groups,
+        click_in_up_x,
+        click_in_up_y,
+        scale as f32,
+        140.0 * scale as f32,
+        None,
+    ) else {
         return Err(
             "Geen leesbare tekst gevonden op of naast het klikpunt. Verplaats eventueel het klikpunt direct op het tekstlabel van de knop."
                 .to_string(),
@@ -268,6 +231,919 @@ pub fn recognize_clicked_button_local(
     _step: &Step,
 ) -> Result<LocalOcrButtonResult, String> {
     Err("Windows OCR is alleen beschikbaar op Windows.".to_string())
+}
+
+/// Inspects and visually checks ALL screenshots in a project 100% locally:
+/// - Reads the actual button/field text right at each step's click/input point
+/// - Reads page headings & visible surrounding context for the local LLM
+/// - Checks for duplicate/unchanged screenshots, blank/black captures, clicks on empty space,
+///   typed text missing from the screenshot, and unblurred sensitive data (email/IBAN/password).
+pub fn analyze_project_screenshots(
+    project: &Project,
+    project_dir: &Path,
+    mut on_step: impl FnMut(usize, usize),
+) -> Vec<ScreenshotAnalysis> {
+    let total = project.steps.len();
+    let mut results = Vec::with_capacity(total);
+
+    #[cfg(windows)]
+    let engine = create_ocr_engine().ok();
+
+    let mut prev_thumb: Option<(Vec<u8>, u32, u32)> = None;
+    let mut prev_img: Option<RgbaImage> = None;
+
+    for (i, step) in project.steps.iter().enumerate() {
+        on_step(i, total);
+        let mut analysis = ScreenshotAnalysis::default();
+
+        if step.kind == StepKind::ManualNote && step.screenshot_file.is_none() {
+            prev_thumb = None;
+            prev_img = None;
+            results.push(analysis);
+            continue;
+        }
+
+        let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) else {
+            if step.kind != StepKind::ManualNote {
+                analysis.should_flag = true;
+                analysis.check_warning =
+                    "Deze stap heeft geen schermafbeelding — voeg een foto toe of verwijder de stap."
+                        .to_string();
+            }
+            prev_thumb = None;
+            prev_img = None;
+            results.push(analysis);
+            continue;
+        };
+
+        let Ok(dyn_img) = image::open(&shot_path) else {
+            analysis.should_flag = true;
+            analysis.check_warning =
+                "De schermafbeelding van deze stap kon niet worden geopend.".to_string();
+            prev_thumb = None;
+            prev_img = None;
+            results.push(analysis);
+            continue;
+        };
+        let shot = dyn_img.to_rgba8();
+        let (img_w, img_h) = shot.dimensions();
+        if img_w < 16 || img_h < 16 {
+            analysis.looks_blank_screen = true;
+            analysis.should_flag = true;
+            analysis.check_warning =
+                "Deze foto is ongeldig of te klein — maak deze stap eventueel opnieuw.".to_string();
+            prev_thumb = None;
+            prev_img = None;
+            results.push(analysis);
+            continue;
+        }
+
+        analysis.photo_checked = true;
+
+        // 1. Visual fingerprint (96x54 RGB) -> blank screen & duplicate screen detection
+        let thumb = compute_thumbnail_rgb(&shot, 96, 54);
+        let luma_std = compute_luma_stddev(&thumb);
+        if luma_std < 3.5 {
+            analysis.looks_blank_screen = true;
+        }
+
+        if let Some((ref p_thumb, pw, ph)) = prev_thumb {
+            if pw == img_w && ph == img_h {
+                let (mean_diff, changed_ratio) = compare_thumbnails(p_thumb, &thumb);
+                let prev_click_changed = prev_img
+                    .as_ref()
+                    .and_then(|pimg| {
+                        project
+                            .steps
+                            .get(i.saturating_sub(1))
+                            .and_then(|ps| ps.click_pos)
+                            .map(|(cx, cy)| local_patch_diff(pimg, &shot, cx, cy, 36) > 8.0)
+                    })
+                    .unwrap_or(false);
+
+                let cur_click_changed = prev_img
+                    .as_ref()
+                    .and_then(|pimg| {
+                        step.click_pos
+                            .map(|(cx, cy)| local_patch_diff(pimg, &shot, cx, cy, 42) > 7.5)
+                    })
+                    .unwrap_or(false);
+
+                if mean_diff < 0.30
+                    && changed_ratio < 0.004
+                    && !prev_click_changed
+                    && !cur_click_changed
+                    && matches!(
+                        step.kind,
+                        StepKind::LeftClick | StepKind::RightClick | StepKind::DoubleClick
+                    )
+                {
+                    analysis.same_as_previous_screen = true;
+                }
+            }
+        }
+
+        // 2. Local texture check around click point (catches clicks on blank background)
+        let flat_click_patch = if matches!(step.kind, StepKind::LeftClick | StepKind::DoubleClick) {
+            step.click_pos
+                .map(|(cx, cy)| local_edge_energy(&shot, cx, cy, 26) < 2.2)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        // 3. Windows Built-In Signed OCR (focus crop + full screen)
+        #[cfg(windows)]
+        if let Some(ref eng) = engine {
+            analyze_with_windows_ocr(eng, &shot, step, &mut analysis);
+        }
+
+        // 4. Empty-space click judgment (only flag when BOTH pixels are flat AND no readable label nearby)
+        if flat_click_patch
+            && analysis.clicked_label.is_none()
+            && is_weak_or_noisy_ui_label(&step.ui_info.name)
+            && !analysis.looks_blank_screen
+        {
+            analysis.click_on_empty_space = true;
+        }
+
+        // 5. Password typed without masking warning
+        if step.ui_info.is_password
+            && !step.mask_typed_text
+            && step
+                .typed_text
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+            && !analysis.sensitive_hits.iter().any(|h| h == "wachtwoord")
+        {
+            analysis.sensitive_hits.push("wachtwoord".to_string());
+        }
+
+        // 6. Synthesize concise, jargon-free Dutch visual check verdict
+        let rapid_dup_click = i > 0 && is_rapid_duplicate_click(&project.steps[i - 1], step);
+
+        if analysis.looks_blank_screen {
+            analysis.should_flag = true;
+            analysis.check_warning =
+                "Deze foto lijkt leeg of volledig donker — maak de stap eventueel opnieuw of verwijder hem."
+                    .to_string();
+        } else if analysis.same_as_previous_screen {
+            analysis.should_flag = true;
+            analysis.check_warning =
+                "Het scherm op deze foto lijkt niet veranderd sinds de vorige stap — controleer of deze stap nodig is."
+                    .to_string();
+        } else if analysis.click_on_empty_space {
+            analysis.should_flag = true;
+            analysis.check_warning =
+                "Het klikpunt lijkt op een leeg deel van het scherm te staan — verplaats het klikpunt naar de knop of verwijder deze stap."
+                    .to_string();
+        } else if analysis.typed_text_visible == Some(false) {
+            analysis.should_flag = true;
+            analysis.check_warning =
+                "De ingevoerde tekst is niet zichtbaar op deze foto — controleer of de juiste schermafbeelding is vastgelegd."
+                    .to_string();
+        } else if rapid_dup_click {
+            analysis.should_flag = true;
+            analysis.check_warning =
+                "Dit lijkt op een dubbele klik op vrijwel dezelfde plek vlak achter elkaar."
+                    .to_string();
+        } else if !analysis.sensitive_hits.is_empty() {
+            // Helpful privacy notice without marking as a misclick
+            analysis.should_flag = false;
+            analysis.check_warning = format!(
+                "Privacytip: op deze foto lijkt een {} zichtbaar. Gebruik 'Vervaag' als je dit wilt afschermen.",
+                analysis.sensitive_hits.join(" en ")
+            );
+        }
+
+        prev_thumb = Some((thumb, img_w, img_h));
+        prev_img = Some(shot);
+        results.push(analysis);
+    }
+
+    results
+}
+
+#[cfg(windows)]
+fn analyze_with_windows_ocr(
+    engine: &windows::Media::Ocr::OcrEngine,
+    shot: &RgbaImage,
+    step: &Step,
+    analysis: &mut ScreenshotAnalysis,
+) {
+    let (img_w, img_h) = shot.dimensions();
+
+    // --- Pass A: 2x upscaled Focus OCR around click_pos / element_rect ---
+    let (focus_cx, focus_cy) = if step.kind == StepKind::TypeText {
+        if let Some(er) = step.ui_info.element_rect {
+            (er.x + (er.w * 0.25).min(0.18), er.y + er.h * 0.5)
+        } else {
+            step.click_pos.unwrap_or((0.5, 0.5))
+        }
+    } else {
+        step.click_pos.unwrap_or((0.5, 0.5))
+    };
+
+    let cx_px = (focus_cx * img_w as f32).round() as i32;
+    let cy_px = (focus_cy * img_h as f32).round() as i32;
+
+    let crop_w = if step.kind == StepKind::TypeText {
+        760i32.min(img_w as i32)
+    } else {
+        560i32.min(img_w as i32)
+    };
+    let crop_h = 280i32.min(img_h as i32);
+    let x0 = (cx_px - crop_w / 2).clamp(0, (img_w as i32 - crop_w).max(0)) as u32;
+    let y0 = (cy_px - crop_h / 2).clamp(0, (img_h as i32 - crop_h).max(0)) as u32;
+    let cw = crop_w as u32;
+    let ch = crop_h as u32;
+
+    let cropped = imageops::crop_imm(shot, x0, y0, cw, ch).to_image();
+    let scale = 2u32;
+    let up = imageops::resize(
+        &cropped,
+        cw * scale,
+        ch * scale,
+        imageops::FilterType::CatmullRom,
+    );
+
+    let mut focus_text_all = String::new();
+    if let Ok(focus_groups) = run_ocr_groups(engine, &up) {
+        analysis.ocr_available = true;
+        for g in &focus_groups {
+            focus_text_all.push_str(&g.text);
+            focus_text_all.push(' ');
+        }
+
+        let pt_x = (cx_px as f32 - x0 as f32) * scale as f32;
+        let pt_y = (cy_px as f32 - y0 as f32) * scale as f32;
+
+        if step.kind == StepKind::TypeText {
+            let typed_exclude = step.typed_text.as_deref();
+            // Look for form label directly ABOVE or directly LEFT of the input box
+            let box_rect_up = step.ui_info.element_rect.map(|er| {
+                (
+                    (er.x * img_w as f32 - x0 as f32) * scale as f32,
+                    (er.y * img_h as f32 - y0 as f32) * scale as f32,
+                    ((er.x + er.w) * img_w as f32 - x0 as f32) * scale as f32,
+                    ((er.y + er.h) * img_h as f32 - y0 as f32) * scale as f32,
+                )
+            });
+            analysis.input_field_label = find_input_field_label(
+                &focus_groups,
+                pt_x,
+                pt_y,
+                box_rect_up,
+                scale as f32,
+                typed_exclude,
+            );
+        } else if matches!(
+            step.kind,
+            StepKind::LeftClick | StepKind::RightClick | StepKind::DoubleClick
+        ) {
+            if let Some((best, exact)) = find_best_group_near_point(
+                &focus_groups,
+                pt_x,
+                pt_y,
+                scale as f32,
+                110.0 * scale as f32,
+                None,
+            ) {
+                if !is_chrome_noise(&best.text) {
+                    analysis.clicked_label = Some(best.text);
+                    analysis.clicked_label_exact = exact;
+                }
+            }
+        }
+    }
+
+    // --- Pass B: Full-screen OCR (clamped <= 1600px wide for speed) ---
+    let max_dim = 1600u32;
+    let (full_img, full_w, full_h) = if img_w > max_dim || img_h > max_dim {
+        let ratio = (max_dim as f32 / img_w.max(img_h) as f32).min(1.0);
+        let nw = ((img_w as f32 * ratio).round() as u32).max(16);
+        let nh = ((img_h as f32 * ratio).round() as u32).max(16);
+        (
+            imageops::resize(shot, nw, nh, imageops::FilterType::Triangle),
+            nw as f32,
+            nh as f32,
+        )
+    } else {
+        (shot.clone(), img_w as f32, img_h as f32)
+    };
+
+    let mut full_text_all = String::new();
+    if let Ok(full_groups) = run_ocr_groups(engine, &full_img) {
+        analysis.ocr_available = true;
+        for g in &full_groups {
+            full_text_all.push_str(&g.text);
+            full_text_all.push(' ');
+        }
+
+        // Screen headings: prominent text in the top 34% of the screen or large font headings
+        let mut heading_cands: Vec<(f32, &OcrGroup)> = full_groups
+            .iter()
+            .filter(|g| {
+                let ny = g.center_y() / full_h;
+                let char_len = g.text.chars().count();
+                ny <= 0.42
+                    && char_len >= 3
+                    && char_len <= 64
+                    && !is_chrome_noise(&g.text)
+            })
+            .map(|g| {
+                let ny = g.center_y() / full_h;
+                let score = g.height() * 1.8 - ny * 45.0;
+                (score, g)
+            })
+            .collect();
+        heading_cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        for (_, g) in heading_cands {
+            if analysis.screen_headings.len() >= 3 {
+                break;
+            }
+            if !analysis
+                .screen_headings
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&g.text))
+            {
+                analysis.screen_headings.push(g.text.clone());
+            }
+        }
+
+        // Context snippets: clean visible UI labels close to the action Y band
+        let action_ny = focus_cy;
+        let mut ctx_cands: Vec<(f32, &OcrGroup)> = full_groups
+            .iter()
+            .filter(|g| {
+                let ny = g.center_y() / full_h;
+                let char_len = g.text.chars().count();
+                (ny - action_ny).abs() <= 0.28
+                    && char_len >= 3
+                    && char_len <= 52
+                    && !is_chrome_noise(&g.text)
+                    && !analysis
+                        .screen_headings
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(&g.text))
+                    && analysis
+                        .clicked_label
+                        .as_deref()
+                        .map_or(true, |cl| !cl.eq_ignore_ascii_case(&g.text))
+            })
+            .map(|g| {
+                let dx = (g.center_x() / full_w) - focus_cx;
+                let dy = (g.center_y() / full_h) - action_ny;
+                let dist = (dx * dx + dy * dy).sqrt();
+                (dist, g)
+            })
+            .collect();
+        ctx_cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        for (_, g) in ctx_cands {
+            if analysis.context_snippets.len() >= 5 {
+                break;
+            }
+            if !analysis
+                .context_snippets
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&g.text))
+            {
+                analysis.context_snippets.push(g.text.clone());
+            }
+        }
+
+        // Privacy scan on unblurred OCR groups (IBAN & e-mail)
+        for g in &full_groups {
+            let nr = NormRect::new(
+                g.min_x / full_w,
+                g.min_y / full_h,
+                (g.max_x - g.min_x) / full_w,
+                (g.max_y - g.min_y) / full_h,
+            );
+            if is_covered_by_blur(&nr, &step.blur_rects) {
+                continue;
+            }
+            if contains_iban(&g.text) && !analysis.sensitive_hits.iter().any(|h| h == "IBAN-nummer")
+            {
+                analysis.sensitive_hits.push("IBAN-nummer".to_string());
+            }
+            if contains_personal_email(&g.text)
+                && !analysis.sensitive_hits.iter().any(|h| h == "e-mailadres")
+            {
+                analysis.sensitive_hits.push("e-mailadres".to_string());
+            }
+        }
+    }
+
+    // --- Typed text visibility check ---
+    if step.kind == StepKind::TypeText && !step.mask_typed_text && !step.ui_info.is_password {
+        if let Some(typed) = step.typed_text.as_deref().map(str::trim).filter(|t| t.chars().count() >= 3) {
+            if analysis.ocr_available {
+                let combined_ocr = format!("{focus_text_all} {full_text_all}");
+                let visible = ocr_contains_typed_text(&combined_ocr, typed);
+                analysis.typed_text_visible = Some(visible);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn create_ocr_engine() -> Result<windows::Media::Ocr::OcrEngine, String> {
+    use windows::core::HSTRING;
+    use windows::Globalization::Language;
+    use windows::Media::Ocr::OcrEngine;
+
+    OcrEngine::TryCreateFromUserProfileLanguages()
+        .or_else(|_| {
+            let lang = Language::CreateLanguage(&HSTRING::from("nl-NL"))?;
+            OcrEngine::TryCreateFromLanguage(&lang)
+        })
+        .or_else(|_| {
+            let lang = Language::CreateLanguage(&HSTRING::from("en-US"))?;
+            OcrEngine::TryCreateFromLanguage(&lang)
+        })
+        .or_else(|_| {
+            let langs = OcrEngine::AvailableRecognizerLanguages()?;
+            let first = langs.GetAt(0)?;
+            OcrEngine::TryCreateFromLanguage(&first)
+        })
+        .map_err(|_| {
+            "Tekstherkenning is niet beschikbaar op deze Windows-installatie. Controleer of het Nederlandse of Engelse taalpakket in Windows is geïnstalleerd."
+                .to_string()
+        })
+}
+
+#[cfg(windows)]
+fn run_ocr_groups(
+    engine: &windows::Media::Ocr::OcrEngine,
+    img: &RgbaImage,
+) -> Result<Vec<OcrGroup>, String> {
+    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+    use windows::Security::Cryptography::CryptographicBuffer;
+
+    let (w, h) = img.dimensions();
+    let mut bgra = img.as_raw().clone();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+
+    let buffer = CryptographicBuffer::CreateFromByteArray(&bgra)
+        .map_err(|_| "Kon de afbeelding niet klaarmaken voor tekstherkenning.".to_string())?;
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+        &buffer,
+        BitmapPixelFormat::Bgra8,
+        w as i32,
+        h as i32,
+    )
+    .map_err(|_| "Kon de afbeelding niet klaarmaken voor tekstherkenning.".to_string())?;
+
+    let ocr_res = engine
+        .RecognizeAsync(&bitmap)
+        .map_err(|_| "Tekstherkenning starten is niet gelukt.".to_string())?
+        .get()
+        .map_err(|_| "Tekstherkenning is niet gelukt.".to_string())?;
+
+    let mut out = Vec::new();
+    if let Ok(lines) = ocr_res.Lines() {
+        let line_count = lines.Size().unwrap_or(0);
+        for li in 0..line_count {
+            let Ok(line) = lines.GetAt(li) else { continue };
+            let Ok(words) = line.Words() else { continue };
+            let word_count = words.Size().unwrap_or(0);
+            if word_count == 0 {
+                continue;
+            }
+
+            let mut word_items: Vec<(String, f32, f32, f32, f32)> = Vec::new();
+            for wi in 0..word_count {
+                let Ok(w) = words.GetAt(wi) else { continue };
+                let txt = w.Text().map(|t| t.to_string()).unwrap_or_default();
+                let Ok(r) = w.BoundingRect() else { continue };
+                if !txt.trim().is_empty() && r.Width > 0.0 && r.Height > 0.0 {
+                    word_items.push((txt, r.X, r.Y, r.X + r.Width, r.Y + r.Height));
+                }
+            }
+            if word_items.is_empty() {
+                continue;
+            }
+
+            let mut groups: Vec<Vec<(String, f32, f32, f32, f32)>> = Vec::new();
+            for item in word_items {
+                if let Some(last_group) = groups.last_mut() {
+                    let prev = last_group.last().unwrap();
+                    let gap = item.1 - prev.3;
+                    let avg_h = ((prev.4 - prev.2) + (item.4 - item.2)) * 0.5;
+                    if gap >= -avg_h * 0.5 && gap <= avg_h * 2.2 {
+                        last_group.push(item);
+                        continue;
+                    }
+                }
+                groups.push(vec![item]);
+            }
+
+            for grp in groups {
+                let text = grp
+                    .iter()
+                    .map(|g| g.0.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let cleaned = clean_ocr_label(&text);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let min_x = grp.iter().map(|g| g.1).fold(f32::INFINITY, f32::min);
+                let min_y = grp.iter().map(|g| g.2).fold(f32::INFINITY, f32::min);
+                let max_x = grp.iter().map(|g| g.3).fold(f32::NEG_INFINITY, f32::max);
+                let max_y = grp.iter().map(|g| g.4).fold(f32::NEG_INFINITY, f32::max);
+                out.push(OcrGroup {
+                    text: cleaned,
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                });
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn find_best_group_near_point(
+    groups: &[OcrGroup],
+    px: f32,
+    py: f32,
+    scale: f32,
+    max_dist: f32,
+    exclude_text: Option<&str>,
+) -> Option<(OcrGroup, bool)> {
+    let exclude_low = exclude_text.map(|s| normalize_alnum(s));
+    let mut best: Option<(OcrGroup, bool, f32)> = None;
+
+    for g in groups {
+        if let Some(ref ex) = exclude_low {
+            let gn = normalize_alnum(&g.text);
+            if !ex.is_empty() && (gn == *ex || gn.contains(ex.as_str())) {
+                continue;
+            }
+        }
+        let pad_x = 18.0 * scale;
+        let pad_y = 10.0 * scale;
+        let contains = px >= (g.min_x - pad_x)
+            && px <= (g.max_x + pad_x)
+            && py >= (g.min_y - pad_y)
+            && py <= (g.max_y + pad_y);
+
+        let dx = if px < g.min_x {
+            g.min_x - px
+        } else if px > g.max_x {
+            px - g.max_x
+        } else {
+            0.0
+        };
+        let dy = if py < g.min_y {
+            g.min_y - py
+        } else if py > g.max_y {
+            py - g.max_y
+        } else {
+            0.0
+        };
+        let dist = (dx * dx + (dy * 1.45) * (dy * 1.45)).sqrt();
+        if !contains && dist > max_dist {
+            continue;
+        }
+
+        let is_better = match &best {
+            None => true,
+            Some((_, prev_contains, prev_dist)) => {
+                if contains && !*prev_contains {
+                    true
+                } else if !contains && *prev_contains {
+                    false
+                } else {
+                    dist < *prev_dist
+                }
+            }
+        };
+        if is_better {
+            best = Some((g.clone(), contains, dist));
+        }
+    }
+
+    best.map(|(g, exact, _)| (g, exact))
+}
+
+/// Looks for a form field label directly ABOVE or directly TO THE LEFT of a TypeText input box.
+#[cfg(windows)]
+fn find_input_field_label(
+    groups: &[OcrGroup],
+    pt_x: f32,
+    pt_y: f32,
+    box_rect: Option<(f32, f32, f32, f32)>,
+    scale: f32,
+    typed_text: Option<&str>,
+) -> Option<String> {
+    let typed_norm = typed_text.map(normalize_alnum).unwrap_or_default();
+    let (bx0, by0, bx1, by1) = box_rect.unwrap_or((
+        pt_x - 80.0 * scale,
+        pt_y - 16.0 * scale,
+        pt_x + 180.0 * scale,
+        pt_y + 16.0 * scale,
+    ));
+
+    let mut best: Option<(String, f32)> = None;
+    for g in groups {
+        if g.text.chars().count() < 2 || g.text.chars().count() > 38 || is_chrome_noise(&g.text) {
+            continue;
+        }
+        let gn = normalize_alnum(&g.text);
+        if !typed_norm.is_empty()
+            && (gn == typed_norm || gn.contains(&typed_norm) || typed_norm.contains(&gn))
+        {
+            continue;
+        }
+
+        // Case 1: Directly ABOVE the input box (classic stacked form label: "Klantnaam *" -> "Klantnaam")
+        let dy_above = by0 - g.max_y;
+        let x_aligned_above = g.min_x >= (bx0 - 40.0 * scale) && g.min_x <= (bx1.min(bx0 + 260.0 * scale));
+        if dy_above >= -4.0 * scale && dy_above <= 58.0 * scale && x_aligned_above {
+            let score = dy_above.abs() + (g.min_x - bx0).abs() * 0.35;
+            if best.as_ref().map_or(true, |b| score < b.1) {
+                let cleaned = g.text.trim_end_matches([':', '*', '•', ' ']).trim().to_string();
+                best = Some((cleaned, score));
+            }
+            continue;
+        }
+
+        // Case 2: Directly to the LEFT of the input box (inline form label: "Klantnaam: [____]")
+        let dx_left = bx0 - g.max_x;
+        let y_aligned = (g.center_y() - (by0 + by1) * 0.5).abs() <= 24.0 * scale;
+        if dx_left >= -6.0 * scale && dx_left <= 140.0 * scale && y_aligned {
+            let score = dx_left.abs() * 0.8 + 8.0 * scale;
+            if best.as_ref().map_or(true, |b| score < b.1) {
+                let cleaned = g.text.trim_end_matches([':', '*', '•', ' ']).trim().to_string();
+                best = Some((cleaned, score));
+            }
+        }
+    }
+
+    best.map(|(s, _)| s).filter(|s| !s.is_empty())
+}
+
+fn compute_thumbnail_rgb(img: &RgbaImage, tw: u32, th: u32) -> Vec<u8> {
+    let small = imageops::resize(img, tw, th, imageops::FilterType::Triangle);
+    let mut rgb = Vec::with_capacity((tw * th * 3) as usize);
+    for px in small.pixels() {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    rgb
+}
+
+fn compute_luma_stddev(rgb: &[u8]) -> f32 {
+    let n = (rgb.len() / 3).max(1) as f32;
+    let mut sum = 0.0f32;
+    let mut sum_sq = 0.0f32;
+    for px in rgb.chunks_exact(3) {
+        let luma = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+        sum += luma;
+        sum_sq += luma * luma;
+    }
+    let mean = sum / n;
+    let var = (sum_sq / n - mean * mean).max(0.0);
+    var.sqrt()
+}
+
+fn compare_thumbnails(a: &[u8], b: &[u8]) -> (f32, f32) {
+    let px_count = (a.len().min(b.len()) / 3).max(1);
+    let mut diff_sum = 0.0f32;
+    let mut changed = 0usize;
+    for i in 0..px_count {
+        let base = i * 3;
+        let dr = (a[base] as i32 - b[base] as i32).abs();
+        let dg = (a[base + 1] as i32 - b[base + 1] as i32).abs();
+        let db = (a[base + 2] as i32 - b[base + 2] as i32).abs();
+        diff_sum += (dr + dg + db) as f32 / 3.0;
+        if dr.max(dg).max(db) > 16 {
+            changed += 1;
+        }
+    }
+    (diff_sum / px_count as f32, changed as f32 / px_count as f32)
+}
+
+fn local_patch_diff(a: &RgbaImage, b: &RgbaImage, cx_norm: f32, cy_norm: f32, radius: i32) -> f32 {
+    let (w, h) = a.dimensions();
+    if b.dimensions() != (w, h) || w == 0 || h == 0 {
+        return 255.0;
+    }
+    let cx = (cx_norm * w as f32).round() as i32;
+    let cy = (cy_norm * h as f32).round() as i32;
+    let x0 = (cx - radius).clamp(0, w as i32 - 1) as u32;
+    let x1 = (cx + radius).clamp(0, w as i32 - 1) as u32;
+    let y0 = (cy - radius).clamp(0, h as i32 - 1) as u32;
+    let y1 = (cy + radius).clamp(0, h as i32 - 1) as u32;
+
+    let mut sum = 0.0f32;
+    let mut cnt = 0u32;
+    for y in (y0..=y1).step_by(2) {
+        for x in (x0..=x1).step_by(2) {
+            let pa = a.get_pixel(x, y);
+            let pb = b.get_pixel(x, y);
+            let d = ((pa[0] as i32 - pb[0] as i32).abs()
+                + (pa[1] as i32 - pb[1] as i32).abs()
+                + (pa[2] as i32 - pb[2] as i32).abs()) as f32
+                / 3.0;
+            sum += d;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 { 0.0 } else { sum / cnt as f32 }
+}
+
+fn local_edge_energy(img: &RgbaImage, cx_norm: f32, cy_norm: f32, radius: i32) -> f32 {
+    let (w, h) = img.dimensions();
+    if w < 4 || h < 4 {
+        return 10.0;
+    }
+    let cx = (cx_norm * w as f32).round() as i32;
+    let cy = (cy_norm * h as f32).round() as i32;
+    let x0 = (cx - radius).clamp(1, w as i32 - 2) as u32;
+    let x1 = (cx + radius).clamp(1, w as i32 - 2) as u32;
+    let y0 = (cy - radius).clamp(1, h as i32 - 2) as u32;
+    let y1 = (cy + radius).clamp(1, h as i32 - 2) as u32;
+
+    let mut sum = 0.0f32;
+    let mut cnt = 0u32;
+    for y in (y0..=y1).step_by(2) {
+        for x in (x0..=x1).step_by(2) {
+            let p = img.get_pixel(x, y);
+            let px = img.get_pixel(x - 1, y);
+            let py = img.get_pixel(x, y - 1);
+            let gx = ((p[0] as i32 - px[0] as i32).abs()
+                + (p[1] as i32 - px[1] as i32).abs()
+                + (p[2] as i32 - px[2] as i32).abs()) as f32
+                / 3.0;
+            let gy = ((p[0] as i32 - py[0] as i32).abs()
+                + (p[1] as i32 - py[1] as i32).abs()
+                + (p[2] as i32 - py[2] as i32).abs()) as f32
+                / 3.0;
+            sum += gx + gy;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 { 0.0 } else { sum / cnt as f32 }
+}
+
+fn is_rapid_duplicate_click(prev: &Step, step: &Step) -> bool {
+    if prev.kind == step.kind && prev.kind == StepKind::LeftClick {
+        if let (Some((ax, ay)), Some((bx, by))) = (prev.click_pos, step.click_pos) {
+            let dist = ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
+            let dt = (step.timestamp - prev.timestamp).num_milliseconds().abs();
+            return dist < 0.015 && dt < 2000;
+        }
+    }
+    false
+}
+
+fn normalize_alnum(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn ocr_contains_typed_text(ocr_text: &str, typed: &str) -> bool {
+    let ocr_norm = normalize_alnum(ocr_text);
+    let typed_norm = normalize_alnum(typed);
+    if typed_norm.len() < 3 {
+        return true;
+    }
+    if ocr_norm.contains(&typed_norm) {
+        return true;
+    }
+    // Tolerate OCR slightly clipping a long URL or sentence: check first 6-char core or matching tokens
+    if typed_norm.len() >= 6 && ocr_norm.contains(&typed_norm[..6]) {
+        return true;
+    }
+    let words: Vec<String> = typed
+        .split(|c: char| !c.is_alphanumeric())
+        .map(normalize_alnum)
+        .filter(|w| w.len() >= 3)
+        .collect();
+    if !words.is_empty() {
+        let matched = words.iter().filter(|w| ocr_norm.contains(w.as_str())).count();
+        if matched * 2 >= words.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_covered_by_blur(rect: &NormRect, blurs: &[NormRect]) -> bool {
+    let area = (rect.w * rect.h).max(1e-6);
+    for b in blurs {
+        let ix0 = rect.x.max(b.x);
+        let iy0 = rect.y.max(b.y);
+        let ix1 = (rect.x + rect.w).min(b.x + b.w);
+        let iy1 = (rect.y + rect.h).min(b.y + b.h);
+        if ix1 > ix0 && iy1 > iy0 {
+            let inter = (ix1 - ix0) * (iy1 - iy0);
+            if inter / area >= 0.35 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_iban(text: &str) -> bool {
+    // Detect NL/BE/DE/FR/ES/IT/LU/GB/AT/CH IBAN patterns with or without spaces
+    let compact: String = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let bytes = compact.as_bytes();
+    if bytes.len() < 15 {
+        return false;
+    }
+    const PREFIXES: &[&[u8; 2]] = &[
+        b"NL", b"BE", b"DE", b"FR", b"ES", b"IT", b"LU", b"GB", b"AT", b"CH",
+    ];
+    for i in 0..=bytes.len().saturating_sub(15) {
+        let p = [bytes[i], bytes[i + 1]];
+        if PREFIXES.iter().any(|&&cc| cc == p)
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 3].is_ascii_digit()
+        {
+            let tail_end = (i + 18).min(bytes.len());
+            let digits = bytes[i + 4..tail_end]
+                .iter()
+                .filter(|b| b.is_ascii_digit())
+                .count();
+            if digits >= 7 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_personal_email(text: &str) -> bool {
+    for tok in text.split_whitespace() {
+        let t = tok.trim_matches(|c: char| {
+            matches!(c, ',' | '.' | ';' | ':' | '(' | ')' | '<' | '>' | '"' | '\'')
+        });
+        let Some((local, domain)) = t.split_once('@') else {
+            continue;
+        };
+        if local.len() < 2 || domain.len() < 4 || !domain.contains('.') {
+            continue;
+        }
+        let low = t.to_lowercase();
+        if low.starts_with("voorbeeld@")
+            || low.starts_with("naam@")
+            || low.starts_with("jouw@")
+            || low.ends_with("@example.com")
+            || low.ends_with("@voorbeeld.nl")
+            || low.ends_with("@test.nl")
+        {
+            continue;
+        }
+        if let Some(tld) = domain.rsplit('.').next() {
+            if (2..=6).contains(&tld.len()) && tld.chars().all(|c| c.is_ascii_alphabetic()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_chrome_noise(s: &str) -> bool {
+    let t = s.trim();
+    if t.chars().count() < 2 {
+        return true;
+    }
+    // Filter pure digits/times/dates like "14:48", "01-12-2026", "100%"
+    let alpha_count = t.chars().filter(|c| c.is_alphabetic()).count();
+    if alpha_count < 2 {
+        return true;
+    }
+    let low = t.to_lowercase();
+    low.starts_with("http://")
+        || low.starts_with("https://")
+        || low == "new tab"
+        || low == "nieuw tabblad"
+        || low == "x"
+        || low == "close"
+        || low == "sluiten"
+        || low == "minimaliseren"
+        || low == "maximaliseren"
 }
 
 fn clean_ocr_label(raw: &str) -> String {
@@ -329,11 +1205,10 @@ mod tests {
             blur_rects: vec![],
             duration_secs: 4.0,
             flagged_misclick: false,
+            check_note: String::new(),
         };
         let _ = BrandingConfig::default();
 
-        // On desktop Windows with a language pack installed, OCR reads "Opslaan".
-        // On minimal headless CI servers without OCR packs, tolerate graceful unavailable error.
         match recognize_clicked_button_local(&img, &step) {
             Ok(res) => {
                 assert!(
@@ -350,5 +1225,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn screenshot_checker_detects_duplicates_empty_clicks_and_privacy_iban() {
+        let tmp = std::env::temp_dir().join("guideslide-test-ocr-check");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let fonts = FontSet::load();
+        let w = 960u32;
+        let h = 540u32;
+
+        // Shot 1: Header + Button "Opslaan" + unblurred IBAN
+        let mut img1 = RgbaImage::from_pixel(w, h, Rgba([248, 249, 250, 255]));
+        draw_filled_rect(&mut img1, 0, 0, w as i32, 64, Rgba([15, 23, 42, 255]));
+        draw_text_rgba(&mut img1, &fonts, true, 26.0, 28, 18, "FactuurPortaal Overzicht", Rgba([255, 255, 255, 255]));
+        draw_filled_rect(&mut img1, 320, 210, 200, 52, Rgba([37, 99, 235, 255]));
+        draw_text_rgba(&mut img1, &fonts, true, 24.0, 368, 224, "Opslaan", Rgba([255, 255, 255, 255]));
+        draw_text_rgba(&mut img1, &fonts, false, 20.0, 40, 450, "IBAN: NL91 ABNA 0417 1643 00", Rgba([30, 41, 59, 255]));
+        img1.save(tmp.join("screenshots/s1.png")).unwrap();
+        // Shot 2: exact duplicate of Shot 1
+        img1.save(tmp.join("screenshots/s2.png")).unwrap();
+        // Shot 3: different screen, click on huge blank white space
+        let mut img3 = RgbaImage::from_pixel(w, h, Rgba([255, 255, 255, 255]));
+        draw_filled_rect(&mut img3, 0, 0, w as i32, 64, Rgba([5, 150, 105, 255]));
+        draw_text_rgba(&mut img3, &fonts, true, 26.0, 28, 18, "Bevestiging", Rgba([255, 255, 255, 255]));
+        img3.save(tmp.join("screenshots/s3.png")).unwrap();
+
+        let mut proj = Project::new("Test", BrandingConfig::default());
+        let make_step = |file: &str, cx: f32, cy: f32| Step {
+            id: file.to_string(),
+            kind: StepKind::LeftClick,
+            title: "Klik op het gemarkeerde punt".to_string(),
+            description: String::new(),
+            tip: String::new(),
+            timestamp: Local::now(),
+            screenshot_file: Some(file.to_string()),
+            image_width: w,
+            image_height: h,
+            click_pos: Some((cx, cy)),
+            ui_info: UiElementInfo::default(),
+            typed_text: None,
+            mask_typed_text: false,
+            crop_mode: CropMode::SmartZoom,
+            zoom_level: 1.5,
+            show_click_indicator: true,
+            show_element_highlight: false,
+            blur_rects: vec![],
+            duration_secs: 4.0,
+            flagged_misclick: false,
+            check_note: String::new(),
+        };
+        proj.steps = vec![
+            make_step("screenshots/s1.png", 420.0 / w as f32, 236.0 / h as f32),
+            make_step("screenshots/s2.png", 420.0 / w as f32, 236.0 / h as f32),
+            make_step("screenshots/s3.png", 0.5, 0.72),
+        ];
+
+        let analyses = analyze_project_screenshots(&proj, &tmp, |_, _| {});
+        assert_eq!(analyses.len(), 3);
+        assert!(analyses[0].photo_checked);
+        assert!(analyses[1].same_as_previous_screen, "Shot 2 must be flagged as identical screen");
+        assert!(analyses[1].should_flag);
+        assert!(analyses[2].click_on_empty_space, "Shot 3 click on blank white area must be flagged");
+        assert!(analyses[2].should_flag);
+        if analyses[0].ocr_available {
+            assert!(
+                analyses[0]
+                    .clicked_label
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains("opslaan"),
+                "Expected OCR clicked_label 'Opslaan', got {:?}",
+                analyses[0].clicked_label
+            );
+            assert!(
+                analyses[0].sensitive_hits.iter().any(|h| h.contains("IBAN")),
+                "Expected unblurred IBAN privacy hit, got {:?}",
+                analyses[0].sensitive_hits
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cleans_noisy_uia_and_detects_iban_email() {
+        assert!(is_weak_or_noisy_ui_label("Page 2 content"));
+        assert!(is_weak_or_noisy_ui_label("Hyves Hyves hyves.nl"));
+        assert_eq!(clean_ui_label("Hyves Hyves hyves.nl"), "Hyves");
+        assert!(contains_iban("Rekening NL91 ABNA 0417 1643 00 t.n.v."));
+        assert!(contains_personal_email("Contact: jan.jansen@bedrijf.nl."));
+        assert!(!contains_personal_email("Vul in: voorbeeld@bedrijf.nl"));
     }
 }

@@ -390,6 +390,7 @@ fn run_capture_worker(
                 blur_rects,
                 duration_secs: config.default_step_duration,
                 flagged_misclick: false,
+                check_note: String::new(),
             };
             let _ = event_tx.send(RecorderEvent::NewStep(step));
         }
@@ -505,6 +506,7 @@ fn run_capture_worker(
                         blur_rects: Vec::new(),
                         duration_secs: config.default_step_duration,
                         flagged_misclick: false,
+                        check_note: String::new(),
                     };
                     let _ = event_tx.send(RecorderEvent::NewStep(step));
                 }
@@ -650,6 +652,7 @@ fn run_capture_worker(
                     blur_rects,
                     duration_secs: config.default_step_duration,
                     flagged_misclick: false,
+                    check_note: String::new(),
                 };
 
                 last_click = Some(LastClickState {

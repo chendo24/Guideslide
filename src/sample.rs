@@ -56,6 +56,7 @@ pub fn create_demo_project(project_dir: &Path, branding: BrandingConfig) -> Resu
         blur_rects: vec![],
         duration_secs: 4.0,
         flagged_misclick: false,
+        check_note: String::new(),
     };
     // Demo privacy blur over sensitive IBAN in sidebar
     if let Some(iban_blur) = NormRect::from_pixels(310, 425, 240, 28, w, h) {
@@ -97,6 +98,7 @@ pub fn create_demo_project(project_dir: &Path, branding: BrandingConfig) -> Resu
         blur_rects: vec![],
         duration_secs: 4.5,
         flagged_misclick: false,
+        check_note: String::new(),
     };
 
     // Step 3: Check "BTW 21% automatisch berekenen"
@@ -134,6 +136,7 @@ pub fn create_demo_project(project_dir: &Path, branding: BrandingConfig) -> Resu
         blur_rects: vec![],
         duration_secs: 4.0,
         flagged_misclick: false,
+        check_note: String::new(),
     };
 
     // Step 4: Click "Verstuur factuur"
@@ -171,6 +174,7 @@ pub fn create_demo_project(project_dir: &Path, branding: BrandingConfig) -> Resu
         blur_rects: vec![],
         duration_secs: 4.5,
         flagged_misclick: false,
+        check_note: String::new(),
     };
 
     project.steps = vec![s1, s2, s3, s4];
@@ -294,8 +298,8 @@ fn draw_mock_app(fonts: &FontSet, w: u32, h: u32, stage: u8) -> RgbaImage {
         draw_rect_outline(&mut img, 900, 312, 260, 42, 1, Rgba([203, 213, 225, 255]));
         draw_text_rgba(&mut img, fonts, true, 16.0, 916, 324, "€ 650,00", Rgba([15, 23, 42, 255]));
 
-        // Checkbox
-        let checked = stage >= 3;
+        // Checkbox (Stage 3 clicks the unchecked box; Stage 4 shows it checked with updated total!)
+        let checked = stage >= 4;
         draw_filled_rect(
             &mut img,
             336,

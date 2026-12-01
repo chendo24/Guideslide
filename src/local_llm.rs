@@ -439,8 +439,9 @@ pub fn run_inprocess_qwen_chat_streaming(
 
     let mut logits = logits.ok_or_else(|| "Lege invoer voor de schrijfhulp.".to_string())?;
     let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens.min(256));
-    let repeat_window = 48usize;
-    let repeat_penalty = 1.08f32;
+    // Gentle anti-loop penalty only (too high >1.08 suppresses valid repeated Dutch nouns like 'factuur'!)
+    let repeat_window = 20usize;
+    let repeat_penalty = 1.03f32;
 
     for step_idx in 0..max_new_tokens {
         if is_cancelled() {
