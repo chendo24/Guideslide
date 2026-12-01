@@ -59,11 +59,13 @@ struct SharedState {
     encoded_shot_cache: HashMap<String, (Vec<u8>, &'static str)>,
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
+    last_undo_coalesce: Option<(String, std::time::Instant)>,
     latest_update: Option<UpdateCheckResult>,
 }
 
 impl SharedState {
     fn record_undo(&mut self) {
+        self.last_undo_coalesce = None;
         self.undo_stack.push(self.project.clone());
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
@@ -71,9 +73,28 @@ impl SharedState {
         self.redo_stack.clear();
     }
 
+    /// Coalesces rapid typing saves on the same field/step within 2s into a single clean undo entry.
+    fn record_undo_coalesced(&mut self, tag: &str) {
+        let now = std::time::Instant::now();
+        if let Some((ref prev_tag, prev_time)) = self.last_undo_coalesce {
+            if prev_tag == tag && now.duration_since(prev_time) < std::time::Duration::from_secs(2) {
+                self.last_undo_coalesce = Some((tag.to_string(), now));
+                self.redo_stack.clear();
+                return;
+            }
+        }
+        self.undo_stack.push(self.project.clone());
+        if self.undo_stack.len() > MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.last_undo_coalesce = Some((tag.to_string(), now));
+    }
+
     fn clear_history(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.last_undo_coalesce = None;
     }
 
     fn clear_caches_and_history(&mut self) {
@@ -83,6 +104,7 @@ impl SharedState {
     }
 
     fn undo(&mut self) -> bool {
+        self.last_undo_coalesce = None;
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(self.project.clone());
             self.project = prev;
@@ -93,6 +115,7 @@ impl SharedState {
     }
 
     fn redo(&mut self) -> bool {
+        self.last_undo_coalesce = None;
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(self.project.clone());
             self.project = next;
@@ -186,6 +209,7 @@ pub fn run_app() -> Result<(), String> {
         encoded_shot_cache: HashMap::new(),
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
+        last_undo_coalesce: None,
         latest_update: None,
     }));
 
@@ -313,6 +337,7 @@ pub fn run_app() -> Result<(), String> {
                             let prev_snapshot = st.project.clone();
                             let stats = apply_ai_polish(&mut st.project, &res);
                             if stats.anything_changed() {
+                                st.last_undo_coalesce = None;
                                 st.undo_stack.push(prev_snapshot);
                                 if st.undo_stack.len() > MAX_UNDO_HISTORY {
                                     st.undo_stack.remove(0);
@@ -897,7 +922,31 @@ fn handle_ipc(
         }
         "update_project_meta" => {
             if let Ok(mut st) = shared.lock() {
-                st.record_undo();
+                let mut changed = false;
+                if let Some(t) = msg.payload["title"].as_str() {
+                    if st.project.title != t {
+                        changed = true;
+                    }
+                }
+                if let Some(s) = msg.payload["subtitle"].as_str() {
+                    if st.project.subtitle != s {
+                        changed = true;
+                    }
+                }
+                if let Some(i) = msg.payload["introduction"].as_str() {
+                    if st.project.introduction != i {
+                        changed = true;
+                    }
+                }
+                if let Some(c) = msg.payload["ai_context"].as_str() {
+                    if st.project.ai_context != c {
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return;
+                }
+                st.record_undo_coalesced("meta");
                 if let Some(t) = msg.payload["title"].as_str() {
                     st.project.title = t.to_string();
                 }
@@ -906,6 +955,9 @@ fn handle_ipc(
                 }
                 if let Some(i) = msg.payload["introduction"].as_str() {
                     st.project.introduction = i.to_string();
+                }
+                if let Some(c) = msg.payload["ai_context"].as_str() {
+                    st.project.ai_context = c.to_string();
                 }
                 let dir = st.project_dir.clone();
                 let _ = st.project.save_to_dir(&dir);
@@ -917,7 +969,19 @@ fn handle_ipc(
             let Some(step_id) = msg.payload["id"].as_str() else { return };
             let mut needs_snapshot = false;
             if let Ok(mut st) = shared.lock() {
-                st.record_undo();
+                let is_text_only = msg.payload.get("kind").is_none()
+                    && msg.payload.get("crop_mode").is_none()
+                    && msg.payload.get("zoom_level").is_none()
+                    && msg.payload.get("show_click_indicator").is_none()
+                    && msg.payload.get("click_pos").is_none()
+                    && msg.payload.get("element_rect").is_none()
+                    && msg.payload.get("blur_rects").is_none()
+                    && msg.payload.get("flagged_misclick").is_none();
+                if is_text_only {
+                    st.record_undo_coalesced(&format!("step-text:{step_id}"));
+                } else {
+                    st.record_undo();
+                }
                 if let Some(step) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
                     if let Some(v) = msg.payload["title"].as_str() {
                         step.title = v.to_string();
@@ -1523,11 +1587,19 @@ fn handle_ipc(
                 );
                 return;
             }
+            let req_ctx = msg.payload["ai_context"].as_str().map(str::to_string);
             let (proj, pdir, cfg) = {
-                let Ok(st) = shared.lock() else {
+                let Ok(mut st) = shared.lock() else {
                     AI_TASK_RUNNING.store(false, Ordering::SeqCst);
                     return;
                 };
+                if let Some(ctx) = req_ctx {
+                    if st.project.ai_context != ctx {
+                        st.project.ai_context = ctx;
+                        let dir = st.project_dir.clone();
+                        let _ = st.project.save_to_dir(&dir);
+                    }
+                }
                 (
                     st.project.clone(),
                     st.project_dir.clone(),
@@ -2640,6 +2712,7 @@ mod tests {
             encoded_shot_cache: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            last_undo_coalesce: None,
             latest_update: None,
         };
 

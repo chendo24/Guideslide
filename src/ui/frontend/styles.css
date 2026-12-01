@@ -1611,6 +1611,54 @@ body.recording-mode { background: var(--bg-surface); }
 }
 .pop-status-pill.ready { background: var(--emerald-soft); color: var(--emerald); }
 
+/* Auto-sizing context box inside Schrijfhulp popover (fixed width: 100% + min/max-block-size) */
+.pop-context-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 4px 9px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.pop-context-label {
+  font-size: 11.4px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+.pop-context-field {
+  width: 100%;
+  height: auto;
+  field-sizing: content;
+  min-block-size: 2.8lh;
+  max-block-size: 6lh;
+  padding: 6px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+  color: var(--ink-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  resize: none;
+  user-select: text;
+}
+.pop-context-field:focus {
+  outline: none;
+  background: var(--bg-surface);
+  border-color: var(--ink-primary);
+}
+.pop-context-field::placeholder { color: var(--ink-muted); }
+
+.ai-instr-field {
+  width: 100%;
+  height: auto;
+  field-sizing: content;
+  min-block-size: 2.5lh;
+  max-block-size: 5lh;
+  line-height: 1.45;
+  resize: none;
+}
+
 .pop-actions { display: flex; flex-direction: column; gap: 4px; }
 .pop-item {
   width: 100%; text-align: left; border: none; border-radius: 10px;

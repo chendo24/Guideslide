@@ -393,21 +393,21 @@ fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis) -> (Strin
         StepKind::LeftClick | StepKind::RightClick | StepKind::DoubleClick => {
             if let Some(ref ocr_lbl) = analysis.clicked_label {
                 let clean_ocr = local_ocr::clean_ui_label(ocr_lbl);
-                if !clean_ocr.is_empty() && clean_ocr.chars().count() <= 46 {
+                if !clean_ocr.is_empty() && clean_ocr.chars().count() <= 92 {
                     if uia_weak
                         || cleaned_uia.is_empty()
                         || (analysis.clicked_label_exact
                             && !clean_ocr.eq_ignore_ascii_case(&cleaned_uia)
                             && cleaned_uia.chars().count() > 28)
                     {
-                        return (truncate_str(&clean_ocr, 48), true);
+                        return (truncate_str(&clean_ocr, 56), true);
                     }
                 }
             }
             if uia_weak {
                 (String::new(), false)
             } else {
-                (truncate_str(&cleaned_uia, 48), false)
+                (truncate_str(&cleaned_uia, 56), false)
             }
         }
         _ => {
@@ -779,17 +779,9 @@ pub fn polish_project_with_ai_with_progress(
         .map(|(i, s)| resolve_effective_label(s, &analyses[i]))
         .collect();
 
-    let tone_nl = tone_instruction(&cfg.tone);
-    // Compact system prompt (~55 tokens, KV-cached ONCE for all steps, zero '...' placeholders!)
-    let step_sys = format!(
-        "Je bent een Nederlandse handleidingschrijver ({tone_nl}). \
-Schrijf in de gebiedende wijs, nooit met 'Je zult' of 'De gebruiker'. \
-Verzin niets en gebruik geen HTML. \
-Geef exact twee regels: eerst 'Titel:' met een korte actietitel van 3 tot 6 woorden zonder punt (niet de schermnaam), \
-daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of veldnaam."
-    );
+    let step_sys = build_step_system_prompt(project, cfg);
 
-    let mut polished_steps = Vec::with_capacity(total_steps);
+    let mut polished_steps: Vec<AiPolishedStep> = Vec::with_capacity(total_steps);
     let step_timeout = match cfg.builtin_preset {
         BuiltInModelPreset::Qwen3B => Duration::from_secs(120),
         BuiltInModelPreset::Qwen15B => Duration::from_secs(60),
@@ -821,88 +813,31 @@ daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of
             continue;
         }
 
-        let app = truncate_str(step.ui_info.app_name.trim(), 40);
+        let cur_screen = resolve_step_screen_name(step, an);
+        let next_screen = analyses
+            .get(i + 1)
+            .and_then(|na| {
+                na.screen_headings.first().cloned().or_else(|| {
+                    project
+                        .steps
+                        .get(i + 1)
+                        .and_then(|ns| resolve_step_screen_name(ns, na))
+                })
+            })
+            .filter(|nh| cur_screen.as_deref().map_or(true, |cur| !cur.eq_ignore_ascii_case(nh)));
+        let prev_title = polished_steps.last().map(|ps| ps.title.as_str());
         let typed_shown = format_typed_for_prompt(step);
 
-        let mut lines: Vec<String> = Vec::with_capacity(4);
-        let cur_screen = an
-            .screen_headings
-            .first()
-            .cloned()
-            .or_else(|| {
-                let wt = step.ui_info.window_title.trim();
-                (!wt.is_empty()).then(|| wt.to_string())
-            })
-            .map(|s| truncate_str(&s, 56));
-
-        let action_fact = match step.kind {
-            StepKind::LeftClick => {
-                if !eff_label.is_empty() {
-                    format!("Klik op '{eff_label}'")
-                } else {
-                    "Klik op de gemarkeerde plek op het scherm".to_string()
-                }
-            }
-            StepKind::RightClick => {
-                if !eff_label.is_empty() {
-                    format!("Klik met de rechtermuisknop op '{eff_label}'")
-                } else {
-                    "Klik met de rechtermuisknop op de gemarkeerde plek".to_string()
-                }
-            }
-            StepKind::DoubleClick => {
-                if !eff_label.is_empty() {
-                    format!("Dubbelklik op '{eff_label}'")
-                } else {
-                    "Dubbelklik op de gemarkeerde plek".to_string()
-                }
-            }
-            StepKind::TypeText => match (eff_label.is_empty(), typed_shown.as_deref()) {
-                (false, Some(t)) => format!("Typ '{t}' in het veld '{eff_label}'"),
-                (false, None) => format!("Vul het veld '{eff_label}' in"),
-                (true, Some(t)) => format!("Typ '{t}' in het invoerveld"),
-                (true, None) => "Vul tekst in het invoerveld in".to_string(),
-            },
-            StepKind::Shortcut => {
-                let k = typed_shown.as_deref().unwrap_or("een sneltoets");
-                format!("Druk op sneltoets {k}")
-            }
-            StepKind::ManualNote => format!("Toelichting: {}", truncate_str(step.title.trim(), 64)),
-        };
-        lines.push(format!("Actie: {action_fact}"));
-
-        match (cur_screen.as_deref(), app.is_empty()) {
-            (Some(scr), false) if !scr.eq_ignore_ascii_case(&app) => {
-                lines.push(format!("Scherm: {scr} (in {app})"));
-            }
-            (Some(scr), _) => {
-                lines.push(format!("Scherm: {scr}"));
-            }
-            (None, false) => {
-                lines.push(format!("Programma: {app}"));
-            }
-            (None, true) => {}
-        }
-
-        if let Some(next_scr) = analyses
-            .get(i + 1)
-            .and_then(|na| na.screen_headings.first())
-            .filter(|nh| cur_screen.as_deref().map_or(true, |cur| !cur.eq_ignore_ascii_case(nh)))
-        {
-            lines.push(format!(
-                "Volgend scherm: '{}'",
-                truncate_str(next_scr, 56)
-            ));
-        }
-
-        if !is_auto_generated_description(step) {
-            lines.push(format!(
-                "Extra toelichting: {}",
-                truncate_str(step.description.trim(), 140)
-            ));
-        }
-
-        let user_prompt = lines.join("\n");
+        let user_prompt = build_step_user_prompt(
+            i,
+            total_steps,
+            step,
+            eff_label,
+            an,
+            cur_screen.as_deref(),
+            prev_title,
+            next_screen.as_deref(),
+        );
 
         let outcome = match local_llm::run_inprocess_qwen_chat_streaming(
             cfg.builtin_preset,
@@ -910,7 +845,7 @@ daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of
             &step_sys,
             &user_prompt,
             "Titel:",
-            90,
+            115,
             step_timeout,
             has_complete_step_lines,
             |sub| {
@@ -950,7 +885,12 @@ daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of
         });
         let accepted_desc = ai_desc.filter(|d| {
             is_valid_dutch_output(d, 18)
-                && description_matches_action(d, eff_label, typed_shown.as_deref())
+                && description_matches_action_or_context(
+                    d,
+                    eff_label,
+                    typed_shown.as_deref(),
+                    &an.context_snippets,
+                )
         });
         if accepted_title.is_some() || accepted_desc.is_some() {
             llm_rewritten_steps += 1;
@@ -987,7 +927,7 @@ daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of
         return Err(CANCELLED_ERR.to_string());
     }
 
-    // Phase 3: Cover summary (gracefully falls back to baseline on timeout!)
+    // Phase 3: Cover summary (uses user's context & global instructions too!)
     let cover_label = "Voorblad en inleiding schrijven…".to_string();
     on_progress(0.88, cover_label.clone());
 
@@ -1003,26 +943,43 @@ daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of
         && project.title.trim() != "Nieuwe handleiding"
         && project.title.trim() != "Nieuwe opname";
 
+    let tone_nl = tone_instruction(&cfg.tone);
+    let mut cover_guidance = String::new();
+    let global_instr = cfg.custom_instructions.trim();
+    if !global_instr.is_empty() {
+        cover_guidance.push_str(&format!(
+            " Volg deze schrijfinstructie: {}.",
+            truncate_str(global_instr, 220)
+        ));
+    }
+
     let (cover_sys, cover_prefix) = if keep_existing_title {
         (
             format!(
-                "Nederlandse handleidingschrijver ({tone_nl}). Vat alleen de gegeven stappen samen zonder details te verzinnen. Geen HTML.\nOndertitel: max 6 woorden\nInleiding: één heldere zin die begint met 'In deze handleiding'."
+                "Nederlandse handleidingschrijver ({tone_nl}). Vat de gegeven stappen concreet samen zonder details te verzinnen.{cover_guidance} Geen HTML.\nOndertitel: max 7 woorden\nInleiding: 1 of 2 heldere zinnen die beginnen met 'In deze handleiding'."
             ),
             "Ondertitel:",
         )
     } else {
         (
             format!(
-                "Nederlandse handleidingschrijver ({tone_nl}). Vat alleen de gegeven stappen samen zonder details te verzinnen. Geen HTML.\nTitel: korte titel\nOndertitel: max 6 woorden\nInleiding: één heldere zin die begint met 'In deze handleiding'."
+                "Nederlandse handleidingschrijver ({tone_nl}). Vat de gegeven stappen concreet samen zonder details te verzinnen.{cover_guidance} Geen HTML.\nTitel: korte concrete titel\nOndertitel: max 7 woorden\nInleiding: 1 of 2 heldere zinnen die beginnen met 'In deze handleiding'."
             ),
             "Titel:",
         )
     };
-    let cover_user = format!(
+    let mut cover_user = format!(
         "Onderwerp: '{}'. Stappen: {}",
         truncate_str(project.title.trim(), 72),
         step_summary
     );
+    let proj_ctx = project.ai_context.trim();
+    if !proj_ctx.is_empty() {
+        cover_user.push_str(&format!(
+            "\nContext van auteur: {}",
+            truncate_str(proj_ctx, 300)
+        ));
+    }
 
     let (cov_title, cov_sub, cov_intro) = if consecutive_timeouts >= 2 {
         (None, None, None)
@@ -1085,6 +1042,193 @@ daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of
     })
 }
 
+/// Builds the KV-cached system prompt for all steps in a manual, injecting the manual's goal,
+/// user-provided steering context (`project.ai_context`), and global writing instructions.
+fn build_step_system_prompt(project: &Project, cfg: &AiConfig) -> String {
+    let tone_nl = tone_instruction(&cfg.tone);
+    let mut sys = format!(
+        "Je bent een Nederlandse handleidingschrijver ({tone_nl}). \
+Schrijf concreet, natuurlijk Nederlands in de gebiedende wijs (nooit 'Je zult', 'De gebruiker' of vage zinnen zoals 'om de actie te volgen'). \
+Gebruik de context van de handleiding en de zichtbare schermtekst om duidelijk uit te leggen wat iemand doet en waarom, maar verzin niets wat niet op het scherm staat. Herhaal nooit het woord 'schermnaam' of losse veldlabels met dubbele punten. Geen HTML. \
+Geef exact twee regels: eerst 'Titel:' met een korte concrete actietitel van 3 tot 6 woorden zonder punt (niet de schermnaam), \
+daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop-, link- of veldnaam."
+    );
+
+    let title = project.title.trim();
+    if !title.is_empty()
+        && title != "Nieuwe handleiding"
+        && title != "Nieuwe opname"
+    {
+        sys.push_str(&format!(
+            "\nOnderwerp van de handleiding: {}.",
+            truncate_str(title, 80)
+        ));
+    }
+
+    let ai_ctx = project.ai_context.trim();
+    if !ai_ctx.is_empty() {
+        sys.push_str(&format!(
+            "\nContext en doel van de auteur: {}",
+            truncate_str(ai_ctx, 320)
+        ));
+    }
+
+    let custom = cfg.custom_instructions.trim();
+    if !custom.is_empty() {
+        sys.push_str(&format!(
+            "\nVaste schrijfinstructies: {}",
+            truncate_str(custom, 260)
+        ));
+    }
+
+    sys
+}
+
+/// Cleans browser/app suffixes from window titles (e.g. `"Reddit News - Brave"` -> `"Reddit News"`).
+fn resolve_step_screen_name(step: &Step, an: &ScreenshotAnalysis) -> Option<String> {
+    if let Some(h) = an.screen_headings.first().filter(|s| !s.trim().is_empty()) {
+        return Some(truncate_str(h.trim(), 56));
+    }
+    let wt = step.ui_info.window_title.trim();
+    if wt.is_empty() {
+        return None;
+    }
+    let cleaned = wt
+        .rsplit_once(" - ")
+        .map(|(left, right)| {
+            let rlow = right.to_lowercase();
+            if rlow.contains("brave")
+                || rlow.contains("chrome")
+                || rlow.contains("edge")
+                || rlow.contains("firefox")
+                || rlow.contains("opera")
+            {
+                left.trim()
+            } else {
+                wt
+            }
+        })
+        .unwrap_or(wt);
+    let cleaned = cleaned.trim();
+    (!cleaned.is_empty()).then(|| truncate_str(cleaned, 56))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_step_user_prompt(
+    step_idx: usize,
+    total_steps: usize,
+    step: &Step,
+    eff_label: &str,
+    an: &ScreenshotAnalysis,
+    cur_screen: Option<&str>,
+    prev_title: Option<&str>,
+    next_screen: Option<&str>,
+) -> String {
+    let app = truncate_str(step.ui_info.app_name.trim(), 40);
+    let typed_shown = format_typed_for_prompt(step);
+    let ctrl_nl = crate::model::control_type_to_nl(&step.ui_info.control_type);
+
+    let mut lines: Vec<String> = Vec::with_capacity(8);
+    lines.push(format!("Stap {} van {}", step_idx + 1, total_steps));
+
+    let action_fact = match step.kind {
+        StepKind::LeftClick => {
+            if !eff_label.is_empty() {
+                if !ctrl_nl.is_empty() {
+                    format!("Klik op {ctrl_nl} '{eff_label}'")
+                } else {
+                    format!("Klik op '{eff_label}'")
+                }
+            } else if !ctrl_nl.is_empty() {
+                format!("Klik op {ctrl_nl} op de gemarkeerde plek")
+            } else {
+                "Klik op de gemarkeerde plek op het scherm".to_string()
+            }
+        }
+        StepKind::RightClick => {
+            if !eff_label.is_empty() {
+                format!("Klik met de rechtermuisknop op '{eff_label}'")
+            } else {
+                "Klik met de rechtermuisknop op de gemarkeerde plek".to_string()
+            }
+        }
+        StepKind::DoubleClick => {
+            if !eff_label.is_empty() {
+                format!("Dubbelklik op '{eff_label}'")
+            } else {
+                "Dubbelklik op de gemarkeerde plek".to_string()
+            }
+        }
+        StepKind::TypeText => match (eff_label.is_empty(), typed_shown.as_deref()) {
+            (false, Some(t)) => format!("Typ '{t}' in het veld '{eff_label}'"),
+            (false, None) => format!("Vul het veld '{eff_label}' in"),
+            (true, Some(t)) => format!("Typ '{t}' in het invoerveld"),
+            (true, None) => "Vul tekst in het invoerveld in".to_string(),
+        },
+        StepKind::Shortcut => {
+            let k = typed_shown.as_deref().unwrap_or("een sneltoets");
+            format!("Druk op sneltoets {k}")
+        }
+        StepKind::ManualNote => format!("Toelichting: {}", truncate_str(step.title.trim(), 64)),
+    };
+    lines.push(format!("Actie: {action_fact}"));
+
+    if !an.context_snippets.is_empty() {
+        let nearby: Vec<String> = an
+            .context_snippets
+            .iter()
+            .take(3)
+            .map(|s| {
+                let cleaned = s.trim().trim_end_matches([':', '|', ';']).trim();
+                truncate_str(cleaned, 52)
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !nearby.is_empty() {
+            lines.push(format!("Zichtbaar rond klikpunt: {}", nearby.join(", ")));
+        }
+    }
+
+    match (cur_screen, app.is_empty()) {
+        (Some(scr), false) if !scr.eq_ignore_ascii_case(&app) => {
+            lines.push(format!("Scherm: {scr} (in {app})"));
+        }
+        (Some(scr), _) => {
+            lines.push(format!("Scherm: {scr}"));
+        }
+        (None, false) => {
+            lines.push(format!("Programma: {app}"));
+        }
+        (None, true) => {}
+    }
+
+    if let Some(prev) = prev_title.filter(|p| !p.trim().is_empty()) {
+        lines.push(format!("Vorige stap: {}", truncate_str(prev.trim(), 52)));
+    }
+
+    if let Some(next_scr) = next_screen {
+        lines.push(format!(
+            "Volgend scherm: '{}'",
+            truncate_str(next_scr, 56)
+        ));
+    }
+
+    if !is_auto_generated_description(step) {
+        lines.push(format!(
+            "Extra toelichting van auteur: {}",
+            truncate_str(step.description.trim(), 160)
+        ));
+    }
+    if !step.tip.trim().is_empty() {
+        lines.push(format!(
+            "Tip bij deze stap: {}",
+            truncate_str(step.tip.trim(), 120)
+        ));
+    }
+
+    lines.join("\n")
+}
+
 fn is_mostly_uppercase(s: &str) -> bool {
     let letters: Vec<char> = s.chars().filter(|c| c.is_alphabetic()).collect();
     if letters.len() < 5 {
@@ -1103,8 +1247,26 @@ fn ensure_sentence_end(mut s: String) -> String {
     s
 }
 
-/// Ensures the rewritten description actually references this step's button/field OR typed text
-/// instead of drifting off-topic (fixed: no longer vacuously true when one side is empty!).
+/// Ensures the rewritten description actually references this step's button/field, typed text,
+/// or visible surrounding OCR context instead of drifting off-topic.
+fn description_matches_action_or_context(
+    desc: &str,
+    eff_label: &str,
+    typed: Option<&str>,
+    context_snippets: &[String],
+) -> bool {
+    if description_matches_action(desc, eff_label, typed) {
+        return true;
+    }
+    let low = desc.to_lowercase();
+    context_snippets.iter().take(3).any(|snip| {
+        snip.split(|c: char| !c.is_alphanumeric())
+            .map(|w| w.to_lowercase())
+            .filter(|w| w.chars().count() >= 4)
+            .any(|w| low.contains(w.as_str()))
+    })
+}
+
 fn description_matches_action(desc: &str, eff_label: &str, typed: Option<&str>) -> bool {
     let low = desc.to_lowercase();
     let check_words = |src: &str| -> bool {
@@ -1150,8 +1312,12 @@ fn is_valid_dutch_output(s: &str, min_len: usize) -> bool {
         || low.contains("factuurtje")
         || low.contains("dit is een duidelijke stap")
         || low.contains("in dit artikel")
+        || low.contains("om de actie te volgen")
+        || low.contains("een nieuwe tabblad")
+        || low.contains("de schermnaam toont")
         || low.starts_with("betreft de ")
         || low.ends_with(':')
+        || t.contains('|')
         || t.contains("..")
         || t.contains(" .")
         || low == "..."
@@ -1465,14 +1631,61 @@ mod tests {
     }
 
     #[test]
+    fn steering_context_and_ocr_snippets_are_injected_into_prompts() {
+        let mut proj = Project::new("Nieuws lezen op Reddit", crate::model::BrandingConfig::default());
+        proj.ai_context = "Voor collega's: leg uit hoe je een nieuwsartikel opent en leest.".to_string();
+        let cfg = AiConfig {
+            builtin_preset: BuiltInModelPreset::Qwen3B,
+            tone: "Vriendelijk (je/jij)".to_string(),
+            custom_instructions: "Gebruik geen Engelse vaktermen.".to_string(),
+        };
+
+        let sys = build_step_system_prompt(&proj, &cfg);
+        assert!(sys.contains("Nieuws lezen op Reddit"));
+        assert!(sys.contains("Voor collega's: leg uit hoe je een nieuwsartikel opent en leest."));
+        assert!(sys.contains("Gebruik geen Engelse vaktermen."));
+
+        let mut step = Step::new_manual("Stap", "");
+        step.kind = StepKind::LeftClick;
+        step.ui_info.app_name = "Brave Browser".to_string();
+        step.ui_info.window_title = "Reddit News - Brave".to_string();
+        step.ui_info.control_type = "Hyperlink".to_string();
+        let mut an = ScreenshotAnalysis::default();
+        an.context_snippets = vec![
+            "Michael Caine Dies: Oscar-Winning Star:".to_string(),
+            "News".to_string(),
+        ];
+        let scr = resolve_step_screen_name(&step, &an);
+        assert_eq!(scr.as_deref(), Some("Reddit News"));
+
+        let user = build_step_user_prompt(
+            3,
+            5,
+            &step,
+            "",
+            &an,
+            scr.as_deref(),
+            Some("Open Reddit News"),
+            Some("Deadline Artikel"),
+        );
+        assert!(user.contains("Stap 4 van 5"));
+        assert!(user.contains("Zichtbaar rond klikpunt: Michael Caine Dies: Oscar-Winning Star, News"));
+        assert!(!user.contains(" | "));
+        assert!(user.contains("Vorige stap: Open Reddit News"));
+        assert!(user.contains("Volgend scherm: 'Deadline Artikel'"));
+        assert!(!is_valid_dutch_output("De schermnaam toont iets | BTW.", 10));
+    }
+
+    #[test]
     #[ignore]
     fn e2e_local_ai_polish_and_cancel() {
         use std::time::Instant;
-        let tmp = std::env::temp_dir().join("guideslide-e2e-ai-v058");
+        let tmp = std::env::temp_dir().join("guideslide-e2e-ai-v0510");
         let _ = std::fs::remove_dir_all(&tmp);
         let mut proj =
             crate::sample::create_demo_project(&tmp, crate::model::BrandingConfig::default())
                 .expect("demo project");
+        proj.ai_context = "Handleiding voor nieuwe collega's op de financiële administratie: leg per stap kort uit wat er gebeurt en waarom.".to_string();
         proj.steps[0].title = "Klik op 'Page 2 content'".to_string();
         proj.steps[0].description =
             "Klik op 'Page 2 content' in FactuurPortaal om door te gaan.".to_string();
@@ -1493,7 +1706,7 @@ mod tests {
         proj.steps[3].tip.clear();
 
         for preset in [BuiltInModelPreset::Qwen15B, BuiltInModelPreset::Qwen3B] {
-            println!("\n================ TESTING PRESET {:?} (Q4_K_M + KV-CACHE) ================", preset);
+            println!("\n================ TESTING PRESET {:?} (Q4_K_M + KV-CACHE + STEERING) ================", preset);
             local_llm::reset_cancel_flag();
             install_builtin_ai(preset, |f, m| {
                 if (f * 100.0) as u32 % 25 == 0 || f >= 1.0 {
@@ -1505,6 +1718,7 @@ mod tests {
             let cfg = AiConfig {
                 builtin_preset: preset,
                 tone: "Vriendelijk (je/jij)".to_string(),
+                custom_instructions: "Noem de applicatie altijd het 'factuurportaal'.".to_string(),
             };
 
             let t0 = Instant::now();
@@ -1524,13 +1738,14 @@ mod tests {
 
             let elapsed = t0.elapsed().as_secs_f32();
             println!(
-                "[E2E {:?} OK] Finished in {:.2}s | photos={} ocr_labels={} warnings={} timeouts={}",
+                "[E2E {:?} OK] Finished in {:.2}s | photos={} ocr_labels={} warnings={} timeouts={} llm_rewritten={}",
                 preset,
                 elapsed,
                 res.photos_checked,
                 res.labels_from_photos,
                 res.warnings_found,
-                res.timed_out_steps
+                res.timed_out_steps,
+                res.llm_rewritten_steps
             );
             println!("  Subtitle: {:?}", res.subtitle);
             println!("  Intro:    {:?}", res.introduction);
@@ -1544,10 +1759,12 @@ mod tests {
                 );
                 assert!(!s.title.contains('<'));
                 assert!(!s.description.contains('<'));
+                assert!(!s.description.contains('|'));
                 assert!(!s.step_id.is_empty());
             }
             assert_eq!(res.steps.len(), proj.steps.len());
             assert_eq!(res.timed_out_steps, 0, "Expected 0 timeouts with fast Q4_K_M + prefix KV-cache!");
+            assert!(res.llm_rewritten_steps >= 3, "Expected LLM to rewrite at least 3/4 steps!");
         }
 
         // Real mid-flight cancellation test on Qwen15B
@@ -1556,6 +1773,7 @@ mod tests {
         let cfg2 = AiConfig {
             builtin_preset: BuiltInModelPreset::Qwen15B,
             tone: "Vriendelijk (je/jij)".to_string(),
+            custom_instructions: String::new(),
         };
         let t_cancel_start = Instant::now();
         let cancel_handle = std::thread::spawn(|| {

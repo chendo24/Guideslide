@@ -92,6 +92,9 @@ pub fn is_weak_or_noisy_ui_label(label: &str) -> bool {
         || low == "google"
         || low.starts_with("page ") && low.ends_with(" content")
         || low.starts_with("pagina ") && low.ends_with(" inhoud")
+        || low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("www.")
         || low.ends_with(".docx")
         || low.ends_with(".pptx")
         || low.ends_with(".pdf")
@@ -515,7 +518,33 @@ fn analyze_with_windows_ocr(
             step.kind,
             StepKind::LeftClick | StepKind::RightClick | StepKind::DoubleClick
         ) {
+            // Prefer readable titles/labels over raw http(s):// URLs so clicking a link underneath
+            // an article or card heading picks the human-readable heading instead of returning empty!
+            let readable_groups: Vec<OcrGroup> = focus_groups
+                .iter()
+                .filter(|g| {
+                    let t = g.text.trim();
+                    let low = t.to_lowercase();
+                    t.chars().count() >= 2
+                        && !low.starts_with("http://")
+                        && !low.starts_with("https://")
+                        && !low.starts_with("www.")
+                        && !is_chrome_noise(t)
+                })
+                .cloned()
+                .collect();
+
             if let Some((best, exact)) = find_best_group_near_point(
+                &readable_groups,
+                pt_x,
+                pt_y,
+                scale as f32,
+                135.0 * scale as f32,
+                None,
+            ) {
+                analysis.clicked_label = Some(best.text);
+                analysis.clicked_label_exact = exact;
+            } else if let Some((best_url, exact)) = find_best_group_near_point(
                 &focus_groups,
                 pt_x,
                 pt_y,
@@ -523,14 +552,38 @@ fn analyze_with_windows_ocr(
                 110.0 * scale as f32,
                 None,
             ) {
-                // Allow real dialog buttons like "Sluiten"/"Close" as clicked labels (only reject pure URLs/1-char)
-                let low = best.text.trim().to_lowercase();
-                if best.text.chars().count() >= 2
-                    && !low.starts_with("http://")
-                    && !low.starts_with("https://")
-                {
-                    analysis.clicked_label = Some(best.text);
+                if let Some(domain) = extract_readable_domain(&best_url.text) {
+                    analysis.clicked_label = Some(domain);
                     analysis.clicked_label_exact = exact;
+                }
+            }
+
+            // Capture the sharpest 2x-upscaled nearby OCR text around the click as LLM context
+            let mut near_focus: Vec<(f32, &OcrGroup)> = readable_groups
+                .iter()
+                .filter(|g| {
+                    let len = g.text.chars().count();
+                    len >= 3
+                        && len <= 72
+                        && analysis
+                            .clicked_label
+                            .as_deref()
+                            .map_or(true, |cl| !cl.eq_ignore_ascii_case(&g.text))
+                })
+                .map(|g| {
+                    let dx = g.center_x() - pt_x;
+                    let dy = g.center_y() - pt_y;
+                    ((dx * dx + dy * dy).sqrt(), g)
+                })
+                .collect();
+            near_focus.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (_, g) in near_focus.into_iter().take(4) {
+                if !analysis
+                    .context_snippets
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&g.text))
+                {
+                    analysis.context_snippets.push(g.text.clone());
                 }
             }
         }
@@ -911,6 +964,21 @@ fn find_input_field_label(
     }
 
     best.map(|(s, _)| s).filter(|s| !s.is_empty())
+}
+
+fn extract_readable_domain(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let stripped = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))
+        .or_else(|| t.strip_prefix("www."))?;
+    let host = stripped.split(['/', '?', '#', ' ']).next()?.trim();
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    if host.contains('.') && host.len() >= 4 && host.len() <= 48 {
+        Some(host.to_string())
+    } else {
+        None
+    }
 }
 
 fn compute_thumbnail_rgb(img: &RgbaImage, tw: u32, th: u32) -> Vec<u8> {
@@ -1365,6 +1433,7 @@ mod tests {
     fn cleans_noisy_uia_and_detects_iban_email() {
         assert!(is_weak_or_noisy_ui_label("Page 2 content"));
         assert!(is_weak_or_noisy_ui_label("Hyves Hyves hyves.nl"));
+        assert!(is_weak_or_noisy_ui_label("https://deadline.com/2026/news-item"));
         assert_eq!(clean_ui_label("Hyves Hyves hyves.nl"), "Hyves");
         assert!(contains_iban("Rekening NL91 ABNA 0417 1643 00 t.n.v."));
         assert!(!contains_iban("Ordernummer NL2026001234567890"));

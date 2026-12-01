@@ -17,7 +17,8 @@ const state = {
   aiInstalledPresets: [],
   canUndo: false,
   canRedo: false,
-  appVersion: '0.5.9',
+  forceSyncInputs: false,
+  appVersion: '0.5.10',
   installModeLabel: '',
   latestUpdate: null,
   updateChecking: false,
@@ -313,6 +314,7 @@ window.__gs_receive = function (msg) {
       ensureSelectionValid();
       applyBrandingAndTheme();
       renderAll();
+      state.forceSyncInputs = false;
       setSaveChipState(true);
       break;
     }
@@ -540,9 +542,10 @@ function renderAll() {
   }
 
   const titleInput = document.getElementById('headerTitleInput');
-  if (document.activeElement !== titleInput && state.project) {
+  if ((state.forceSyncInputs || document.activeElement !== titleInput) && state.project) {
     titleInput.value = state.project.title || '';
   }
+  setValSafe('popAiContext', state.project?.ai_context || '');
   document.getElementById('libCountChip').textContent = state.library.length;
 
   syncAiMenuState();
@@ -1396,7 +1399,7 @@ function renderDocumentView(steps) {
 
 function setValSafe(id, value) {
   const el = document.getElementById(id);
-  if (el && document.activeElement !== el) {
+  if (el && (state.forceSyncInputs || document.activeElement !== el)) {
     el.value = value;
   }
 }
@@ -1520,6 +1523,7 @@ function syncSettingsDialogValues() {
   if (toneSel && TONE_PRESETS.includes(normalizedTone)) {
     toneSel.value = normalizedTone;
   }
+  setValSafe('setAiInstructions', s.ai?.custom_instructions || '');
 
   // Tab 3: Opnemen
   document.getElementById('setDefCrop').value = s.default_crop_mode || 'SmartZoom';
@@ -1837,6 +1841,7 @@ function flushPendingMetaSave() {
     title: state.project.title,
     subtitle: state.project.subtitle,
     introduction: state.project.introduction,
+    ai_context: state.project.ai_context || '',
   });
   setSaveChipState(true);
 }
@@ -1902,15 +1907,27 @@ function wireEvents() {
     }
   });
 
+  function performUndo() {
+    const hasPending = pendingStepSaves.size > 0 || pendingMetaDirty;
+    if (hasPending) {
+      flushAllPendingSaves();
+    } else if (!state.canUndo) {
+      return;
+    }
+    state.forceSyncInputs = true;
+    sendIpc('undo');
+  }
+
+  function performRedo() {
+    if (!state.canRedo) return;
+    flushAllPendingSaves();
+    state.forceSyncInputs = true;
+    sendIpc('redo');
+  }
+
   // Undo / Redo & Cancel Progress Buttons
-  document.getElementById('btnUndo').addEventListener('click', () => {
-    flushAllPendingSaves();
-    if (state.canUndo) sendIpc('undo');
-  });
-  document.getElementById('btnRedo').addEventListener('click', () => {
-    flushAllPendingSaves();
-    if (state.canRedo) sendIpc('redo');
-  });
+  document.getElementById('btnUndo').addEventListener('click', performUndo);
+  document.getElementById('btnRedo').addEventListener('click', performRedo);
   document.getElementById('btnCancelProgress').addEventListener('click', (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
@@ -1984,13 +2001,20 @@ function wireEvents() {
   document.getElementById('btnThemeLight').addEventListener('click', () => setTheme(false));
   document.getElementById('btnThemeDark').addEventListener('click', () => setTheme(true));
 
-  // Schrijfhulp Popover Actions
+  // Schrijfhulp Popover Actions & Per-Manual Context Steering
+  document.getElementById('popAiContext').addEventListener('input', (e) => {
+    if (!state.project) return;
+    state.project.ai_context = e.target.value;
+    scheduleMetaSave();
+  });
   document.getElementById('btnPopOfflinePolish').addEventListener('click', () => {
     flushAllPendingSaves();
     hidePopoverSafe('aiPopover');
     sendIpc('smart_offline_polish');
   });
   document.getElementById('btnPopAiPrimary').addEventListener('click', () => {
+    const ctxVal = document.getElementById('popAiContext')?.value ?? state.project?.ai_context ?? '';
+    if (state.project) state.project.ai_context = ctxVal;
     flushAllPendingSaves();
     hidePopoverSafe('aiPopover');
     const preset = state.settings?.ai?.builtin_preset || 'Qwen15B';
@@ -1998,7 +2022,7 @@ function wireEvents() {
     if (!aiReady) {
       sendIpc('install_builtin_ai', { preset });
     } else {
-      sendIpc('polish_ai');
+      sendIpc('polish_ai', { ai_context: ctxVal });
     }
   });
   document.getElementById('btnPopAiSettings').addEventListener('click', () => {
@@ -2505,6 +2529,10 @@ function wireEvents() {
     if (state.settingsDraft) state.settingsDraft.ai.tone = e.target.value;
   });
 
+  document.getElementById('setAiInstructions').addEventListener('input', (e) => {
+    if (state.settingsDraft) state.settingsDraft.ai.custom_instructions = e.target.value;
+  });
+
   document.getElementById('setDefCrop').addEventListener('change', (e) => {
     if (state.settingsDraft) state.settingsDraft.default_crop_mode = e.target.value;
   });
@@ -2557,6 +2585,7 @@ function wireEvents() {
       syncActiveProfileBranding(s);
     }
     s.ai.tone = document.getElementById('setAiTone').value;
+    s.ai.custom_instructions = document.getElementById('setAiInstructions').value.trim();
     s.default_crop_mode = document.getElementById('setDefCrop').value;
     s.capture_shortcuts = document.getElementById('setCaptureShortcuts').checked;
     s.auto_check_updates = document.getElementById('setAutoCheckUpdates').checked;
@@ -2569,15 +2598,17 @@ function wireEvents() {
     showToast('success', 'Instellingen opgeslagen', 'Je voorkeuren zijn direct toegepast.');
   });
 
-  // Global Keyboard Shortcuts (guarded against recording mode & open modals!)
+  // Global Keyboard Shortcuts (Ctrl+Z / Ctrl+Y now work reliably across the entire editor!)
   document.addEventListener('keydown', (e) => {
     if (state.recording) return;
     if (document.querySelector('dialog[open]')) return;
 
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
-    const activeTag = (document.activeElement?.tagName || '').toLowerCase();
-    const inTextField = activeTag === 'input' || activeTag === 'textarea';
+    const activeEl = document.activeElement;
+    const inIsolatedInput = Boolean(
+      activeEl && (activeEl.closest('#aiPopover') || activeEl.id === 'libSearch')
+    );
 
     if (mod && key === 's') {
       e.preventDefault();
@@ -2585,16 +2616,14 @@ function wireEvents() {
       setSaveChipState(false);
       sendIpc('save_now');
     } else if (mod && key === 'z' && !e.shiftKey) {
-      if (!inTextField && state.view === 'editor' && state.canUndo) {
+      if (!inIsolatedInput && state.view === 'editor' && (state.canUndo || pendingStepSaves.size > 0 || pendingMetaDirty)) {
         e.preventDefault();
-        flushAllPendingSaves();
-        sendIpc('undo');
+        performUndo();
       }
     } else if ((mod && key === 'y') || (mod && e.shiftKey && key === 'z')) {
-      if (!inTextField && state.view === 'editor' && state.canRedo) {
+      if (!inIsolatedInput && state.view === 'editor' && state.canRedo) {
         e.preventDefault();
-        flushAllPendingSaves();
-        sendIpc('redo');
+        performRedo();
       }
     } else if (mod && e.key === '\\') {
       e.preventDefault();

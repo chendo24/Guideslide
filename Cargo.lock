@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "guideslide"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "base64 0.22.1",
  "candle-core",

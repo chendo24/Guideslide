@@ -439,6 +439,9 @@ pub struct AiConfig {
     pub builtin_preset: BuiltInModelPreset,
     #[serde(default = "default_ai_tone")]
     pub tone: String,
+    /// Optional global writing guidance applied across all manuals (audience, terminology, style).
+    #[serde(default)]
+    pub custom_instructions: String,
 }
 
 fn default_builtin_preset() -> BuiltInModelPreset {
@@ -454,6 +457,7 @@ impl Default for AiConfig {
         Self {
             builtin_preset: BuiltInModelPreset::Qwen15B,
             tone: default_ai_tone(),
+            custom_instructions: String::new(),
         }
     }
 }
@@ -646,6 +650,9 @@ pub struct Project {
     pub title: String,
     pub subtitle: String,
     pub introduction: String,
+    /// Optional per-manual context/goal/audience to steer the local AI writing assistant.
+    #[serde(default)]
+    pub ai_context: String,
     pub created_at: DateTime<Local>,
     pub updated_at: DateTime<Local>,
     pub steps: Vec<Step>,
@@ -660,6 +667,7 @@ impl Project {
             title: title.into(),
             subtitle: "Stapsgewijze handleiding".to_string(),
             introduction: "Volg de onderstaande stappen om deze taak snel en foutloos uit te voeren.".to_string(),
+            ai_context: String::new(),
             created_at: now,
             updated_at: now,
             steps: Vec::new(),
