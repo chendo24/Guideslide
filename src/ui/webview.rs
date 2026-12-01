@@ -137,9 +137,9 @@ pub fn run_app() -> Result<(), String> {
     let ipc_proxy = proxy.clone();
 
     let init_bg = if shared.lock().map(|s| s.settings.dark_mode).unwrap_or(false) {
-        (24, 23, 22, 255)
+        (20, 19, 18, 255)
     } else {
-        (246, 245, 241, 255)
+        (244, 241, 234, 255)
     };
 
     // Store WebView2 cache inside %LOCALAPPDATA%\Guideslide\WebView2 so running Guideslide.exe
@@ -470,6 +470,9 @@ fn handle_ipc(
                 if let Some(target) = arg.strip_prefix("--open=") {
                     match target {
                         "library" => push_js(webview, "switch_view", json!({ "view": "library" })),
+                        "document" => push_js(webview, "switch_view", json!({ "view": "editor", "mode": "document" })),
+                        "options" => push_js(webview, "switch_view", json!({ "view": "editor", "drawer": "options" })),
+                        "ai-menu" => push_js(webview, "switch_view", json!({ "view": "editor", "popover": "ai" })),
                         "export" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "export" })),
                         "settings" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings" })),
                         "settings-ai" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "ai" })),

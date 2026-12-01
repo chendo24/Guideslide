@@ -6,17 +6,17 @@
   </picture>
 </p>
 
-# GuideSlide (v0.4.1)
+# GuideSlide (v0.5.0)
 
 **Eenvoudige, 100% lokale Windows-app om snel duidelijke handleidingen te maken.**
 
-Klik op **Opnemen**, voer je gewone stappen uit in elk Windows-programma en exporteer direct naar **Word (.docx)**, **PDF**, **bewerkbare PowerPoint (.pptx)**, **Video (.mp4)** of een losse **Webpagina (.html)**. Alles blijft op jouw eigen computer — zonder account, zonder cloud en zonder losse `.dll`-bestanden.
+Klik op **Nieuwe opname**, voer je gewone stappen uit in elk Windows-programma en exporteer direct naar **Word (.docx)**, **PDF**, **bewerkbare PowerPoint (.pptx)**, **Video (.mp4)** of een losse **Webpagina (.html)**. Alles blijft op jouw eigen computer — zonder account, zonder cloud en zonder losse `.dll`-bestanden.
 
 ---
 
 ## Belangrijkste functies
 
-- **Rustige, overzichtelijke interface (Licht & Donker)**: Werkt prettig op elk vensterformaat, met duidelijke knoppen zonder ICT-jargon, drag-and-drop stappenlijst, klikpunt verplaatsen en gevoelige gegevens vervagen.
+- **Document-eerst werkruimte (Licht & Donker)**: Geïnspireerd op Craft — werk direct op de rustige witte pagina zelf met inline bewerkbare titels, uitleg en tips, een inklapbare warme zijbalk, schakelen tussen **Stap**- en **Document**-weergave, en een uitschuifbaar **Opties**-paneel zonder drukke formulierkolommen.
 - **Compacte opnamebalk bovenaan het scherm**: Blijft tijdens het opnemen altijd netjes zichtbaar bovenaan je scherm met live stapteller, pauze en stop.
 - **Ingebouwde Bibliotheek**: Al je handleidingen worden automatisch bewaard in `Documenten\Guideslide-Projecten\`.
 - **Ingebouwde Schrijfhulp (100% op je eigen computer)**:
