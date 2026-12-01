@@ -91,6 +91,42 @@ jobs:
           $info = Get-Item "Guideslide.exe"
           Write-Host "Standalone Guideslide.exe ready: $($info.Length) bytes"
 
+      - name: Sign Guideslide.exe (optional Azure Trusted Signing)
+        if: ${{ secrets.AZURE_CODESIGN_ENDPOINT != '' && secrets.AZURE_TENANT_ID != '' }}
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_CODESIGN_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_CODESIGN_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_CODESIGN_PROFILE }}
+          files-folder: ${{ github.workspace }}
+          files-folder-filter: Guideslide.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign Guideslide.exe (optional PFX certificate)
+        if: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 != '' && secrets.AZURE_CODESIGN_ENDPOINT == '' }}
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          PFX_PASS: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe niet gevonden in Windows SDK." }
+          & $signtool.FullName sign /f $pfxPath /p $env:PFX_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d "GuideSlide" "Guideslide.exe"
+          Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          if ($LASTEXITCODE -ne 0) { throw "Authenticode signing mislukt." }
+          Write-Host "Guideslide.exe succesvol digitaal ondertekend!"
+
       - name: Upload standalone Guideslide.exe to GitHub Release
         shell: pwsh
         env:

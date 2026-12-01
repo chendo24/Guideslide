@@ -408,18 +408,18 @@ impl BuiltInModelPreset {
 
     pub fn filename(&self) -> &'static str {
         match self {
-            BuiltInModelPreset::Qwen05B => "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
-            BuiltInModelPreset::Qwen15B => "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+            BuiltInModelPreset::Qwen05B => "qwen2.5-0.5b-instruct-q4_0.gguf",
+            BuiltInModelPreset::Qwen15B => "qwen2.5-1.5b-instruct-q4_0.gguf",
         }
     }
 
     pub fn download_url(&self) -> &'static str {
         match self {
             BuiltInModelPreset::Qwen05B => {
-                "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+                "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf"
             }
             BuiltInModelPreset::Qwen15B => {
-                "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf"
+                "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_0.gguf"
             }
         }
     }

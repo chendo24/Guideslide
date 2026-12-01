@@ -13,6 +13,8 @@ const state = {
   paused: false,
   aiInstalled: false,
   aiInstalledPresets: [],
+  canUndo: false,
+  canRedo: false,
 
   view: 'editor',        // 'library' | 'editor'
   editorMode: 'step',    // 'step' | 'document'
@@ -207,11 +209,18 @@ window.__gs_receive = function (msg) {
       state.paused = Boolean(data.paused);
       state.aiInstalled = Boolean(data.ai_installed);
       state.aiInstalledPresets = data.ai_installed_presets || [];
+      state.canUndo = Boolean(data.can_undo);
+      state.canRedo = Boolean(data.can_redo);
       state.imgRev++;
       ensureSelectionValid();
       applyBrandingAndTheme();
       renderAll();
       setSaveChipState(true);
+      break;
+    case 'history':
+      state.canUndo = Boolean(data.can_undo);
+      state.canRedo = Boolean(data.can_redo);
+      syncHistoryButtons();
       break;
     case 'library':
       state.library = data || [];
@@ -260,7 +269,7 @@ window.__gs_receive = function (msg) {
       document.getElementById('recLast').textContent = state.lastRecordedLabel;
       break;
     case 'progress':
-      showProgress(data.progress, data.text);
+      showProgress(data.progress, data.text, Boolean(data.cancellable));
       break;
     case 'export_done':
       hideProgress();
@@ -334,6 +343,7 @@ function renderAll() {
   document.getElementById('libCountChip').textContent = state.library.length;
 
   syncAiMenuState();
+  syncHistoryButtons();
   syncRailClasses();
   renderViewVisibility();
   renderLibrary();
@@ -376,12 +386,20 @@ function renderRecorderPill() {
   }
 }
 
+function syncHistoryButtons() {
+  const undoBtn = document.getElementById('btnUndo');
+  const redoBtn = document.getElementById('btnRedo');
+  if (undoBtn) undoBtn.disabled = !state.canUndo;
+  if (redoBtn) redoBtn.disabled = !state.canRedo;
+}
+
 function renderViewVisibility() {
   const isLib = state.view === 'library';
   document.getElementById('libraryView').hidden = !isLib;
   document.getElementById('editorView').hidden = isLib;
   document.getElementById('navLibrary').classList.toggle('active', isLib);
 
+  document.getElementById('undoRedoGroup').hidden = isLib;
   document.getElementById('editorBreadcrumb').hidden = isLib;
   document.getElementById('libraryBreadcrumb').hidden = !isLib;
   document.getElementById('editorModeWrap').hidden = isLib;
@@ -1183,17 +1201,33 @@ function syncExportDialogValues() {
 /* ============================================================================
    PROGRESS, TOASTS & CONFIRMATION
    ============================================================================ */
-function showProgress(frac, text) {
+function showProgress(frac, text, cancellable = false) {
   const pill = document.getElementById('progressPill');
+  const wasHidden = pill.hidden;
   pill.hidden = false;
   document.getElementById('progressText').textContent = text || 'Bezig…';
   const pct = Math.round(Math.min(1, Math.max(0.03, frac || 0.1)) * 100);
   document.getElementById('progressBarFill').style.width = `${pct}%`;
   document.getElementById('progressPct').textContent = `${pct}%`;
+
+  const cancelBtn = document.getElementById('btnCancelProgress');
+  if (cancelBtn) {
+    cancelBtn.hidden = !cancellable;
+    if (wasHidden) {
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = 'Annuleren';
+    }
+  }
 }
 
 function hideProgress() {
   document.getElementById('progressPill').hidden = true;
+  const cancelBtn = document.getElementById('btnCancelProgress');
+  if (cancelBtn) {
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = 'Annuleren';
+    cancelBtn.hidden = true;
+  }
 }
 
 function showToast(kind, title, message, actions = []) {
@@ -1297,6 +1331,21 @@ function wireEvents() {
   document.getElementById('btnRailClose').addEventListener('click', toggleRail);
   document.getElementById('railBackdrop').addEventListener('click', closeRailOverlayIfNarrow);
   window.addEventListener('resize', syncRailClasses);
+
+  // Undo / Redo & Cancel Progress Buttons
+  document.getElementById('btnUndo').addEventListener('click', () => {
+    if (state.canUndo) sendIpc('undo');
+  });
+  document.getElementById('btnRedo').addEventListener('click', () => {
+    if (state.canRedo) sendIpc('redo');
+  });
+  document.getElementById('btnCancelProgress').addEventListener('click', (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Stoppen…';
+    document.getElementById('progressText').textContent = 'Bezig met annuleren…';
+    sendIpc('cancel_ai');
+  });
 
   // Navigation: Bibliotheek & Brand Home
   const goToLibrary = () => {
@@ -1809,13 +1858,28 @@ function wireEvents() {
     showToast('success', 'Instellingen opgeslagen', 'Je voorkeuren zijn direct toegepast.');
   });
 
-  // Keyboard Shortcuts
+  // Keyboard Shortcuts (incl. Ctrl+Z Undo & Ctrl+Y / Ctrl+Shift+Z Redo)
   document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    const activeTag = (document.activeElement?.tagName || '').toLowerCase();
+    const inTextField = activeTag === 'input' || activeTag === 'textarea';
+
+    if (mod && key === 's') {
       e.preventDefault();
       setSaveChipState(false);
       sendIpc('save_now');
-    } else if ((e.ctrlKey || e.metaKey) && e.key === '\\') {
+    } else if (mod && key === 'z' && !e.shiftKey) {
+      if (!inTextField && state.view === 'editor' && state.canUndo) {
+        e.preventDefault();
+        sendIpc('undo');
+      }
+    } else if ((mod && key === 'y') || (mod && e.shiftKey && key === 'z')) {
+      if (!inTextField && state.view === 'editor' && state.canRedo) {
+        e.preventDefault();
+        sendIpc('redo');
+      }
+    } else if (mod && e.key === '\\') {
       e.preventDefault();
       toggleRail();
     } else if (e.key === 'Escape' && state.railOverlayOpen) {

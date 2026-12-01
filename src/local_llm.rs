@@ -5,7 +5,26 @@ use candle_transformers::models::quantized_qwen2::ModelWeights;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Sentinel error returned when the user clicks "Annuleren" during download or rewriting.
+pub const CANCELLED_ERR: &str = "__GUIDESLIDE_CANCELLED__";
+
+static AI_CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
+
+pub fn reset_cancel_flag() {
+    AI_CANCEL_FLAG.store(false, Ordering::SeqCst);
+}
+
+pub fn request_cancel() {
+    AI_CANCEL_FLAG.store(true, Ordering::SeqCst);
+}
+
+pub fn is_cancelled() -> bool {
+    AI_CANCEL_FLAG.load(Ordering::Relaxed)
+}
 
 /// Pure-Rust GPT-2 / Qwen2.5 byte-level BPE tokenizer loaded directly from GGUF metadata.
 /// Requires zero external tokenizer files, zero C++ libraries, and zero external executables.
@@ -25,9 +44,9 @@ impl GgufBpeTokenizer {
         let tokens_val = ct
             .metadata
             .get("tokenizer.ggml.tokens")
-            .ok_or_else(|| "GGUF bevat geen tokenizer.ggml.tokens metadata.".to_string())?;
+            .ok_or_else(|| "Het taalbestand van de schrijfhulp is onvolledig.".to_string())?;
         let GgufValue::Array(tok_arr) = tokens_val else {
-            return Err("Ongeldig tokenizer.ggml.tokens formaat.".to_string());
+            return Err("Het taalbestand van de schrijfhulp is ongeldig.".to_string());
         };
 
         let mut id_to_token = Vec::with_capacity(tok_arr.len());
@@ -109,9 +128,14 @@ impl GgufBpeTokenizer {
         out
     }
 
-    pub fn encode_qwen_chat(&self, system_prompt: &str, user_prompt: &str) -> Vec<u32> {
+    pub fn encode_qwen_chat(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        assistant_prefix: &str,
+    ) -> Vec<u32> {
         let nl = self.encode_text("\n");
-        let mut ids = Vec::with_capacity(512);
+        let mut ids = Vec::with_capacity(256);
         ids.push(self.im_start_id);
         ids.extend(self.encode_text("system\n"));
         ids.extend(self.encode_text(system_prompt));
@@ -126,6 +150,9 @@ impl GgufBpeTokenizer {
 
         ids.push(self.im_start_id);
         ids.extend(self.encode_text("assistant\n"));
+        if !assistant_prefix.is_empty() {
+            ids.extend(self.encode_text(assistant_prefix));
+        }
         ids
     }
 
@@ -256,13 +283,11 @@ fn pretokenize_chunks(text: &str) -> Vec<&str> {
                     continue;
                 }
                 if !next_ch.is_whitespace() && !next_ch.is_ascii_digit() {
-                    // Leading space + single punctuation/symbol
                     i = next_i + next_ch.len_utf8();
                     chunks.push(&text[start..i]);
                     continue;
                 }
             }
-            // Standalone space run
             i = next_i;
             while i < bytes.len() && bytes[i] == b' ' {
                 i += 1;
@@ -280,7 +305,6 @@ fn pretokenize_chunks(text: &str) -> Vec<&str> {
             }
             chunks.push(&text[start..i]);
         } else if ch.is_ascii_digit() {
-            // Qwen2 encodes digits individually
             i += 1;
             chunks.push(&text[start..i]);
         } else {
@@ -308,18 +332,14 @@ pub fn unload_local_llm() {
     }
 }
 
-/// Runs 100% in-process quantized Qwen 2.5 inference directly inside Guideslide.exe using Candle.
-/// Zero external `.exe` or `.dll` files are spawned — completely immune to Windows Smart App Control.
-pub fn run_inprocess_qwen_chat(
-    preset: BuiltInModelPreset,
-    model_path: &Path,
-    system_prompt: &str,
-    user_prompt: &str,
-    max_new_tokens: usize,
-) -> Result<String, String> {
+/// Ensures the requested preset weights are loaded in memory (cached across calls).
+pub fn ensure_model_loaded(preset: BuiltInModelPreset, model_path: &Path) -> Result<(), String> {
+    if is_cancelled() {
+        return Err(CANCELLED_ERR.to_string());
+    }
     if !model_path.exists() {
         return Err(
-            "Download eerst eenmalig de schrijfhulp via 'Schrijfhulp ophalen'.".to_string(),
+            "Download eerst eenmalig de schrijfhulp via 'Schrijfhulp' rechtsboven.".to_string(),
         );
     }
 
@@ -334,12 +354,14 @@ pub fn run_inprocess_qwen_chat(
     };
 
     if needs_load {
-        // Release previous model weights before allocating the new one
         *guard = None;
         let mut file = File::open(model_path)
             .map_err(|_| "Kon het bestand van de schrijfhulp niet openen.".to_string())?;
         let ct = gguf_file::Content::read(&mut file)
             .map_err(|_| "Het bestand van de schrijfhulp lijkt beschadigd. Download het even opnieuw via Instellingen.".to_string())?;
+        if is_cancelled() {
+            return Err(CANCELLED_ERR.to_string());
+        }
         let tokenizer = GgufBpeTokenizer::from_gguf(&ct)?;
         let model = ModelWeights::from_gguf(ct, &mut file, &Device::Cpu)
             .map_err(|_| "Kon de schrijfhulp niet starten op je computer.".to_string())?;
@@ -350,30 +372,84 @@ pub fn run_inprocess_qwen_chat(
         });
     }
 
-    let loaded = guard.as_mut().unwrap();
+    Ok(())
+}
+
+/// Runs fast, cancellable, chunked-prefill Qwen 2.5 inference directly inside Guideslide.exe.
+/// Checks `is_cancelled()` between every 32-token prefill chunk and every generated token,
+/// enforces a hard wall-clock `max_duration`, and invokes `on_progress(0.0..=1.0)` continuously.
+pub fn run_inprocess_qwen_chat_streaming(
+    preset: BuiltInModelPreset,
+    model_path: &Path,
+    system_prompt: &str,
+    user_prompt: &str,
+    assistant_prefix: &str,
+    max_new_tokens: usize,
+    max_duration: Duration,
+    mut should_stop_early: impl FnMut(&str) -> bool,
+    mut on_progress: impl FnMut(f32),
+) -> Result<String, String> {
+    ensure_model_loaded(preset, model_path)?;
+
+    let lock = LOCAL_LLM.get_or_init(|| Mutex::new(None));
+    let mut guard = lock
+        .lock()
+        .map_err(|_| "De schrijfhulp is momenteel al bezig. Wacht even tot hij klaar is.".to_string())?;
+
+    let loaded = guard
+        .as_mut()
+        .ok_or_else(|| "Kon de schrijfhulp niet starten op je computer.".to_string())?;
     loaded.model.clear_kv_cache();
 
-    let prompt_tokens = loaded.tokenizer.encode_qwen_chat(system_prompt, user_prompt);
+    let prompt_tokens = loaded
+        .tokenizer
+        .encode_qwen_chat(system_prompt, user_prompt, assistant_prefix);
     if prompt_tokens.is_empty() {
-        return Err("Lege prompt na tokenisatie.".to_string());
+        return Err("Kon geen tekst voorbereiden voor de schrijfhulp.".to_string());
     }
 
-    // Prefill full prompt in one batched forward pass
+    let call_start = Instant::now();
+
+    // Chunked prefill (32 tokens per chunk) so cancel button responds in <300ms even during prefill
     let prompt_len = prompt_tokens.len();
-    let input = Tensor::new(prompt_tokens.as_slice(), &Device::Cpu)
-        .and_then(|t| t.unsqueeze(0))
-        .map_err(|e| format!("Tensor fout bij prompt: {e}"))?;
-    let mut logits = loaded
-        .model
-        .forward(&input, 0)
-        .map_err(|e| format!("Lokale AI prefill fout: {e}"))?;
+    let chunk_size = 32usize;
+    let mut pos = 0usize;
+    let mut logits: Option<Tensor> = None;
 
-    let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens.min(1024));
-    let mut pos = prompt_len;
-    let repeat_window = 64usize;
-    let repeat_penalty = 1.07f32;
+    while pos < prompt_len {
+        if is_cancelled() {
+            return Err(CANCELLED_ERR.to_string());
+        }
+        if call_start.elapsed() > max_duration {
+            return Err("De schrijfhulp duurde te lang bij het verwerken van deze stap.".to_string());
+        }
+        let end = (pos + chunk_size).min(prompt_len);
+        let chunk = &prompt_tokens[pos..end];
+        let input = Tensor::new(chunk, &Device::Cpu)
+            .and_then(|t| t.unsqueeze(0))
+            .map_err(|_| "Kon de invoer niet verwerken.".to_string())?;
+        let out = loaded
+            .model
+            .forward(&input, pos)
+            .map_err(|_| "De schrijfhulp liep tegen een fout aan tijdens het lezen.".to_string())?;
+        logits = Some(out);
+        pos = end;
+        on_progress(0.25 * (pos as f32 / prompt_len as f32));
+    }
 
-    for _ in 0..max_new_tokens {
+    let mut logits = logits.ok_or_else(|| "Lege invoer voor de schrijfhulp.".to_string())?;
+    let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens.min(256));
+    let repeat_window = 48usize;
+    let repeat_penalty = 1.08f32;
+
+    for step_idx in 0..max_new_tokens {
+        if is_cancelled() {
+            return Err(CANCELLED_ERR.to_string());
+        }
+        if call_start.elapsed() > max_duration {
+            break;
+        }
+
         let next_token = sample_greedy_with_repeat_penalty(
             &logits,
             &generated,
@@ -385,25 +461,34 @@ pub fn run_inprocess_qwen_chat(
         }
         generated.push(next_token);
 
-        // Early stop once a balanced top-level JSON object `{...}` has been completed cleanly
-        if generated.len() >= 12 && generated.len() % 4 == 0 {
-            let partial = loaded.tokenizer.decode_tokens(&generated);
-            if has_complete_json_object(&partial) {
+        if step_idx % 3 == 2 {
+            let frac = 0.25 + 0.75 * ((step_idx + 1) as f32 / max_new_tokens.max(1) as f32);
+            on_progress(frac.min(0.98));
+        }
+
+        if generated.len() >= 8 && generated.len() % 2 == 0 {
+            let partial = format!("{assistant_prefix}{}", loaded.tokenizer.decode_tokens(&generated));
+            if should_stop_early(&partial) {
                 break;
             }
         }
 
+        if step_idx + 1 >= max_new_tokens {
+            break;
+        }
+
         let next_input = Tensor::new(&[next_token], &Device::Cpu)
             .and_then(|t| t.unsqueeze(0))
-            .map_err(|e| format!("Tensor fout bij generatie: {e}"))?;
+            .map_err(|_| "Kon het volgende woord niet voorbereiden.".to_string())?;
         logits = loaded
             .model
             .forward(&next_input, pos)
-            .map_err(|e| format!("Lokale AI generatie fout: {e}"))?;
+            .map_err(|_| "De schrijfhulp liep tegen een fout aan tijdens het schrijven.".to_string())?;
         pos += 1;
     }
 
-    let text = loaded.tokenizer.decode_tokens(&generated);
+    on_progress(1.0);
+    let text = format!("{assistant_prefix}{}", loaded.tokenizer.decode_tokens(&generated));
     Ok(text)
 }
 
@@ -417,7 +502,7 @@ fn sample_greedy_with_repeat_penalty(
         .squeeze(0)
         .and_then(|t| t.to_dtype(candle_core::DType::F32))
         .and_then(|t| t.to_vec1::<f32>())
-        .map_err(|e| format!("Logits uitlezen mislukt: {e}"))?;
+        .map_err(|_| "Kon het resultaat van de schrijfhulp niet uitlezen.".to_string())?;
 
     let mut scores = flat;
     let start = recent.len().saturating_sub(window);
@@ -442,40 +527,6 @@ fn sample_greedy_with_repeat_penalty(
     Ok(best_id)
 }
 
-fn has_complete_json_object(s: &str) -> bool {
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut escaped = false;
-    let mut started = false;
-    for ch in s.chars() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_str = true,
-            '{' => {
-                depth += 1;
-                started = true;
-            }
-            '}' => {
-                depth -= 1;
-                if started && depth == 0 {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,8 +547,12 @@ mod tests {
     }
 
     #[test]
-    fn json_object_completion_detector_handles_strings() {
-        assert!(!has_complete_json_object(r#"{"title":"Test } nog niet klaar""#));
-        assert!(has_complete_json_object(r#"{"title":"Test } klaar","steps":[]}"#));
+    fn cancel_flag_roundtrips_cleanly() {
+        reset_cancel_flag();
+        assert!(!is_cancelled());
+        request_cancel();
+        assert!(is_cancelled());
+        reset_cancel_flag();
+        assert!(!is_cancelled());
     }
 }

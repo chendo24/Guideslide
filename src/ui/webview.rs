@@ -17,8 +17,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+static AI_TASK_RUNNING: AtomicBool = AtomicBool::new(false);
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
@@ -42,11 +45,50 @@ fn load_window_icon() -> Option<Icon> {
     Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
+const MAX_UNDO_HISTORY: usize = 50;
+
 struct SharedState {
     project: Project,
     project_dir: PathBuf,
     settings: AppSettings,
     raw_cache: HashMap<PathBuf, RgbaImage>,
+    undo_stack: Vec<Project>,
+    redo_stack: Vec<Project>,
+}
+
+impl SharedState {
+    fn record_undo(&mut self) {
+        self.undo_stack.push(self.project.clone());
+        if self.undo_stack.len() > MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self) -> bool {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.project.clone());
+            self.project = prev;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn redo(&mut self) -> bool {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.project.clone());
+            self.project = next;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -68,6 +110,7 @@ enum UserEvent {
         result: AiStepVisionResult,
     },
     BgAiInstallDone(String),
+    BgAiCancelled(String),
     BgError(String),
 }
 
@@ -81,6 +124,8 @@ struct FullAppSnapshot {
     paused: bool,
     ai_installed: bool,
     ai_installed_presets: Vec<BuiltInModelPreset>,
+    can_undo: bool,
+    can_redo: bool,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +162,8 @@ pub fn run_app() -> Result<(), String> {
         project_dir,
         settings,
         raw_cache: HashMap::new(),
+        undo_stack: Vec::new(),
+        redo_stack: Vec::new(),
     }));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -208,10 +255,16 @@ pub fn run_app() -> Result<(), String> {
                     progress,
                     text,
                 } => {
+                    let cancellable = task == "ai_polish" || task == "ai_install";
                     push_js(
                         &webview,
                         "progress",
-                        json!({ "task": task, "progress": progress, "text": text }),
+                        json!({
+                            "task": task,
+                            "progress": progress,
+                            "text": text,
+                            "cancellable": cancellable
+                        }),
                     );
                 }
                 UserEvent::BgExportDone { label, path } => {
@@ -227,6 +280,7 @@ pub fn run_app() -> Result<(), String> {
                 }
                 UserEvent::BgAiPolishDone(res) => {
                     if let Ok(mut st) = shared.lock() {
+                        st.record_undo();
                         apply_ai_polish(&mut st.project, res);
                         let dir = st.project_dir.clone();
                         let _ = st.project.save_to_dir(&dir);
@@ -238,12 +292,13 @@ pub fn run_app() -> Result<(), String> {
                         json!({
                             "kind": "success",
                             "title": "Handleiding verbeterd!",
-                            "message": "Alle teksten, inleiding en tips zijn bijgewerkt."
+                            "message": "Alle teksten, inleiding en tips zijn bijgewerkt. Met Ctrl+Z kun je dit ongedaan maken."
                         }),
                     );
                 }
                 UserEvent::BgAiVisionDone { step_id, result } => {
                     if let Ok(mut st) = shared.lock() {
+                        st.record_undo();
                         if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
                             s.title = result.title;
                             s.description = result.description;
@@ -277,6 +332,17 @@ pub fn run_app() -> Result<(), String> {
                         &webview,
                         "ai_install_done",
                         json!({ "message": msg }),
+                    );
+                }
+                UserEvent::BgAiCancelled(msg) => {
+                    push_js(
+                        &webview,
+                        "toast",
+                        json!({
+                            "kind": "info",
+                            "title": "Geannuleerd",
+                            "message": msg
+                        }),
                     );
                 }
                 UserEvent::BgError(err) => {
@@ -473,6 +539,7 @@ fn handle_ipc(
                         "document" => push_js(webview, "switch_view", json!({ "view": "editor", "mode": "document" })),
                         "options" => push_js(webview, "switch_view", json!({ "view": "editor", "drawer": "options" })),
                         "ai-menu" => push_js(webview, "switch_view", json!({ "view": "editor", "popover": "ai" })),
+                        "progress" => push_js(webview, "progress", json!({ "task": "ai_polish", "progress": 0.48, "text": "Stap 2 van 4 verbeteren…", "cancellable": true })),
                         "export" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "export" })),
                         "settings" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings" })),
                         "settings-ai" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "ai" })),
@@ -507,6 +574,7 @@ fn handle_ipc(
                         st.project = proj;
                         st.project_dir = dir;
                         st.raw_cache.clear();
+                        st.clear_history();
                     }
                 }
                 RecorderConfig {
@@ -581,8 +649,44 @@ fn handle_ipc(
                 }),
             );
         }
+        "undo" => {
+            let changed = if let Ok(mut st) = shared.lock() {
+                if st.undo() {
+                    let dir = st.project_dir.clone();
+                    let _ = st.project.save_to_dir(&dir);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                push_snapshot(shared, webview, recorder.as_ref());
+            }
+        }
+        "redo" => {
+            let changed = if let Ok(mut st) = shared.lock() {
+                if st.redo() {
+                    let dir = st.project_dir.clone();
+                    let _ = st.project.save_to_dir(&dir);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                push_snapshot(shared, webview, recorder.as_ref());
+            }
+        }
+        "cancel_ai" => {
+            ai::cancel_active_ai_task();
+        }
         "update_project_meta" => {
             if let Ok(mut st) = shared.lock() {
+                st.record_undo();
                 if let Some(t) = msg.payload["title"].as_str() {
                     st.project.title = t.to_string();
                 }
@@ -596,11 +700,13 @@ fn handle_ipc(
                 let _ = st.project.save_to_dir(&dir);
             }
             push_library_only(shared, webview);
+            push_history_only(shared, webview);
         }
         "update_step" => {
             let Some(step_id) = msg.payload["id"].as_str() else { return };
             let mut needs_snapshot = false;
             if let Ok(mut st) = shared.lock() {
+                st.record_undo();
                 if let Some(step) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
                     if let Some(v) = msg.payload["title"].as_str() {
                         step.title = v.to_string();
@@ -665,11 +771,14 @@ fn handle_ipc(
             }
             if needs_snapshot {
                 push_snapshot(shared, webview, recorder.as_ref());
+            } else {
+                push_history_only(shared, webview);
             }
         }
         "add_note_step" => {
             let new_id = {
                 let Ok(mut st) = shared.lock() else { return };
+                st.record_undo();
                 let step = Step::new_manual(
                     "Tussenstap / Uitleg",
                     "Voeg hier extra uitleg toe voor de gebruiker.",
@@ -689,6 +798,7 @@ fn handle_ipc(
                 let Ok(mut st) = shared.lock() else { return };
                 let pos = st.project.steps.iter().position(|s| s.id == step_id);
                 let Some(idx) = pos else { return };
+                st.record_undo();
                 let mut copy = st.project.steps[idx].clone();
                 copy.id = uuid::Uuid::new_v4().to_string();
                 let id = copy.id.clone();
@@ -703,6 +813,7 @@ fn handle_ipc(
         "delete_step" => {
             let Some(step_id) = msg.payload["id"].as_str() else { return };
             if let Ok(mut st) = shared.lock() {
+                st.record_undo();
                 st.project.steps.retain(|s| s.id != step_id);
                 let dir = st.project_dir.clone();
                 let _ = st.project.save_to_dir(&dir);
@@ -714,6 +825,7 @@ fn handle_ipc(
                 return;
             };
             if let Ok(mut st) = shared.lock() {
+                st.record_undo();
                 let mut map: HashMap<String, Step> = st
                     .project
                     .steps
@@ -737,6 +849,7 @@ fn handle_ipc(
         }
         "clear_all_steps" => {
             if let Ok(mut st) = shared.lock() {
+                st.record_undo();
                 st.project.steps.clear();
                 st.raw_cache.clear();
                 let dir = st.project_dir.clone();
@@ -749,7 +862,7 @@ fn handle_ipc(
                 json!({
                     "kind": "info",
                     "title": "Alle stappen gewist",
-                    "message": "Je kunt direct een nieuwe opname starten of stappen toevoegen."
+                    "message": "Met Ctrl+Z kun je de stappen direct weer terughalen."
                 }),
             );
         }
@@ -791,6 +904,7 @@ fn handle_ipc(
                         st.project = proj;
                         st.project_dir = dir;
                         st.raw_cache.clear();
+                        st.clear_history();
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -813,6 +927,7 @@ fn handle_ipc(
                         st.project = proj;
                         st.project_dir = dir;
                         st.raw_cache.clear();
+                        st.clear_history();
                     }
                     push_snapshot(shared, webview, recorder.as_ref());
                     push_js(webview, "switch_view", json!({ "view": "editor" }));
@@ -828,6 +943,7 @@ fn handle_ipc(
                         st.project = proj;
                         st.project_dir = dir;
                         st.raw_cache.clear();
+                        st.clear_history();
                     }
                     push_snapshot(shared, webview, recorder.as_ref());
                     push_js(
@@ -858,6 +974,7 @@ fn handle_ipc(
                                     st.project = p;
                                     st.project_dir = d;
                                     st.raw_cache.clear();
+                                    st.clear_history();
                                 }
                             } else {
                                 let branding = st.settings.branding.clone();
@@ -867,6 +984,7 @@ fn handle_ipc(
                                     st.project = p;
                                     st.project_dir = d;
                                     st.raw_cache.clear();
+                                    st.clear_history();
                                 }
                             }
                         }
@@ -890,6 +1008,7 @@ fn handle_ipc(
                         st.project = p;
                         st.project_dir = demo_dir;
                         st.raw_cache.clear();
+                        st.clear_history();
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -943,6 +1062,7 @@ fn handle_ipc(
         // --- AI Actions ---
         "smart_offline_polish" => {
             if let Ok(mut st) = shared.lock() {
+                st.record_undo();
                 let res = ai::smart_offline_polish(&st.project);
                 apply_ai_polish(&mut st.project, res);
                 let dir = st.project_dir.clone();
@@ -955,11 +1075,19 @@ fn handle_ipc(
                 json!({
                     "kind": "success",
                     "title": "Teksten netjes gemaakt",
-                    "message": "Titels, inleiding en tips zijn direct bijgewerkt."
+                    "message": "Titels, inleiding en tips zijn direct bijgewerkt. Met Ctrl+Z kun je dit ongedaan maken."
                 }),
             );
         }
         "install_builtin_ai" => {
+            if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp is al bezig. Klik op Annuleren om eerst te stoppen." }),
+                );
+                return;
+            }
             let preset = msg.payload["preset"]
                 .as_str()
                 .and_then(|s| serde_json::from_value::<BuiltInModelPreset>(json!(s)).ok())
@@ -976,32 +1104,63 @@ fn handle_ipc(
             }
 
             let p = proxy.clone();
+            let _ = p.send_event(UserEvent::BgProgress {
+                task: "ai_install".to_string(),
+                progress: 0.03,
+                text: "Download voorbereiden…".to_string(),
+            });
             thread::spawn(move || {
                 let p_prog = p.clone();
-                match ai::install_builtin_ai(preset, move |frac, text| {
-                    let _ = p_prog.send_event(UserEvent::BgProgress {
-                        task: "ai_install".to_string(),
-                        progress: frac,
-                        text,
-                    });
-                }) {
-                    Ok(()) => {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ai::install_builtin_ai(preset, move |frac, text| {
+                        let _ = p_prog.send_event(UserEvent::BgProgress {
+                            task: "ai_install".to_string(),
+                            progress: frac,
+                            text,
+                        });
+                    })
+                }));
+                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                match outcome {
+                    Ok(Ok(())) => {
                         let _ = p.send_event(UserEvent::BgAiInstallDone(
                             "De schrijfhulp is klaar voor gebruik!".to_string(),
                         ));
                     }
-                    Err(e) => {
+                    Ok(Err(e)) if e == ai::CANCELLED_ERR => {
+                        let _ = p.send_event(UserEvent::BgAiCancelled(
+                            "Het downloaden van de schrijfhulp is gestopt.".to_string(),
+                        ));
+                    }
+                    Ok(Err(e)) => {
                         let _ = p.send_event(UserEvent::BgError(e));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError(
+                            "Er ging iets onverwachts mis tijdens het downloaden. Probeer het nog een keer.".to_string(),
+                        ));
                     }
                 }
             });
         }
         "polish_ai" => {
+            if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp is al bezig. Klik op Annuleren om te stoppen." }),
+                );
+                return;
+            }
             let (proj, cfg) = {
-                let Ok(st) = shared.lock() else { return };
+                let Ok(st) = shared.lock() else {
+                    AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                    return;
+                };
                 (st.project.clone(), st.settings.ai.clone())
             };
             if proj.steps.is_empty() {
+                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
                 push_js(
                     webview,
                     "error",
@@ -1012,15 +1171,38 @@ fn handle_ipc(
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "ai_polish".to_string(),
-                progress: 0.25,
-                text: "Schrijfhulp verbetert je handleiding…".to_string(),
+                progress: 0.05,
+                text: "Schrijfhulp opstarten…".to_string(),
             });
-            thread::spawn(move || match ai::polish_project_with_ai(&proj, &cfg) {
-                Ok(res) => {
-                    let _ = p.send_event(UserEvent::BgAiPolishDone(res));
-                }
-                Err(e) => {
-                    let _ = p.send_event(UserEvent::BgError(e));
+            thread::spawn(move || {
+                let p_prog = p.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ai::polish_project_with_ai_with_progress(&proj, &cfg, move |frac, text| {
+                        let _ = p_prog.send_event(UserEvent::BgProgress {
+                            task: "ai_polish".to_string(),
+                            progress: frac,
+                            text,
+                        });
+                    })
+                }));
+                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                match outcome {
+                    Ok(Ok(res)) => {
+                        let _ = p.send_event(UserEvent::BgAiPolishDone(res));
+                    }
+                    Ok(Err(e)) if e == ai::CANCELLED_ERR => {
+                        let _ = p.send_event(UserEvent::BgAiCancelled(
+                            "De schrijfhulp is gestopt. Je originele teksten zijn ongewijzigd gebleven.".to_string(),
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        let _ = p.send_event(UserEvent::BgError(e));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError(
+                            "De schrijfhulp liep onverwacht vast. Probeer 'Teksten direct netjes maken' of start de app opnieuw.".to_string(),
+                        ));
+                    }
                 }
             });
         }
@@ -1430,11 +1612,26 @@ fn push_snapshot(
         paused: recorder.is_some_and(|r| r.is_paused()),
         ai_installed,
         ai_installed_presets: installed_presets,
+        can_undo: !st.undo_stack.is_empty(),
+        can_redo: !st.redo_stack.is_empty(),
     };
     drop(st);
 
     if let Ok(val) = serde_json::to_value(snap) {
         push_js(webview, "state", val);
+    }
+}
+
+fn push_history_only(shared: &Arc<Mutex<SharedState>>, webview: &wry::WebView) {
+    if let Ok(st) = shared.lock() {
+        push_js(
+            webview,
+            "history",
+            json!({
+                "can_undo": !st.undo_stack.is_empty(),
+                "can_redo": !st.redo_stack.is_empty(),
+            }),
+        );
     }
 }
 
@@ -1620,5 +1817,64 @@ fn open_in_windows(path: &Path) {
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::BrandingConfig;
+
+    #[test]
+    fn undo_and_redo_restore_click_pos_blurs_and_steps() {
+        let mut proj = Project::new("Test", BrandingConfig::default());
+        let mut step = Step::new_manual("Stap 1", "Origineel");
+        step.click_pos = Some((0.20, 0.30));
+        proj.steps.push(step);
+
+        let mut st = SharedState {
+            project: proj,
+            project_dir: PathBuf::new(),
+            settings: AppSettings::default(),
+            raw_cache: HashMap::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        };
+
+        // Change 1: move click point
+        st.record_undo();
+        st.project.steps[0].click_pos = Some((0.75, 0.80));
+
+        // Change 2: add blur rect
+        st.record_undo();
+        st.project.steps[0].blur_rects.push(NormRect {
+            x: 0.1,
+            y: 0.1,
+            w: 0.2,
+            h: 0.1,
+        });
+
+        assert_eq!(st.undo_stack.len(), 2);
+        assert!(st.redo_stack.is_empty());
+
+        // Undo blur rect
+        assert!(st.undo());
+        assert!(st.project.steps[0].blur_rects.is_empty());
+        assert_eq!(st.project.steps[0].click_pos, Some((0.75, 0.80)));
+
+        // Undo click move
+        assert!(st.undo());
+        assert_eq!(st.project.steps[0].click_pos, Some((0.20, 0.30)));
+        assert!(!st.undo());
+
+        // Redo click move
+        assert!(st.redo());
+        assert_eq!(st.project.steps[0].click_pos, Some((0.75, 0.80)));
+
+        // New edit clears redo stack
+        st.record_undo();
+        st.project.steps[0].title = "Nieuwe titel".to_string();
+        assert!(st.redo_stack.is_empty());
+        assert!(!st.redo());
     }
 }

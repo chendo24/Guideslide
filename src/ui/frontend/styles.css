@@ -586,8 +586,17 @@ body.recording-mode { background: var(--bg-surface); }
 .header-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
+}
+.undo-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding-right: 6px;
+  margin-right: 2px;
+  border-right: 1px solid var(--border-hairline);
+  flex-shrink: 0;
 }
 .header-center { display: flex; justify-content: center; }
 .header-right {
@@ -1503,10 +1512,12 @@ body.recording-mode { background: var(--bg-surface); }
 
 .progress-pill {
   position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 60;
-  display: flex; align-items: center; gap: 12px; min-width: 340px; max-width: 500px;
-  padding: 11px 16px; border-radius: 14px;
+  display: flex; align-items: center; gap: 12px; min-width: 360px; max-width: min(560px, 92vw);
+  padding: 11px 14px 11px 16px; border-radius: 14px;
   background: var(--bg-surface); border: 1px solid var(--border-strong); box-shadow: var(--shadow-float);
 }
+.progress-cancel-btn { flex-shrink: 0; color: var(--ink-secondary); }
+.progress-cancel-btn:hover:not(:disabled) { color: var(--rec-red); border-color: rgba(220, 38, 38, 0.35); background: var(--rec-red-soft); }
 .spinner {
   width: 15px; height: 15px; border-radius: 50%;
   border: 2px solid var(--border-strong); border-top-color: var(--ink-primary);
@@ -1703,7 +1714,7 @@ dialog::backdrop {
    RESPONSIVE CRAFT ADAPTATION (660px .. 4K — ZERO OVERLAP ANYWHERE)
    ============================================================================ */
 
-@container craftheader (max-width: 820px) {
+@container craftheader (max-width: 960px) {
   .crumb-link, .crumb-sep, .save-chip { display: none; }
   .btn-hide-sm { display: none; }
 }
