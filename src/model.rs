@@ -393,19 +393,17 @@ impl Default for BrandingConfig {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AiProvider {
-    BuiltInLocal,
     OllamaLocal,
-    GeminiApi,
-    OpenAiCompatible,
+    #[serde(other)]
+    BuiltInLocal,
 }
 
+#[allow(dead_code)]
 impl AiProvider {
     pub fn label(&self) -> &'static str {
         match self {
-            AiProvider::BuiltInLocal => "Ingebouwde kleine AI (100% lokaal)",
-            AiProvider::OllamaLocal => "Eigen Ollama (lokaal)",
-            AiProvider::GeminiApi => "Google Gemini API",
-            AiProvider::OpenAiCompatible => "OpenAI / Compatibele API",
+            AiProvider::BuiltInLocal => "Ingebouwde AI (100% lokaal)",
+            AiProvider::OllamaLocal => "Eigen Ollama (localhost)",
         }
     }
 }
@@ -449,9 +447,11 @@ pub struct AiConfig {
     pub provider: AiProvider,
     #[serde(default = "default_builtin_preset")]
     pub builtin_preset: BuiltInModelPreset,
+    #[serde(default = "default_ollama_url")]
     pub endpoint_url: String,
-    pub api_key: String,
+    #[serde(default)]
     pub model_name: String,
+    #[serde(default = "default_ai_tone")]
     pub tone: String,
 }
 
@@ -459,15 +459,22 @@ fn default_builtin_preset() -> BuiltInModelPreset {
     BuiltInModelPreset::Qwen05B
 }
 
+fn default_ollama_url() -> String {
+    "http://localhost:11434".to_string()
+}
+
+fn default_ai_tone() -> String {
+    "Helder, vriendelijk en stap-voor-stap Nederlands".to_string()
+}
+
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
             provider: AiProvider::BuiltInLocal,
             builtin_preset: BuiltInModelPreset::Qwen05B,
-            endpoint_url: "http://localhost:11434".to_string(),
-            api_key: String::new(),
+            endpoint_url: default_ollama_url(),
             model_name: "gemma3:4b".to_string(),
-            tone: "Helder, vriendelijk en stap-voor-stap Nederlands".to_string(),
+            tone: default_ai_tone(),
         }
     }
 }

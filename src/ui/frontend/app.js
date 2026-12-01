@@ -140,8 +140,22 @@ window.__gs_receive = function (msg) {
         document.getElementById('exportDialog').showModal();
       } else if (data.modal === 'settings') {
         syncSettingsDialogValues();
+        if (data.stab) {
+          document.querySelectorAll('#settingsTabs .modal-tab').forEach((t) => {
+            t.classList.toggle('active', t.dataset.stab === data.stab);
+          });
+          document.querySelectorAll('.stab-panel').forEach((p) => {
+            p.hidden = p.id !== `stab-${data.stab}`;
+          });
+        }
         document.getElementById('settingsDialog').showModal();
       }
+      break;
+    case 'preview_recording_bar':
+      state.recording = Boolean(data.active);
+      state.paused = false;
+      state.lastRecordedLabel = "Klik op '+ Nieuwe factuur' (FactuurPortaal)";
+      renderAll();
       break;
     case 'force_theme':
       if (state.settings) {
@@ -737,13 +751,15 @@ function setValSafe(id, value) {
 function syncSettingsDialogValues() {
   if (!state.settings) return;
   const s = state.settings;
-  const prov = s.ai.provider;
+  const prov = s.ai.provider === 'OllamaLocal' ? 'OllamaLocal' : 'BuiltInLocal';
+  s.ai.provider = prov;
 
   document.querySelectorAll('#providerGrid .provider-card').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.provider === prov);
   });
-  ['BuiltInLocal', 'OllamaLocal', 'GeminiApi', 'OpenAiCompatible'].forEach((p) => {
-    document.getElementById(`panel${p}`).hidden = p !== prov;
+  ['BuiltInLocal', 'OllamaLocal'].forEach((p) => {
+    const el = document.getElementById(`panel${p}`);
+    if (el) el.hidden = p !== prov;
   });
 
   document.querySelectorAll('input[name="builtinPreset"]').forEach((r) => {
@@ -753,18 +769,13 @@ function syncSettingsDialogValues() {
   const installedCur = state.aiInstalledPresets.includes(s.ai.builtin_preset);
   const badge = document.getElementById('settingsAiBadge');
   badge.classList.toggle('ready', installedCur);
-  badge.textContent = installedCur ? 'Geïnstalleerd en klaar voor gebruik' : 'Nog niet gedownload';
+  badge.textContent = installedCur ? 'Gedownload & klaar (100% lokaal)' : 'Nog niet gedownload';
   document.getElementById('btnSettingsInstallAiText').textContent = installedCur
-    ? 'Opnieuw controleren / bijwerken'
-    : 'Download & Activeer Lokale AI';
+    ? 'Opnieuw controleren'
+    : 'Download lokaal model (.gguf)';
 
   setValSafe('setOllamaUrl', s.ai.endpoint_url || 'http://localhost:11434');
   setValSafe('setOllamaModel', s.ai.model_name || 'gemma3:4b');
-  setValSafe('setGeminiKey', s.ai.api_key || '');
-  setValSafe('setGeminiModel', s.ai.model_name || 'gemini-2.5-flash-lite');
-  setValSafe('setOaiUrl', s.ai.endpoint_url || 'https://api.openai.com');
-  setValSafe('setOaiKey', s.ai.api_key || '');
-  setValSafe('setOaiModel', s.ai.model_name || 'gpt-4o-mini');
   setValSafe('setAiTone', s.ai.tone || '');
 
   setValSafe('setCompany', s.branding.company_name || 'Guideslide');
@@ -1318,16 +1329,26 @@ function wireEvents() {
     });
   });
 
+  // Compact responsive pane switcher (Canvas / Details / Steps on narrow windows)
+  document.querySelectorAll('#compactPaneBar [data-pane]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pane = btn.dataset.pane;
+      document.getElementById('editorView').dataset.compactPane = pane;
+      document.querySelectorAll('#compactPaneBar [data-pane]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.pane === pane);
+      });
+      if (pane === 'canvas') {
+        const sel = getSelectedStep();
+        if (sel) requestAnimationFrame(() => applyStageOverlays(sel.step, sel.idx + 1));
+      }
+    });
+  });
+
   document.querySelectorAll('#providerGrid .provider-card').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (!state.settings) return;
       state.settings.ai.provider = btn.dataset.provider;
-      if (btn.dataset.provider === 'GeminiApi' && (!state.settings.ai.model_name || state.settings.ai.model_name.includes(':'))) {
-        state.settings.ai.model_name = 'gemini-2.5-flash-lite';
-      } else if (btn.dataset.provider === 'OpenAiCompatible' && (!state.settings.ai.model_name || state.settings.ai.model_name.includes(':'))) {
-        state.settings.ai.endpoint_url = 'https://api.openai.com';
-        state.settings.ai.model_name = 'gpt-4o-mini';
-      } else if (btn.dataset.provider === 'OllamaLocal') {
+      if (btn.dataset.provider === 'OllamaLocal' && !state.settings.ai.endpoint_url) {
         state.settings.ai.endpoint_url = 'http://localhost:11434';
       }
       syncSettingsDialogValues();
@@ -1375,17 +1396,9 @@ function wireEvents() {
   document.getElementById('btnSaveSettings').addEventListener('click', () => {
     if (!state.settings) return;
     const s = state.settings;
-    const prov = s.ai.provider;
-    if (prov === 'OllamaLocal') {
+    if (s.ai.provider === 'OllamaLocal') {
       s.ai.endpoint_url = document.getElementById('setOllamaUrl').value;
       s.ai.model_name = document.getElementById('setOllamaModel').value;
-    } else if (prov === 'GeminiApi') {
-      s.ai.api_key = document.getElementById('setGeminiKey').value;
-      s.ai.model_name = document.getElementById('setGeminiModel').value;
-    } else if (prov === 'OpenAiCompatible') {
-      s.ai.endpoint_url = document.getElementById('setOaiUrl').value;
-      s.ai.api_key = document.getElementById('setOaiKey').value;
-      s.ai.model_name = document.getElementById('setOaiModel').value;
     }
     s.ai.tone = document.getElementById('setAiTone').value;
 

@@ -19,12 +19,12 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use tao::dpi::{LogicalPosition, LogicalSize};
+use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Icon, Window, WindowBuilder};
 use wry::http::{header::CONTENT_TYPE, Response, StatusCode};
-use wry::WebViewBuilder;
+use wry::{WebContext, WebViewBuilder};
 
 const INDEX_HTML: &str = include_str!("frontend/index.html");
 const STYLES_CSS: &str = include_str!("frontend/styles.css");
@@ -92,6 +92,9 @@ struct IpcMessage {
 }
 
 pub fn run_app() -> Result<(), String> {
+    // Clean up any legacy external llama-server.exe / ggml-*.dll binaries from older versions
+    ai::cleanup_legacy_llama_binaries();
+
     let settings = AppSettings::load();
 
     // Load newest guide from library, or create the built-in Dutch demo guide on first launch
@@ -120,15 +123,16 @@ pub fn run_app() -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
+    let (init_w, init_h) = parse_cli_window_size().unwrap_or((1380.0, 860.0));
     let window = WindowBuilder::new()
         .with_title("GuideSlide — Handleiding Studio")
         .with_window_icon(load_window_icon())
-        .with_inner_size(LogicalSize::new(1420.0, 880.0))
-        .with_min_inner_size(LogicalSize::new(420.0, 62.0))
+        .with_inner_size(LogicalSize::new(init_w, init_h))
+        .with_min_inner_size(LogicalSize::new(660.0, 480.0))
         .build(&event_loop)
         .map_err(|e| format!("Kon venster niet openen: {e}"))?;
 
-    center_window_on_monitor(&window, 1420.0, 880.0);
+    center_window_on_monitor(&window, init_w, init_h);
 
     let proto_shared = Arc::clone(&shared);
     let ipc_proxy = proxy.clone();
@@ -139,7 +143,13 @@ pub fn run_app() -> Result<(), String> {
         (246, 245, 241, 255)
     };
 
-    let webview = WebViewBuilder::new()
+    // Store WebView2 cache inside %LOCALAPPDATA%\Guideslide\WebView2 so running Guideslide.exe
+    // from Downloads or Desktop never creates a stray `Guideslide.exe.WebView2` folder next to it!
+    let wv_data_dir = webview2_data_dir();
+    let _ = std::fs::create_dir_all(&wv_data_dir);
+    let mut web_context = WebContext::new(Some(wv_data_dir));
+
+    let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color(init_bg)
         .with_devtools(cfg!(debug_assertions))
         .with_custom_protocol("guideslide".into(), move |_wid, request| {
@@ -153,7 +163,8 @@ pub fn run_app() -> Result<(), String> {
         .map_err(|e| format!("Kon WebView2 niet starten: {e}"))?;
 
     let mut recorder: Option<RecorderSession> = None;
-    let mut pre_record_size = LogicalSize::new(1420.0, 880.0);
+    let mut pre_record_size = LogicalSize::new(init_w, init_h);
+    let mut pre_record_maximized = false;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -187,6 +198,7 @@ pub fn run_app() -> Result<(), String> {
                         &proxy,
                         &mut recorder,
                         &mut pre_record_size,
+                        &mut pre_record_maximized,
                     );
                 }
                 UserEvent::Recorder(rec_evt) => {
@@ -232,12 +244,23 @@ pub fn run_app() -> Result<(), String> {
                     );
                 }
                 UserEvent::BgAiVisionDone { step_id, result } => {
+                    let engine_label = if result.engine_used.is_empty() {
+                        "Lokale OCR".to_string()
+                    } else {
+                        result.engine_used.clone()
+                    };
                     if let Ok(mut st) = shared.lock() {
                         if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
                             s.title = result.title;
                             s.description = result.description;
                             if !result.tip.trim().is_empty() {
                                 s.tip = result.tip;
+                            }
+                            if let Some(lbl) = result.detected_label.filter(|l| !l.trim().is_empty()) {
+                                s.ui_info.name = lbl;
+                            }
+                            if let Some(rect) = result.detected_rect {
+                                s.ui_info.element_rect = Some(rect);
                             }
                         }
                         let dir = st.project_dir.clone();
@@ -249,8 +272,8 @@ pub fn run_app() -> Result<(), String> {
                         "toast",
                         json!({
                             "kind": "success",
-                            "title": "Knop herkend via Vision AI",
-                            "message": "De titel en uitleg zijn automatisch ingevuld."
+                            "title": format!("Knop herkend ({engine_label})"),
+                            "message": "Titel, uitleg en knopkader zijn lokaal bijgewerkt."
                         }),
                     );
                 }
@@ -438,6 +461,7 @@ fn handle_protocol(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_ipc(
     msg: IpcMessage,
     shared: &Arc<Mutex<SharedState>>,
@@ -446,6 +470,7 @@ fn handle_ipc(
     proxy: &EventLoopProxy<UserEvent>,
     recorder: &mut Option<RecorderSession>,
     pre_record_size: &mut LogicalSize<f64>,
+    pre_record_maximized: &mut bool,
 ) {
     match msg.cmd.as_str() {
         "init" => {
@@ -456,7 +481,12 @@ fn handle_ipc(
                         "library" => push_js(webview, "switch_view", json!({ "view": "library" })),
                         "export" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "export" })),
                         "settings" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings" })),
+                        "settings-ai" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "ai" })),
                         "dark" => push_js(webview, "force_theme", json!({ "dark": true })),
+                        "recording" => {
+                            enter_floating_bar_mode(window, pre_record_size, pre_record_maximized);
+                            push_js(webview, "preview_recording_bar", json!({ "active": true }));
+                        }
                         _ => {}
                     }
                 }
@@ -513,18 +543,8 @@ fn handle_ipc(
 
                     *recorder = Some(session);
 
-                    // Save current window size and transform into sleek frameless floating pill!
-                    let scale = window.scale_factor();
-                    let cur = window.inner_size().to_logical::<f64>(scale);
-                    if cur.width > 700.0 && cur.height > 400.0 {
-                        *pre_record_size = cur;
-                    }
-                    window.set_decorations(false);
-                    window.set_always_on_top(true);
-                    let pill_w = 560.0;
-                    let pill_h = 66.0;
-                    window.set_inner_size(LogicalSize::new(pill_w, pill_h));
-                    position_floating_pill(window, pill_w, pill_h);
+                    // Transform smoothly into a compact, always-on-top bar docked at the TOP CENTER of the screen!
+                    enter_floating_bar_mode(window, pre_record_size, pre_record_maximized);
 
                     push_snapshot(shared, webview, recorder.as_ref());
                 }
@@ -548,10 +568,7 @@ fn handle_ipc(
             if let Some(rec) = recorder.take() {
                 rec.stop();
             }
-            window.set_always_on_top(false);
-            window.set_decorations(true);
-            window.set_inner_size(*pre_record_size);
-            center_window_on_monitor(window, pre_record_size.width, pre_record_size.height);
+            exit_floating_bar_mode(window, *pre_record_size, *pre_record_maximized);
 
             let count = {
                 let Ok(mut st) = shared.lock() else { return };
@@ -1026,8 +1043,8 @@ fn handle_ipc(
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "ai_vision".to_string(),
-                progress: 0.3,
-                text: "Vision AI analyseert de aangeklikte knop...".to_string(),
+                progress: 0.35,
+                text: "Lokale tekstherkenning analyseert het klikpunt...".to_string(),
             });
             let sid = step.id.clone();
             thread::spawn(move || match ai::analyze_step_vision(&step, &pdir, &cfg) {
@@ -1484,26 +1501,120 @@ fn apply_ai_polish(project: &mut Project, res: AiPolishResult) {
     }
 }
 
-fn center_window_on_monitor(window: &Window, w: f64, h: f64) {
-    if let Some(mon) = window.current_monitor().or_else(|| window.primary_monitor()) {
-        let scale = mon.scale_factor();
-        let size = mon.size().to_logical::<f64>(scale);
-        let pos = mon.position().to_logical::<f64>(scale);
-        let x = pos.x + ((size.width - w) * 0.5).max(12.0);
-        let y = pos.y + ((size.height - h) * 0.5).max(12.0);
-        window.set_outer_position(LogicalPosition::new(x, y));
+fn webview2_data_dir() -> PathBuf {
+    directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
+        .map(|d| d.data_local_dir().join("WebView2"))
+        .unwrap_or_else(|| std::env::temp_dir().join("Guideslide-WebView2"))
+}
+
+fn parse_cli_window_size() -> Option<(f64, f64)> {
+    for arg in std::env::args() {
+        if let Some(sz) = arg.strip_prefix("--size=") {
+            if let Some((w, h)) = sz.split_once('x') {
+                if let (Ok(wf), Ok(hf)) = (w.parse::<f64>(), h.parse::<f64>()) {
+                    return Some((wf.clamp(660.0, 3840.0), hf.clamp(480.0, 2160.0)));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn enter_floating_bar_mode(
+    window: &Window,
+    pre_record_size: &mut LogicalSize<f64>,
+    pre_record_maximized: &mut bool,
+) {
+    *pre_record_maximized = window.is_maximized();
+    if *pre_record_maximized {
+        window.set_maximized(false);
+    } else {
+        let scale = window.scale_factor();
+        let cur = window.inner_size().to_logical::<f64>(scale);
+        if cur.width >= 660.0 && cur.height >= 420.0 {
+            *pre_record_size = cur;
+        }
+    }
+
+    let mon = window.current_monitor().or_else(|| window.primary_monitor());
+    let scale = mon
+        .as_ref()
+        .map(|m| m.scale_factor())
+        .unwrap_or_else(|| window.scale_factor());
+
+    let pill_w_logical = 620.0;
+    let pill_h_logical = 56.0;
+    let (x, y, phys_w, phys_h) = if let Some(ref m) = mon {
+        let mon_pos = m.position();
+        let mon_size = m.size();
+        let max_w_phys = (mon_size.width as i32 - (24.0 * scale).round() as i32).max(360);
+        let pw = ((pill_w_logical * scale).round() as i32).min(max_w_phys);
+        let ph = (pill_h_logical * scale).round() as i32;
+        let px = mon_pos.x + ((mon_size.width as i32 - pw) / 2).max(12);
+        let py = mon_pos.y + (12.0 * scale).round() as i32;
+        (px, py, pw, ph)
+    } else {
+        let pw = (pill_w_logical * scale).round() as i32;
+        let ph = (pill_h_logical * scale).round() as i32;
+        (100, (12.0 * scale).round() as i32, pw, ph)
+    };
+
+    // Lift minimum size constraint first so Win32 WM_GETMINMAXINFO never blocks shrinking!
+    window.set_min_inner_size(None::<LogicalSize<f64>>);
+    window.set_decorations(false);
+    window.set_always_on_top(true);
+    window.set_inner_size(PhysicalSize::new(phys_w as u32, phys_h as u32));
+    window.set_outer_position(PhysicalPosition::new(x, y));
+
+    // Synchronously enforce exact compact top-center rect via Win32 SetWindowPos so Windows
+    // immediately shrinks the HWND and notifies WebView2 even after decorations/maximize changes.
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
+        };
+        let hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                phys_w,
+                phys_h,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
     }
 }
 
-fn position_floating_pill(window: &Window, pill_w: f64, pill_h: f64) {
+fn exit_floating_bar_mode(
+    window: &Window,
+    pre_record_size: LogicalSize<f64>,
+    pre_record_maximized: bool,
+) {
+    window.set_always_on_top(false);
+    window.set_decorations(true);
+    window.set_min_inner_size(Some(LogicalSize::new(660.0, 480.0)));
+    window.set_inner_size(pre_record_size);
+    center_window_on_monitor(window, pre_record_size.width, pre_record_size.height);
+    if pre_record_maximized {
+        window.set_maximized(true);
+    }
+}
+
+fn center_window_on_monitor(window: &Window, w: f64, h: f64) {
     if let Some(mon) = window.current_monitor().or_else(|| window.primary_monitor()) {
         let scale = mon.scale_factor();
-        let size = mon.size().to_logical::<f64>(scale);
-        let pos = mon.position().to_logical::<f64>(scale);
-        let x = pos.x + ((size.width - pill_w) * 0.5).max(16.0);
-        // Bottom-center above Windows taskbar (like Screen Studio / Loom!)
-        let y = pos.y + (size.height - pill_h - 64.0).max(20.0);
-        window.set_outer_position(LogicalPosition::new(x, y));
+        let phys_w = (w * scale).round() as i32;
+        let phys_h = (h * scale).round() as i32;
+        let mon_pos = mon.position();
+        let mon_size = mon.size();
+        let x = mon_pos.x + ((mon_size.width as i32 - phys_w) / 2).max(12);
+        let y = mon_pos.y + ((mon_size.height as i32 - phys_h) / 2).max(12);
+        window.set_outer_position(PhysicalPosition::new(x, y));
     }
 }
 

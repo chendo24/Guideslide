@@ -5,6 +5,8 @@ mod brand_import;
 mod capture;
 mod export;
 mod library;
+mod local_llm;
+mod local_ocr;
 mod model;
 mod render;
 mod sample;

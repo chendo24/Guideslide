@@ -6,23 +6,23 @@
   </picture>
 </p>
 
-# GuideSlide (v0.3.0)
+# GuideSlide (v0.4.0)
 
-**Lokale, supersnelle Windows handleiding-studio in Rust + native WebView2 UI.**
+**100% lokale, supersnelle Windows handleiding-studio in Rust + native WebView2 UI.**
 
-Maak strakke, stapsgewijze handleidingen door op **Opnemen** te klikken en je normale stappen uit te voeren in elke Windows-app (browser, Excel, ERP, desktop-software). Guideslide legt kliks, typen en sneltoetsen automatisch vast met **Windows UI Automation**, slaat al je handleidingen op in een ingebouwde **Bibliotheek**, en exporteert volledig lokaal naar **Word (.docx)**, **PDF**, **bewerkbare PowerPoint (.pptx)**, **1080p/1440p H.264 MP4** en **Web Handleiding (.html)**.
+Maak strakke, stapsgewijze handleidingen door op **Opnemen** te klikken en je normale stappen uit te voeren in elke Windows-app (browser, Excel, ERP, desktop-software). GuideSlide legt kliks, typen en sneltoetsen automatisch vast met **Windows UI Automation**, slaat al je handleidingen op in een ingebouwde **Bibliotheek**, en exporteert volledig lokaal naar **Word (.docx)**, **PDF**, **bewerkbare PowerPoint (.pptx)**, **1080p/1440p H.264 MP4** en **Web Handleiding (.html)**.
 
 ---
 
 ## Belangrijkste functies
 
-- **Craft-geïnspireerde Studio UI (Lichte modus als standaard + Donkere modus)**: Warme papier-en-inkt uitstraling (`#F3F1EC` canvas, witte documentkaarten, heldere hiërarchie zonder drukke gradiënten of AI-effecten), directe **Licht / Donker** schakelaar in de bovenbalk, drag-and-drop stappenlijst met miniatuur-thumbnails, 60fps interactief canvas (klikpunt verplaatsen & privacy blur tekenen) en **Alles wissen** met bevestiging.
-- **Zwevende Mini-Opnamebalk (Frameless Pill)**: Verandert tijdens het opnemen in een compact, versleepbaar *always-on-top* opnamebalkje boven de taakbalk (negeert kliks op zichzelf via `GA_ROOT` PID-detectie).
-- **Ingebouwde Handleidingen Bibliotheek**: Alle handleidingen worden automatisch lokaal opgeslagen in `Documenten\Guideslide-Projecten\`, inclusief zoekfunctie, cover-previews, dupliceren en verwijderen.
-- **All-in-One Lokale AI**:
-  - **1-Klik Ingebouwde Lokale AI**: Haalt eenmalig `llama-server` (Windows x64) + **Qwen 2.5 0.5B (~398 MB)** of **Qwen 2.5 1.5B (~986 MB)** binnen zonder Ollama of API key.
-  - **Snel opschonen (0 MB offline)** werkt direct zonder download.
-  - Ondersteunt ook eigen **Ollama**, **Google Gemini API** (inclusief Vision per stap) en **OpenAI-compatibele API's**.
+- **Craft-geïnspireerde Responsive Studio UI (Lichte & Donkere modus)**: Warme papier-en-inkt uitstraling, directe **Licht / Donker** schakelaar, werkt strak op elk schermformaat (van smal half-scherm tot 4K), drag-and-drop stappenlijst, 60fps interactief canvas (klikpunt verplaatsen & privacy blur tekenen) en **Alles wissen**.
+- **Zwevende Opnamebalk Bovenaan het Scherm**: Verandert tijdens het opnemen in een compacte, altijd-zichtbare opnamebalk bovenaan het scherm (DPI-bestendig, versleepbaar, negeert kliks op zichzelf).
+- **Ingebouwde Handleidingen Bibliotheek**: Alle handleidingen worden automatisch lokaal opgeslagen in `Documenten\Guideslide-Projecten\`.
+- **100% Lokale AI & Lokale OCR (geen cloud-API's, geen externe .exe/.dll)**:
+  - **Ingebouwde pure-Rust AI (`candle`)**: Draait **Qwen 2.5 0.5B (~398 MB)** of **Qwen 2.5 1.5B (~986 MB)** rechtstreeks binnen `Guideslide.exe` op één los `.gguf`-databestand — zonder losse `llama-server.exe` of `.dll`-bestanden en dus zonder Windows Smart App Control meldingen.
+  - **Lokale Windows OCR (0 MB)**: Herkent knopteksten direct vanaf het screenshot met de ingebouwde Windows OCR-engine.
+  - **Snel opschonen (0 MB offline)** werkt direct zonder download, en eigen lokale **Ollama (`localhost`)** wordt optioneel ondersteund.
 - **Huisstijl & Sjabloon Importeren**:
   - Importeer direct vanuit een bestaand **Word (.docx)**, **PowerPoint (.pptx)**, **PDF (.pdf)** of **logo (.png/.jpg)**.
   - Haalt automatisch je **accentkleur, lettertype en bedrijfslogo** op.
