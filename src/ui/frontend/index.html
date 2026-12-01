@@ -369,7 +369,9 @@
                   <img id="stageImage" alt="Afbeelding bij stap" draggable="false">
                   <div id="blurLayer" class="overlay-layer"></div>
                   <div id="dragBlurPreview" class="drag-blur-preview" hidden></div>
-                  <div id="elementHighlight" class="element-highlight" hidden></div>
+                  <div id="elementHighlight" class="element-highlight" hidden>
+                    <span class="click-badge elem-corner-badge" id="elementBadge" hidden>1</span>
+                  </div>
                   <div id="clickMarker" class="click-marker" hidden>
                     <span class="click-badge" id="clickBadge">1</span>
                   </div>
@@ -382,7 +384,7 @@
                   <div class="seg-mini">
                     <button type="button" class="seg-mini-btn active" id="toolMoveClick" data-tool="move">
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/></svg>
-                      <span>Klikpunt</span>
+                      <span id="toolMoveClickLabel">Klikpunt</span>
                     </button>
                     <button type="button" class="seg-mini-btn" id="toolDrawBlur" data-tool="blur" title="Sleep een vak over gevoelige gegevens">
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="3" stroke-dasharray="3 3"/><path d="M9 9h6v6H9z"/></svg>
@@ -603,17 +605,43 @@
             </div>
           </div>
 
-          <div class="brand-strip">
-            <div class="brand-strip-info">
-              <strong id="exportTemplateStatus">Standaard opmaak</strong>
-              <span>Kies een Word-sjabloon (.dotx/.docx), PowerPoint-sjabloon (.potx/.pptx), thema (.thmx), PDF of logo.</span>
-            </div>
-            <div class="brand-strip-actions">
-              <button type="button" class="btn btn-surface" id="btnExportImportBrand">Huisstijl kiezen…</button>
-              <button type="button" class="btn btn-danger-soft" id="btnExportClearBrand" hidden>Verwijderen</button>
+          <div class="brand-formats-block">
+            <span class="rail-kicker">Huisstijl per formaat</span>
+            <div class="brand-format-list">
+              <div class="brand-format-row">
+                <div class="brand-format-meta">
+                  <strong>Word</strong>
+                  <span class="brand-file-pill" id="expWordFile">Standaard opmaak</span>
+                </div>
+                <div class="brand-format-actions">
+                  <button type="button" class="btn btn-surface btn-xs" data-import-brand="word">Kies .dotx/.docx…</button>
+                  <button type="button" class="btn btn-danger-soft btn-xs" id="expWordClear" data-clear-brand="word" hidden>Verwijderen</button>
+                </div>
+              </div>
+
+              <div class="brand-format-row">
+                <div class="brand-format-meta">
+                  <strong>PowerPoint</strong>
+                  <span class="brand-file-pill" id="expPptxFile">Standaard thema</span>
+                </div>
+                <div class="brand-format-actions">
+                  <button type="button" class="btn btn-surface btn-xs" data-import-brand="pptx">Kies .potx/.pptx…</button>
+                  <button type="button" class="btn btn-danger-soft btn-xs" id="expPptxClear" data-clear-brand="pptx" hidden>Verwijderen</button>
+                </div>
+              </div>
+
+              <div class="brand-format-row">
+                <div class="brand-format-meta">
+                  <strong>PDF, Video &amp; Web</strong>
+                  <span class="brand-file-pill" id="expGeneralFile">Standaard opmaak</span>
+                </div>
+                <div class="brand-format-actions">
+                  <button type="button" class="btn btn-surface btn-xs" data-import-brand="general">Kies logo / .thmx…</button>
+                  <button type="button" class="btn btn-danger-soft btn-xs" id="expGeneralClear" data-clear-brand="general" hidden>Verwijderen</button>
+                </div>
+              </div>
             </div>
           </div>
-          <div class="brand-active-badge" id="exportBrandBadge" hidden></div>
         </div>
 
         <div class="export-grid">
@@ -695,18 +723,50 @@
           <div class="brand-import-card">
             <div class="brand-import-top">
               <div>
-                <strong>Eigen huisstijl overnemen</strong>
-                <p class="muted-text">Kies een bestaand <strong>Word-sjabloon (.dotx/.docx)</strong>, <strong>PowerPoint-sjabloon (.potx/.pptx)</strong>, <strong>Office-thema (.thmx)</strong>, <strong>PDF</strong> of <strong>logo</strong>. Kleur, lettertype en logo worden automatisch overgenomen — bij een Word-sjabloon blijft je eigen briefpapier met kop- en voettekst behouden.</p>
+                <strong>Huisstijl per exportformaat</strong>
+                <p class="muted-text">Stel apart een <strong>Word-sjabloon (.dotx/.docx)</strong>, een <strong>PowerPoint-sjabloon (.potx/.pptx)</strong> en een <strong>logo / thema (.png, .pdf, .thmx)</strong> voor PDF, Video en Web in. Per formaat zie je direct welk bestand actief is.</p>
               </div>
               <div class="brand-logo-preview" id="brandLogoPreview" hidden>
                 <img id="brandLogoImg" alt="Geïmporteerd logo">
               </div>
             </div>
-            <div class="brand-import-actions">
-              <button type="button" class="btn btn-ink-pill" id="btnSettingsImportBrand">Huisstijl kiezen (.dotx, .potx, PDF of logo)</button>
-              <button type="button" class="btn btn-danger-soft" id="btnSettingsClearBrand" hidden>Huisstijl verwijderen</button>
+            <div class="brand-format-list">
+              <div class="brand-format-row">
+                <div class="brand-format-meta">
+                  <strong>Word (.dotx / .docx)</strong>
+                  <span class="brand-file-pill" id="setWordFile">Standaard opmaak</span>
+                </div>
+                <div class="brand-format-actions">
+                  <button type="button" class="btn btn-surface btn-xs" data-import-brand="word">Bestand kiezen…</button>
+                  <button type="button" class="btn btn-danger-soft btn-xs" id="setWordClear" data-clear-brand="word" hidden>Verwijderen</button>
+                </div>
+              </div>
+
+              <div class="brand-format-row">
+                <div class="brand-format-meta">
+                  <strong>PowerPoint (.potx / .pptx)</strong>
+                  <span class="brand-file-pill" id="setPptxFile">Standaard thema</span>
+                </div>
+                <div class="brand-format-actions">
+                  <button type="button" class="btn btn-surface btn-xs" data-import-brand="pptx">Bestand kiezen…</button>
+                  <button type="button" class="btn btn-danger-soft btn-xs" id="setPptxClear" data-clear-brand="pptx" hidden>Verwijderen</button>
+                </div>
+              </div>
+
+              <div class="brand-format-row">
+                <div class="brand-format-meta">
+                  <strong>PDF, Video &amp; Web (Logo / PDF / .thmx)</strong>
+                  <span class="brand-file-pill" id="setGeneralFile">Standaard opmaak</span>
+                </div>
+                <div class="brand-format-actions">
+                  <button type="button" class="btn btn-surface btn-xs" data-import-brand="general">Bestand kiezen…</button>
+                  <button type="button" class="btn btn-danger-soft btn-xs" id="setGeneralClear" data-clear-brand="general" hidden>Verwijderen</button>
+                </div>
+              </div>
             </div>
-            <div class="brand-active-badge" id="brandTemplateBadge" hidden></div>
+            <div class="brand-import-actions">
+              <button type="button" class="btn btn-danger-soft btn-xs" id="btnSettingsClearBrand" hidden>Alles terugzetten naar standaard</button>
+            </div>
           </div>
 
           <div class="field-group">

@@ -66,9 +66,158 @@ pub fn capture_monitor_at(x: i32, y: i32) -> Result<CapturedScreen, String> {
     capture_rect(monitor)
 }
 
+#[allow(dead_code)]
 #[cfg(windows)]
 pub fn capture_primary_monitor() -> Result<CapturedScreen, String> {
     capture_monitor_at(0, 0)
+}
+
+/// Returns the MonitorRect that contains the currently focused foreground window.
+#[cfg(windows)]
+pub fn foreground_monitor_rect() -> MonitorRect {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if !hwnd.0.is_null() {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                let r = info.rcMonitor;
+                return MonitorRect {
+                    left: r.left,
+                    top: r.top,
+                    width: (r.right - r.left).max(1),
+                    height: (r.bottom - r.top).max(1),
+                };
+            }
+        }
+    }
+    get_monitor_rect_at(0, 0)
+}
+
+/// Captures the monitor that currently contains the active foreground window.
+#[cfg(windows)]
+pub fn capture_foreground_monitor() -> Result<CapturedScreen, String> {
+    capture_rect(foreground_monitor_rect())
+}
+
+/// Returns `(app_name, window_title, window_rect)` for the active foreground window.
+#[cfg(windows)]
+pub fn foreground_window_info(
+    monitor: MonitorRect,
+) -> (String, String, Option<crate::model::NormRect>) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        GA_ROOT,
+    };
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return (String::new(), String::new(), None);
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if !root.0.is_null() { root } else { hwnd };
+
+        let mut title_buf = [0u16; 512];
+        let len = GetWindowTextW(target, &mut title_buf);
+        let title = String::from_utf16_lossy(&title_buf[..len as usize])
+            .trim()
+            .to_string();
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        let app_name = friendly_process_name(pid);
+
+        let mut rect = RECT::default();
+        let norm_rect = if GetWindowRect(target, &mut rect).is_ok() {
+            crate::model::NormRect::from_pixels(
+                rect.left - monitor.left,
+                rect.top - monitor.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                monitor.width as u32,
+                monitor.height as u32,
+            )
+        } else {
+            None
+        };
+
+        (app_name, title, norm_rect)
+    }
+}
+
+/// Queries Win32 `GetGUIThreadInfo` for the blinking text caret (`rcCaret`) in the foreground thread
+/// and returns a tight normalized input-field rectangle around it when available.
+#[cfg(windows)]
+pub fn focused_caret_rect(monitor: MonitorRect) -> Option<crate::model::NormRect> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        if tid == 0 {
+            return None;
+        }
+        let mut gti = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gti).is_err() {
+            return None;
+        }
+        let target = if !gti.hwndCaret.0.is_null() {
+            gti.hwndCaret
+        } else {
+            return None;
+        };
+        let rc = gti.rcCaret;
+        let ch = rc.bottom - rc.top;
+        if ch <= 0 || ch > 220 {
+            return None;
+        }
+        let mut tl = POINT {
+            x: rc.left,
+            y: rc.top,
+        };
+        let mut br = POINT {
+            x: rc.right,
+            y: rc.bottom,
+        };
+        if !ClientToScreen(target, &mut tl).as_bool() || !ClientToScreen(target, &mut br).as_bool() {
+            return None;
+        }
+
+        // Build a clean input-field highlight around the caret position
+        let box_h = (ch + 16).clamp(32, 84);
+        let box_w = ((monitor.width as f32 * 0.22).round() as i32).clamp(220, 420);
+        let box_x = (tl.x - box_w / 3).clamp(monitor.left, monitor.left + monitor.width - box_w);
+        let box_y = (tl.y - (box_h - ch) / 2).clamp(monitor.top, monitor.top + monitor.height - box_h);
+
+        crate::model::NormRect::from_pixels(
+            box_x - monitor.left,
+            box_y - monitor.top,
+            box_w,
+            box_h,
+            monitor.width as u32,
+            monitor.height as u32,
+        )
+    }
 }
 
 #[cfg(windows)]

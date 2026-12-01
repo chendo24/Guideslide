@@ -1307,6 +1307,16 @@ body.recording-mode { background: var(--bg-surface); }
   position: absolute; border: 2px solid var(--accent); background: var(--accent-soft);
   border-radius: 6px; pointer-events: none;
 }
+.element-highlight.typing-box {
+  background: rgba(var(--accent-r), var(--accent-g), var(--accent-b), 0.06);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.86);
+}
+.elem-corner-badge {
+  top: -11px;
+  right: -11px;
+}
+.elem-corner-badge.flip-bottom { top: auto; bottom: -11px; }
+.elem-corner-badge.flip-left { right: auto; left: -11px; }
 .click-marker {
   position: absolute; width: 34px; height: 34px; transform: translate(-50%, -50%);
   border-radius: 50%; border: 3px solid var(--accent); background: var(--accent-soft);
@@ -1833,14 +1843,41 @@ dialog::backdrop {
 .q-card:hover { border-color: var(--border-strong); }
 .q-card.active { border-color: var(--ink-primary); box-shadow: 0 0 0 1px var(--ink-primary); }
 
-.brand-strip {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+.brand-formats-block {
+  display: flex; flex-direction: column; gap: 7px;
   padding-top: 11px; border-top: 1px solid var(--border-hairline);
 }
-.brand-strip-info { display: flex; flex-direction: column; gap: 2px; flex: 1 1 240px; min-width: 0; }
-.brand-strip-info strong { font-size: 12.6px; }
-.brand-strip-info span { font-size: 11.4px; color: var(--ink-muted); }
-.brand-strip-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.brand-format-list {
+  display: flex; flex-direction: column; gap: 6px;
+}
+.brand-format-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+.brand-format-meta {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1 1 200px;
+}
+.brand-format-meta strong {
+  font-size: 12.2px; font-weight: 600; color: var(--ink-primary); white-space: nowrap;
+}
+.brand-file-pill {
+  font-size: 11.4px; font-weight: 500;
+  color: var(--ink-muted);
+  background: var(--bg-inset);
+  padding: 2px 8px; border-radius: 99px;
+  max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.brand-file-pill.active {
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  font-weight: 600;
+}
+.brand-format-actions {
+  display: flex; align-items: center; gap: 5px; flex-shrink: 0;
+}
 
 .btn-danger-soft {
   background: var(--rec-red-soft);

@@ -595,6 +595,7 @@ fn handle_ipc(
                         "options" => push_js(webview, "switch_view", json!({ "view": "editor", "drawer": "options" })),
                         "ai-menu" => push_js(webview, "switch_view", json!({ "view": "editor", "popover": "ai" })),
                         "select" => push_js(webview, "switch_view", json!({ "view": "editor", "open_select": "inspKind" })),
+                        "typing" => push_js(webview, "switch_view", json!({ "view": "editor", "step_index": 1 })),
                         "progress" => push_js(webview, "progress", json!({ "task": "ai_polish", "progress": 0.48, "text": "Stap 2 van 4 verbeteren…", "cancellable": true })),
                         "export" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "export" })),
                         "export-toast" => {
@@ -825,6 +826,13 @@ fn handle_ipc(
                             if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
                                 step.click_pos = Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
                             }
+                        }
+                    }
+                    if let Some(er_val) = msg.payload.get("element_rect") {
+                        if er_val.is_null() {
+                            step.ui_info.element_rect = None;
+                        } else if let Ok(rect) = serde_json::from_value::<NormRect>(er_val.clone()) {
+                            step.ui_info.element_rect = Some(rect);
                         }
                     }
                     if let Some(rects_val) = msg.payload.get("blur_rects") {
@@ -1303,19 +1311,40 @@ fn handle_ipc(
             });
         }
         "import_brand" => {
-            let Some(path) = rfd::FileDialog::new()
-                .add_filter(
-                    "Alle huisstijlen & sjablonen (.dotx, .potx, .docx, .pptx, .thmx, .pdf, logo)",
-                    &[
-                        "dotx", "dotm", "docx", "docm", "potx", "potm", "pptx", "pptm", "thmx",
-                        "pdf", "png", "jpg", "jpeg",
-                    ],
-                )
-                .add_filter("Word-sjabloon of document (.dotx, .dotm, .docx)", &["dotx", "dotm", "docx", "docm"])
-                .add_filter("PowerPoint-sjabloon of presentatie (.potx, .potm, .pptx)", &["potx", "potm", "pptx", "pptm"])
-                .add_filter("Office-thema, PDF of logo (.thmx, .pdf, .png, .jpg)", &["thmx", "pdf", "png", "jpg", "jpeg"])
-                .pick_file()
-            else {
+            let target = msg.payload["target"].as_str().unwrap_or("all");
+            let dialog = match target {
+                "word" => rfd::FileDialog::new()
+                    .set_title("Kies een Word-sjabloon (.dotx, .dotm, .docx)")
+                    .add_filter(
+                        "Word-sjabloon of document (.dotx, .dotm, .docx, .docm)",
+                        &["dotx", "dotm", "docx", "docm"],
+                    ),
+                "pptx" => rfd::FileDialog::new()
+                    .set_title("Kies een PowerPoint-sjabloon (.potx, .potm, .pptx)")
+                    .add_filter(
+                        "PowerPoint-sjabloon of presentatie (.potx, .potm, .pptx, .pptm)",
+                        &["potx", "potm", "pptx", "pptm"],
+                    ),
+                "general" => rfd::FileDialog::new()
+                    .set_title("Kies een logo, PDF of Office-thema (.png, .jpg, .pdf, .thmx)")
+                    .add_filter(
+                        "Logo, PDF of Office-thema (.png, .jpg, .pdf, .thmx)",
+                        &["png", "jpg", "jpeg", "pdf", "thmx"],
+                    ),
+                _ => rfd::FileDialog::new()
+                    .set_title("Kies een huisstijl of sjabloon")
+                    .add_filter(
+                        "Alle huisstijlen & sjablonen (.dotx, .potx, .docx, .pptx, .thmx, .pdf, logo)",
+                        &[
+                            "dotx", "dotm", "docx", "docm", "potx", "potm", "pptx", "pptm", "thmx",
+                            "pdf", "png", "jpg", "jpeg",
+                        ],
+                    )
+                    .add_filter("Word-sjabloon (.dotx, .dotm, .docx)", &["dotx", "dotm", "docx", "docm"])
+                    .add_filter("PowerPoint-sjabloon (.potx, .potm, .pptx)", &["potx", "potm", "pptx", "pptm"])
+                    .add_filter("Office-thema, PDF of logo (.thmx, .pdf, .png, .jpg)", &["thmx", "pdf", "png", "jpg", "jpeg"]),
+            };
+            let Some(path) = dialog.pick_file() else {
                 return;
             };
 
@@ -1350,21 +1379,40 @@ fn handle_ipc(
             }
         }
         "clear_brand" => {
+            let target = msg.payload["target"].as_str().unwrap_or("all");
             if let Ok(mut st) = shared.lock() {
-                brand_import::clear_imported_brand(&mut st.settings.branding);
+                brand_import::clear_brand_target(&mut st.settings.branding, target);
                 st.project.branding = st.settings.branding.clone();
                 let _ = st.settings.save();
                 let dir = st.project_dir.clone();
                 let _ = st.project.save_to_dir(&dir);
             }
+            let (title, message) = match target {
+                "word" => (
+                    "Word-sjabloon verwijderd",
+                    "Word-exports gebruiken nu weer de standaard opmaak.",
+                ),
+                "pptx" => (
+                    "PowerPoint-sjabloon verwijderd",
+                    "PowerPoint-exports gebruiken nu weer het standaard thema.",
+                ),
+                "general" => (
+                    "Logo & thema verwijderd",
+                    "PDF-, video- en webexports gebruiken weer de standaard opmaak.",
+                ),
+                _ => (
+                    "Huisstijl verwijderd",
+                    "Alle ingestelde sjablonen en logo's zijn verwijderd.",
+                ),
+            };
             push_snapshot(shared, webview, recorder.as_ref());
             push_js(
                 webview,
                 "toast",
                 json!({
                     "kind": "info",
-                    "title": "Huisstijl verwijderd",
-                    "message": "Je eigen sjabloon en logo zijn verwijderd. De standaard opmaak is weer actief."
+                    "title": title,
+                    "message": message
                 }),
             );
         }
@@ -1625,14 +1673,44 @@ fn handle_recorder_event(
                 mask_typed,
                 title,
                 description,
+                screenshot_file,
+                image_width,
+                image_height,
+                ui_info,
+                click_pos,
             } => {
                 let auto_blur = st.settings.auto_blur_passwords;
+                let pdir = st.project_dir.clone();
                 if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
                     s.kind = StepKind::TypeText;
                     s.typed_text = typed_text;
                     s.mask_typed_text = mask_typed;
                     s.title = title.clone();
                     s.description = description;
+                    s.ui_info = ui_info;
+                    if let Some(cp) = click_pos {
+                        s.click_pos = Some(cp);
+                    }
+                    // Hide click bullseye on typing steps so it never covers the typed text!
+                    s.show_click_indicator = false;
+                    s.show_element_highlight = s.ui_info.element_rect.is_some();
+
+                    // Replace the pre-typing empty-field screenshot with the fresh pre-Enter/post-typing shot
+                    if let Some(new_rel) = screenshot_file {
+                        if let Some(old_rel) = s.screenshot_file.as_ref() {
+                            if old_rel != &new_rel {
+                                let _ = std::fs::remove_file(pdir.join(old_rel));
+                            }
+                        }
+                        s.screenshot_file = Some(new_rel);
+                        if let Some(iw) = image_width {
+                            s.image_width = iw;
+                        }
+                        if let Some(ih) = image_height {
+                            s.image_height = ih;
+                        }
+                    }
+
                     if mask_typed && auto_blur {
                         if let Some(er) = s.ui_info.element_rect {
                             if !s.blur_rects.contains(&er) {

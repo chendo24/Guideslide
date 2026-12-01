@@ -237,9 +237,21 @@ pub fn draw_step_annotations(
             let rw = (er.w * w).round() as i32 + pad * 2;
             let rh = (er.h * h).round() as i32 + pad * 2;
 
-            draw_filled_rect(img, rx, ry, rw, rh, Rgba([ar, ag, ab, 32]));
+            // Subtle highlight around input fields (lighter tint when no click dot so typed text stays crystal clear)
+            let fill_alpha = if step.show_click_indicator { 32 } else { 18 };
+            draw_filled_rect(img, rx, ry, rw, rh, Rgba([ar, ag, ab, fill_alpha]));
             let border = (3.0 * scale).round().max(2.0) as i32;
             draw_rect_outline(img, rx, ry, rw, rh, border, Rgba([ar, ag, ab, 235]));
+
+            // For typing steps (highlight box without click bullseye), place the numbered badge cleanly
+            // at the top-right corner of the highlight border — never covering the typed text!
+            if !step.show_click_indicator && branding.show_step_numbers && step_number > 0 {
+                let badge_r = 16.0 * scale;
+                let margin = badge_r + 6.0 * scale;
+                let bx = ((rx + rw) as f32 + 2.0 * scale).clamp(margin, (w - margin).max(margin));
+                let by = (ry as f32 - 2.0 * scale).clamp(margin, (h - margin).max(margin));
+                draw_step_badge_at(img, bx, by, badge_r, scale, [ar, ag, ab], fonts, step_number);
+            }
         }
     }
 
@@ -305,34 +317,53 @@ pub fn draw_step_annotations(
                 })
                 .clamp(margin, (h - margin).max(margin));
 
-                // Drop shadow
-                draw_filled_circle_aa(img, bx + 1.5 * scale, by + 2.5 * scale, badge_r + 2.0 * scale, Rgba([15, 23, 42, 90]));
-                // White ring + accent badge
-                draw_filled_circle_aa(img, bx, by, badge_r + 2.5 * scale, Rgba([255, 255, 255, 255]));
-                draw_filled_circle_aa(img, bx, by, badge_r, Rgba([ar, ag, ab, 255]));
-
-                let num_txt = step_number.to_string();
-                let font_px = if step_number >= 10 {
-                    15.5 * scale
-                } else {
-                    18.0 * scale
-                };
-                let tw = measure_text_width(fonts, true, font_px, &num_txt);
-                let tx = (bx - tw * 0.5).round() as i32;
-                let ty = (by - font_px * 0.54).round() as i32;
-                draw_text_rgba(
-                    img,
-                    fonts,
-                    true,
-                    font_px,
-                    tx,
-                    ty,
-                    &num_txt,
-                    Rgba([255, 255, 255, 255]),
-                );
+                draw_step_badge_at(img, bx, by, badge_r, scale, [ar, ag, ab], fonts, step_number);
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_step_badge_at(
+    img: &mut RgbaImage,
+    bx: f32,
+    by: f32,
+    badge_r: f32,
+    scale: f32,
+    accent: [u8; 3],
+    fonts: &FontSet,
+    step_number: usize,
+) {
+    let [ar, ag, ab] = accent;
+    draw_filled_circle_aa(
+        img,
+        bx + 1.5 * scale,
+        by + 2.5 * scale,
+        badge_r + 2.0 * scale,
+        Rgba([15, 23, 42, 90]),
+    );
+    draw_filled_circle_aa(img, bx, by, badge_r + 2.5 * scale, Rgba([255, 255, 255, 255]));
+    draw_filled_circle_aa(img, bx, by, badge_r, Rgba([ar, ag, ab, 255]));
+
+    let num_txt = step_number.to_string();
+    let font_px = if step_number >= 10 {
+        15.5 * scale
+    } else {
+        18.0 * scale
+    };
+    let tw = measure_text_width(fonts, true, font_px, &num_txt);
+    let tx = (bx - tw * 0.5).round() as i32;
+    let ty = (by - font_px * 0.54).round() as i32;
+    draw_text_rgba(
+        img,
+        fonts,
+        true,
+        font_px,
+        tx,
+        ty,
+        &num_txt,
+        Rgba([255, 255, 255, 255]),
+    );
 }
 
 /// Genuine irreversible privacy pixelation + box blur on a rectangular region.

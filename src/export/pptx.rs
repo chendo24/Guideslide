@@ -550,6 +550,27 @@ fn build_step_slide_xml(
                     accent,
                 ));
                 next_id += 1;
+
+                // For typing steps (highlight box without click ring), place the step badge cleanly
+                // on the top-right corner of the input box so typed text stays unobstructed!
+                if !step.show_click_indicator && project.branding.show_step_numbers {
+                    let badge_d = 240_000i64;
+                    let bx = (ex + ew - badge_d / 2)
+                        .clamp(pic_x + 20_000, (pic_x + pic_w - badge_d - 20_000).max(pic_x + 20_000));
+                    let by = (ey - badge_d / 2)
+                        .clamp(pic_y + 20_000, (pic_y + pic_h - badge_d - 20_000).max(pic_y + 20_000));
+                    shapes.push_str(&badge_ellipse(
+                        next_id,
+                        "StepBadge",
+                        bx,
+                        by,
+                        badge_d,
+                        badge_d,
+                        accent,
+                        &step_num.to_string(),
+                    ));
+                    next_id += 1;
+                }
             }
         }
 

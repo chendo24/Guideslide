@@ -92,7 +92,7 @@ pub fn create_demo_project(project_dir: &Path, branding: BrandingConfig) -> Resu
         mask_typed_text: false,
         crop_mode: CropMode::SmartZoom,
         zoom_level: 1.5,
-        show_click_indicator: true,
+        show_click_indicator: false,
         show_element_highlight: true,
         blur_rects: vec![],
         duration_secs: 4.5,

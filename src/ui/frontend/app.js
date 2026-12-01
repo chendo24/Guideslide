@@ -19,6 +19,7 @@ const state = {
   view: 'editor',        // 'library' | 'editor'
   editorMode: 'step',    // 'step' | 'document'
   selectedStepId: null,
+  lastSelectedStepIdx: 0,
   editingOverview: false,
   railCollapsed: false,
   railOverlayOpen: false,
@@ -283,6 +284,10 @@ window.__gs_receive = function (msg) {
       if (data.mode === 'document' || data.mode === 'step') {
         state.editorMode = data.mode;
       }
+      if (typeof data.step_index === 'number' && state.project?.steps?.[data.step_index]) {
+        state.selectedStepId = state.project.steps[data.step_index].id;
+        state.editingOverview = false;
+      }
       renderViewVisibility();
       renderEditor();
       if (data.modal === 'export') {
@@ -351,10 +356,18 @@ function ensureSelectionValid() {
   const steps = state.project?.steps || [];
   if (steps.length === 0) {
     state.selectedStepId = null;
+    state.lastSelectedStepIdx = 0;
     return;
   }
-  if (!state.selectedStepId || !steps.some((s) => s.id === state.selectedStepId)) {
-    state.selectedStepId = steps[0].id;
+  const idx = state.selectedStepId
+    ? steps.findIndex((s) => s.id === state.selectedStepId)
+    : -1;
+  if (idx >= 0) {
+    state.lastSelectedStepIdx = idx;
+  } else {
+    const fallbackIdx = Math.min(Math.max(0, state.lastSelectedStepIdx || 0), steps.length - 1);
+    state.selectedStepId = steps[fallbackIdx].id;
+    state.lastSelectedStepIdx = fallbackIdx;
   }
 }
 
@@ -866,9 +879,15 @@ function renderFocusStage(steps) {
   document.getElementById('btnClearBlurs').hidden = blurCount === 0;
   document.getElementById('blurCount').textContent = blurCount;
 
+  const isTypingHighlightMode = step.kind === 'TypeText' && !step.show_click_indicator;
+  const moveLbl = document.getElementById('toolMoveClickLabel');
+  if (moveLbl) moveLbl.textContent = isTypingHighlightMode ? 'Focus' : 'Klikpunt';
+
   document.getElementById('stageHint').textContent =
     state.tool === 'move'
-      ? 'Klik op de afbeelding om het klikpunt te verplaatsen.'
+      ? isTypingHighlightMode
+        ? 'Klik op het invoerveld in de afbeelding om de focus en het kader te verplaatsen.'
+        : 'Klik op de afbeelding om het klikpunt te verplaatsen.'
       : 'Sleep een vak over namen, bedragen of gevoelige gegevens om ze onleesbaar te maken.';
 
   const img = document.getElementById('stageImage');
@@ -934,17 +953,29 @@ function applyStageOverlays(step, stepNum) {
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   };
 
-  // Element highlight box
+  // Element highlight box (with neat corner step badge when there is no click bullseye, e.g. TypeText!)
   const hl = document.getElementById('elementHighlight');
+  const hlBadge = document.getElementById('elementBadge');
   const er = step.show_element_highlight && step.ui_info?.element_rect ? mapRect(step.ui_info.element_rect) : null;
   if (er) {
     hl.hidden = false;
+    hl.classList.toggle('typing-box', !step.show_click_indicator);
     hl.style.left = `${er.x * 100}%`;
     hl.style.top = `${er.y * 100}%`;
     hl.style.width = `${er.w * 100}%`;
     hl.style.height = `${er.h * 100}%`;
+    if (hlBadge) {
+      const showCornerBadge = !step.show_click_indicator && Boolean(state.settings?.branding?.show_step_numbers);
+      hlBadge.hidden = !showCornerBadge;
+      if (showCornerBadge) {
+        hlBadge.textContent = stepNum;
+        hlBadge.classList.toggle('flip-bottom', er.y < 0.08);
+        hlBadge.classList.toggle('flip-left', er.x + er.w > 0.94);
+      }
+    }
   } else {
     hl.hidden = true;
+    if (hlBadge) hlBadge.hidden = true;
   }
 
   // Click circle + auto-flipping badge
@@ -1063,6 +1094,25 @@ function renderDocumentView(steps) {
       const sy = 1 / crop.h;
       const imgTransform = `scale(${sx}, ${sy}) translate(${-crop.x * 100}%, ${-crop.y * 100}%)`;
 
+      let hlHtml = '';
+      if (step.show_element_highlight && step.ui_info?.element_rect) {
+        const r = step.ui_info.element_rect;
+        const x0 = Math.max(0, Math.min(1, (r.x - crop.x) / crop.w));
+        const y0 = Math.max(0, Math.min(1, (r.y - crop.y) / crop.h));
+        const x1 = Math.max(0, Math.min(1, (r.x + r.w - crop.x) / crop.w));
+        const y1 = Math.max(0, Math.min(1, (r.y + r.h - crop.y) / crop.h));
+        if (x1 - x0 >= 0.004 && y1 - y0 >= 0.004) {
+          const isTypingBox = !step.show_click_indicator;
+          const flipB = y0 < 0.08 ? ' flip-bottom' : '';
+          const flipL = x1 > 0.94 ? ' flip-left' : '';
+          hlHtml = `
+            <div class="element-highlight${isTypingBox ? ' typing-box' : ''}" style="left:${x0 * 100}%;top:${y0 * 100}%;width:${(x1 - x0) * 100}%;height:${(y1 - y0) * 100}%">
+              ${isTypingBox && showStepNumbers ? `<span class="click-badge elem-corner-badge${flipB}${flipL}">${idx + 1}</span>` : ''}
+            </div>
+          `;
+        }
+      }
+
       let markerHtml = '';
       if (step.show_click_indicator && step.click_pos) {
         const mx = (step.click_pos[0] - crop.x) / crop.w;
@@ -1081,6 +1131,7 @@ function renderDocumentView(steps) {
       shotHtml = `
         <div class="doc-step-shot" data-edit-step="${step.id}" title="Klik om in Stap-modus te bewerken">
           <img src="${stepShotUrl(step, false)}" alt="" loading="lazy" style="transform:${imgTransform}">
+          ${hlHtml}
           ${markerHtml}
           <span class="doc-step-shot-hover">Klik om afbeelding te bewerken</span>
         </div>
@@ -1237,6 +1288,33 @@ function openSettingsModal(stab = 'branding') {
   document.getElementById('settingsDialog').showModal();
 }
 
+function syncBrandFormatSlots(b) {
+  const wordName = b.docx_template_path ? (b.docx_source_name || b.template_source_name || 'Word-sjabloon') : null;
+  const pptxName = b.pptx_template_path ? (b.pptx_source_name || b.template_source_name || 'PowerPoint-sjabloon') : null;
+  const genName = b.logo_path || b.logo_source_name ? (b.logo_source_name || 'Eigen bedrijfslogo') : null;
+
+  const setSlot = (pillId, clearId, activeName, fallbackLabel) => {
+    const pill = document.getElementById(pillId);
+    const clearBtn = document.getElementById(clearId);
+    if (pill) {
+      pill.textContent = activeName || fallbackLabel;
+      pill.title = activeName || fallbackLabel;
+      pill.classList.toggle('active', Boolean(activeName));
+    }
+    if (clearBtn) clearBtn.hidden = !activeName;
+  };
+
+  setSlot('expWordFile', 'expWordClear', wordName, 'Standaard opmaak');
+  setSlot('expPptxFile', 'expPptxClear', pptxName, 'Standaard thema');
+  setSlot('expGeneralFile', 'expGeneralClear', genName, 'Standaard opmaak');
+
+  setSlot('setWordFile', 'setWordClear', wordName, 'Standaard opmaak');
+  setSlot('setPptxFile', 'setPptxClear', pptxName, 'Standaard thema');
+  setSlot('setGeneralFile', 'setGeneralClear', genName, 'Standaard opmaak');
+
+  return { wordName, pptxName, genName, hasAny: Boolean(wordName || pptxName || genName) };
+}
+
 function syncSettingsDialogValues() {
   if (!state.settings) return;
   const s = state.settings;
@@ -1265,29 +1343,12 @@ function syncSettingsDialogValues() {
   document.getElementById('setShowNumbers').checked = Boolean(s.branding.show_step_numbers);
 
   const hasLogo = Boolean(s.branding.logo_path);
-  const hasDocxTpl = Boolean(s.branding.docx_template_path);
-  const hasPptxTpl = Boolean(s.branding.pptx_template_path);
-  const srcName = s.branding.template_source_name;
-  const hasAnyBrand = hasLogo || hasDocxTpl || hasPptxTpl || Boolean(srcName);
   document.getElementById('brandLogoPreview').hidden = !hasLogo;
   if (hasLogo) {
     document.getElementById('brandLogoImg').src = `/api/brand/logo?v=${state.imgRev}`;
   }
-  document.getElementById('btnSettingsClearBrand').hidden = !hasAnyBrand;
-
-  const tplBadge = document.getElementById('brandTemplateBadge');
-  if (hasDocxTpl && srcName) {
-    tplBadge.hidden = false;
-    tplBadge.textContent = `Word-sjabloon actief: ${srcName} — Word-exports gebruiken jouw eigen kop- en voettekst en opmaak.`;
-  } else if (hasPptxTpl && srcName) {
-    tplBadge.hidden = false;
-    tplBadge.textContent = `PowerPoint-sjabloon actief: ${srcName} — thema, kleuren en lettertype worden automatisch meegenomen.`;
-  } else if (srcName) {
-    tplBadge.hidden = false;
-    tplBadge.textContent = `Huisstijl overgenomen uit: ${srcName}`;
-  } else {
-    tplBadge.hidden = true;
-  }
+  const { hasAny } = syncBrandFormatSlots(s.branding || {});
+  document.getElementById('btnSettingsClearBrand').hidden = !hasAny;
 
   document.getElementById('setDefCrop').value = s.default_crop_mode || 'SmartZoom';
   document.getElementById('setDefZoom').value = s.default_zoom_level || 1.55;
@@ -1310,39 +1371,12 @@ function syncExportDialogValues() {
   });
 
   const b = state.settings.branding || {};
-  const statusEl = document.getElementById('exportTemplateStatus');
+  const { wordName } = syncBrandFormatSlots(b);
   const docxDesc = document.getElementById('docxCardDesc');
-  const expBadge = document.getElementById('exportBrandBadge');
-  const expClearBtn = document.getElementById('btnExportClearBrand');
-  const hasAnyBrand = Boolean(b.docx_template_path || b.pptx_template_path || b.logo_path || b.template_source_name);
-  if (expClearBtn) expClearBtn.hidden = !hasAnyBrand;
-
-  if (b.docx_template_path && b.template_source_name) {
-    statusEl.textContent = `Word-sjabloon actief: ${b.template_source_name}`;
-    docxDesc.textContent = `Plaatst je handleiding direct in '${b.template_source_name}' met behoud van kop- en voettekst.`;
-    if (expBadge) {
-      expBadge.hidden = false;
-      expBadge.textContent = `Huisstijl actief uit '${b.template_source_name}' — kop- en voettekst, kleur${b.logo_path ? ' en logo' : ''} worden automatisch meegenomen.`;
-    }
-  } else if (b.pptx_template_path && b.template_source_name) {
-    statusEl.textContent = `PowerPoint-sjabloon actief: ${b.template_source_name}`;
-    docxDesc.textContent = 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en jouw huisstijlkleur.';
-    if (expBadge) {
-      expBadge.hidden = false;
-      expBadge.textContent = `PowerPoint-sjabloon actief uit '${b.template_source_name}' — thema, kleur${b.logo_path ? ' en logo' : ''} worden automatisch meegenomen.`;
-    }
-  } else if (b.template_source_name || b.logo_path) {
-    const label = b.template_source_name || 'eigen logo';
-    statusEl.textContent = `Huisstijl actief uit: ${label}`;
-    docxDesc.textContent = 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en jouw eigen huisstijl.';
-    if (expBadge) {
-      expBadge.hidden = false;
-      expBadge.textContent = `Huisstijl actief uit '${label}' — kleur${b.logo_path ? ' en logo' : ''} zijn overgenomen.`;
-    }
-  } else {
-    statusEl.textContent = 'Standaard opmaak';
-    docxDesc.textContent = 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en optioneel jouw eigen briefpapier.';
-    if (expBadge) expBadge.hidden = true;
+  if (docxDesc) {
+    docxDesc.textContent = wordName
+      ? `Plaatst je handleiding direct in '${wordName}' met behoud van kop- en voettekst.`
+      : 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en optioneel jouw eigen briefpapier.';
   }
 }
 
@@ -1747,7 +1781,15 @@ function wireEvents() {
   });
   document.getElementById('btnStepDel').addEventListener('click', () => {
     const sel = getSelectedStep();
-    if (sel) sendIpc('delete_step', { id: sel.step.id });
+    if (!sel) return;
+    const steps = state.project?.steps || [];
+    // Countdown deletion: deleting slide 12 -> move to 11 -> 10 -> ... -> 1!
+    const nextSel = sel.idx > 0
+      ? steps[sel.idx - 1]
+      : steps[sel.idx + 1] || null;
+    state.selectedStepId = nextSel ? nextSel.id : null;
+    state.lastSelectedStepIdx = sel.idx > 0 ? sel.idx - 1 : 0;
+    sendIpc('delete_step', { id: sel.step.id });
   });
 
   // Step Sheet Inline Fields
@@ -1794,7 +1836,15 @@ function wireEvents() {
     const sel = getSelectedStep();
     if (!sel) return;
     sel.step.kind = e.target.value;
-    sendIpc('update_step', { id: sel.step.id, kind: sel.step.kind });
+    const payload = { id: sel.step.id, kind: sel.step.kind };
+    if (sel.step.kind === 'TypeText') {
+      sel.step.show_click_indicator = false;
+      payload.show_click_indicator = false;
+    } else if (sel.step.kind === 'LeftClick' || sel.step.kind === 'RightClick' || sel.step.kind === 'DoubleClick') {
+      sel.step.show_click_indicator = true;
+      payload.show_click_indicator = true;
+    }
+    sendIpc('update_step', payload);
     renderEditor();
   });
 
@@ -1886,15 +1936,41 @@ function wireEvents() {
     const pt = screenToOrig(ev.clientX, ev.clientY, sel.step);
 
     if (state.tool === 'move') {
-      sel.step.click_pos = [pt.ox, pt.oy];
-      sel.step.show_click_indicator = true;
-      applyStageOverlays(sel.step, sel.idx + 1);
-      syncOptionsDrawer(sel);
-      sendIpc('update_step', {
-        id: sel.step.id,
-        click_pos: [pt.ox, pt.oy],
-        show_click_indicator: true,
-      });
+      if (sel.step.kind === 'TypeText' && !sel.step.show_click_indicator) {
+        // On typing steps, clicking repositions the zoom focus & input-field highlight frame
+        // WITHOUT placing a click bullseye over the typed text!
+        sel.step.click_pos = [pt.ox, pt.oy];
+        const prevRect = sel.step.ui_info?.element_rect;
+        const rw = prevRect && prevRect.w > 0.03 && prevRect.w < 0.70 ? prevRect.w : 0.24;
+        const rh = prevRect && prevRect.h > 0.015 && prevRect.h < 0.25 ? prevRect.h : 0.048;
+        const newRect = {
+          x: Math.max(0, Math.min(1 - rw, pt.ox - rw / 2)),
+          y: Math.max(0, Math.min(1 - rh, pt.oy - rh / 2)),
+          w: rw,
+          h: rh,
+        };
+        if (!sel.step.ui_info) sel.step.ui_info = {};
+        sel.step.ui_info.element_rect = newRect;
+        sel.step.show_element_highlight = true;
+        applyStageOverlays(sel.step, sel.idx + 1);
+        syncOptionsDrawer(sel);
+        sendIpc('update_step', {
+          id: sel.step.id,
+          click_pos: [pt.ox, pt.oy],
+          element_rect: newRect,
+          show_element_highlight: true,
+        });
+      } else {
+        sel.step.click_pos = [pt.ox, pt.oy];
+        sel.step.show_click_indicator = true;
+        applyStageOverlays(sel.step, sel.idx + 1);
+        syncOptionsDrawer(sel);
+        sendIpc('update_step', {
+          id: sel.step.id,
+          click_pos: [pt.ox, pt.oy],
+          show_click_indicator: true,
+        });
+      }
     } else if (state.tool === 'blur') {
       state.blurDrag = { start: pt, cur: pt };
       dragBox.hidden = false;
@@ -1999,10 +2075,13 @@ function wireEvents() {
     closeDialogAnimated(exportDlg);
     sendIpc('export_docx', { image_quality: state.settings?.export_image_quality || 92 });
   });
-  document.getElementById('btnExportImportBrand').addEventListener('click', () => sendIpc('import_brand'));
-  document.getElementById('btnExportClearBrand').addEventListener('click', () => sendIpc('clear_brand'));
-  document.getElementById('btnSettingsImportBrand').addEventListener('click', () => sendIpc('import_brand'));
-  document.getElementById('btnSettingsClearBrand').addEventListener('click', () => sendIpc('clear_brand'));
+  document.querySelectorAll('[data-import-brand]').forEach((btn) => {
+    btn.addEventListener('click', () => sendIpc('import_brand', { target: btn.dataset.importBrand || 'all' }));
+  });
+  document.querySelectorAll('[data-clear-brand]').forEach((btn) => {
+    btn.addEventListener('click', () => sendIpc('clear_brand', { target: btn.dataset.clearBrand || 'all' }));
+  });
+  document.getElementById('btnSettingsClearBrand').addEventListener('click', () => sendIpc('clear_brand', { target: 'all' }));
   document.getElementById('btnDoExportPdf').addEventListener('click', () => {
     closeDialogAnimated(exportDlg);
     sendIpc('export_pdf', { image_quality: state.settings?.export_image_quality || 92 });

@@ -63,26 +63,78 @@ pub fn import_brand_from_file(
     }
 }
 
+#[allow(dead_code)]
 pub fn clear_imported_brand(branding: &mut BrandingConfig) {
-    if let Some(ref tpl) = branding.docx_template_path {
-        let _ = fs::remove_file(tpl);
-    }
-    if let Some(ref tpl) = branding.pptx_template_path {
-        let _ = fs::remove_file(tpl);
-    }
-    if let Some(ref logo) = branding.logo_path {
-        let _ = fs::remove_file(logo);
-    }
-    let assets_dir = brand_assets_dir();
-    let _ = fs::remove_file(assets_dir.join("template.docx"));
-    let _ = fs::remove_file(assets_dir.join("template.potx"));
-    let _ = fs::remove_file(assets_dir.join("logo.png"));
+    clear_brand_target(branding, "all");
+}
 
-    branding.logo_path = None;
-    branding.docx_template_path = None;
-    branding.pptx_template_path = None;
-    branding.template_source_name = None;
-    branding.font_name = "Segoe UI".to_string();
+/// Clears either a single format slot (`"word"`, `"pptx"`, `"general"`) or `"all"`.
+pub fn clear_brand_target(branding: &mut BrandingConfig, target: &str) {
+    let assets_dir = brand_assets_dir();
+    match target {
+        "word" => {
+            if let Some(ref tpl) = branding.docx_template_path {
+                let _ = fs::remove_file(tpl);
+            }
+            let _ = fs::remove_file(assets_dir.join("template.docx"));
+            branding.docx_template_path = None;
+            branding.docx_source_name = None;
+        }
+        "pptx" => {
+            if let Some(ref tpl) = branding.pptx_template_path {
+                let _ = fs::remove_file(tpl);
+            }
+            let _ = fs::remove_file(assets_dir.join("template.potx"));
+            branding.pptx_template_path = None;
+            branding.pptx_source_name = None;
+        }
+        "general" => {
+            if let Some(ref logo) = branding.logo_path {
+                let _ = fs::remove_file(logo);
+            }
+            let _ = fs::remove_file(assets_dir.join("logo.png"));
+            branding.logo_path = None;
+            branding.logo_source_name = None;
+        }
+        _ => {
+            if let Some(ref tpl) = branding.docx_template_path {
+                let _ = fs::remove_file(tpl);
+            }
+            if let Some(ref tpl) = branding.pptx_template_path {
+                let _ = fs::remove_file(tpl);
+            }
+            if let Some(ref logo) = branding.logo_path {
+                let _ = fs::remove_file(logo);
+            }
+            let _ = fs::remove_file(assets_dir.join("template.docx"));
+            let _ = fs::remove_file(assets_dir.join("template.potx"));
+            let _ = fs::remove_file(assets_dir.join("logo.png"));
+
+            branding.logo_path = None;
+            branding.logo_source_name = None;
+            branding.docx_template_path = None;
+            branding.docx_source_name = None;
+            branding.pptx_template_path = None;
+            branding.pptx_source_name = None;
+            branding.template_source_name = None;
+            branding.font_name = "Segoe UI".to_string();
+        }
+    }
+
+    // Keep legacy `template_source_name` synced cleanly
+    if branding.docx_template_path.is_none()
+        && branding.pptx_template_path.is_none()
+        && branding.logo_path.is_none()
+    {
+        branding.template_source_name = None;
+        branding.font_name = "Segoe UI".to_string();
+    } else {
+        branding.template_source_name = branding
+            .docx_source_name
+            .clone()
+            .or_else(|| branding.pptx_source_name.clone())
+            .or_else(|| branding.logo_source_name.clone());
+    }
 }
 
 fn import_from_docx(
@@ -102,11 +154,12 @@ fn import_from_docx(
         );
     }
 
-    // Copy the full .docx template so Word exports inject content directly into the user's real letterhead!
+    // Copy the full Word template so Word exports inject content directly into the user's real letterhead!
     let template_dest = assets_dir.join("template.docx");
     fs::copy(source_path, &template_dest)
         .map_err(|e| format!("Kon Word-sjabloon niet opslaan: {e}"))?;
     branding.docx_template_path = Some(template_dest.to_string_lossy().to_string());
+    branding.docx_source_name = Some(source_name.to_string());
     branding.template_source_name = Some(source_name.to_string());
 
     let mut found_color: Option<[u8; 3]> = None;
@@ -132,15 +185,18 @@ fn import_from_docx(
         }
     }
 
-    // 2. Extract company logo from word/media/ (preferring images referenced in header*.xml.rels)
-    if let Some(logo_bytes) = extract_best_zip_logo(&mut archive, "word/media/") {
-        if let Ok(img) = image::load_from_memory(&logo_bytes) {
-            let logo_dest = assets_dir.join("logo.png");
-            if img.save(&logo_dest).is_ok() {
-                branding.logo_path = Some(logo_dest.to_string_lossy().to_string());
-                found_logo = true;
-                if found_color.is_none() {
-                    found_color = dominant_brand_color_from_image(&img);
+    // 2. Extract company logo from word/media/ (adopt automatically if user hasn't set a separate logo yet)
+    if branding.logo_path.is_none() {
+        if let Some(logo_bytes) = extract_best_zip_logo(&mut archive, "word/media/") {
+            if let Ok(img) = image::load_from_memory(&logo_bytes) {
+                let logo_dest = assets_dir.join("logo.png");
+                if img.save(&logo_dest).is_ok() {
+                    branding.logo_path = Some(logo_dest.to_string_lossy().to_string());
+                    branding.logo_source_name = Some(format!("Logo uit {source_name}"));
+                    found_logo = true;
+                    if found_color.is_none() {
+                        found_color = dominant_brand_color_from_image(&img);
+                    }
                 }
             }
         }
@@ -196,6 +252,7 @@ fn import_from_pptx(
     fs::copy(source_path, &template_dest)
         .map_err(|e| format!("Kon PowerPoint-sjabloon niet opslaan: {e}"))?;
     branding.pptx_template_path = Some(template_dest.to_string_lossy().to_string());
+    branding.pptx_source_name = Some(source_name.to_string());
 
     let mut found_color: Option<[u8; 3]> = None;
     let mut found_font: Option<String> = None;
@@ -209,14 +266,17 @@ fn import_from_pptx(
         }
     }
 
-    if let Some(logo_bytes) = extract_best_zip_logo(&mut archive, "ppt/media/") {
-        if let Ok(img) = image::load_from_memory(&logo_bytes) {
-            let logo_dest = assets_dir.join("logo.png");
-            if img.save(&logo_dest).is_ok() {
-                branding.logo_path = Some(logo_dest.to_string_lossy().to_string());
-                found_logo = true;
-                if found_color.is_none() {
-                    found_color = dominant_brand_color_from_image(&img);
+    if branding.logo_path.is_none() {
+        if let Some(logo_bytes) = extract_best_zip_logo(&mut archive, "ppt/media/") {
+            if let Ok(img) = image::load_from_memory(&logo_bytes) {
+                let logo_dest = assets_dir.join("logo.png");
+                if img.save(&logo_dest).is_ok() {
+                    branding.logo_path = Some(logo_dest.to_string_lossy().to_string());
+                    branding.logo_source_name = Some(format!("Logo uit {source_name}"));
+                    found_logo = true;
+                    if found_color.is_none() {
+                        found_color = dominant_brand_color_from_image(&img);
+                    }
                 }
             }
         }
@@ -282,6 +342,7 @@ fn import_from_thmx(
     if let Some(ref f) = found_font {
         branding.font_name = f.clone();
     }
+    branding.logo_source_name = Some(source_name.to_string());
     branding.template_source_name = Some(source_name.to_string());
 
     let mut parts = Vec::new();
@@ -334,6 +395,7 @@ fn import_from_pdf(
     if let Some(c) = found_color {
         branding.accent_color = c;
     }
+    branding.logo_source_name = Some(source_name.to_string());
     branding.template_source_name = Some(source_name.to_string());
 
     let mut parts = Vec::new();
@@ -368,6 +430,7 @@ fn import_from_logo_image(
     img.save(&logo_dest)
         .map_err(|e| format!("Kon logo niet opslaan: {e}"))?;
     branding.logo_path = Some(logo_dest.to_string_lossy().to_string());
+    branding.logo_source_name = Some(source_name.to_string());
     branding.template_source_name = Some(source_name.to_string());
 
     let found_color = dominant_brand_color_from_image(&img);

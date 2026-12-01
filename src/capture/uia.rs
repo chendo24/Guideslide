@@ -1,4 +1,6 @@
-use crate::capture::screen::{friendly_process_name, window_info_at, MonitorRect};
+use crate::capture::screen::{
+    focused_caret_rect, foreground_window_info, friendly_process_name, window_info_at, MonitorRect,
+};
 use crate::model::{NormRect, UiElementInfo};
 
 #[cfg(windows)]
@@ -120,10 +122,7 @@ impl UiaInspector {
             if let Ok(rect) = best_elem.CurrentBoundingRectangle() {
                 let bw = rect.right - rect.left;
                 let bh = rect.bottom - rect.top;
-                // Ignore gigantic bounding boxes (>80% of monitor) that are really containers
-                let max_w = (monitor.width as f32 * 0.80) as i32;
-                let max_h = (monitor.height as f32 * 0.80) as i32;
-                if bw > 4 && bh > 4 && (bw < max_w || bh < max_h) {
+                if is_reasonable_element_rect(best_ctrl_id.0, bw, bh, monitor) {
                     info.element_rect = NormRect::from_pixels(
                         rect.left - monitor.left,
                         rect.top - monitor.top,
@@ -139,50 +138,159 @@ impl UiaInspector {
         info
     }
 
-    /// Inspects the currently keyboard-focused UI element (used when user starts typing)
+    /// Inspects the currently keyboard-focused UI element (used when user starts typing).
+    /// Prefers tight input controls (Edit / ComboBox), rejects gigantic window/panel containers,
+    /// populates foreground window info, and falls back to Win32 caret tracking (`GetGUIThreadInfo`).
     pub fn inspect_focused(&self, monitor: MonitorRect) -> UiElementInfo {
-        use windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID;
+        use windows::Win32::UI::Accessibility::{IUIAutomationElement, UIA_CONTROLTYPE_ID};
 
-        let mut info = UiElementInfo::default();
+        let (win_app, win_title, win_rect) = foreground_window_info(monitor);
+        let mut info = UiElementInfo {
+            app_name: win_app,
+            window_title: win_title,
+            window_rect: win_rect,
+            ..Default::default()
+        };
+
         let Some(ref uia) = self.automation else {
+            info.element_rect = focused_caret_rect(monitor);
             return info;
         };
 
         unsafe {
-            let Ok(elem) = uia.GetFocusedElement() else {
-                return info;
-            };
-            let name = read_name(&elem);
-            let ctrl = elem
-                .CurrentControlType()
-                .unwrap_or(UIA_CONTROLTYPE_ID(0));
-            let is_pw = elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+            if let Ok(elem) = uia.GetFocusedElement() {
+                let mut best_elem: IUIAutomationElement = elem.clone();
+                let mut best_name = read_name(&elem);
+                let mut best_ctrl = elem
+                    .CurrentControlType()
+                    .unwrap_or(UIA_CONTROLTYPE_ID(0));
+                let mut is_pw = elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
 
-            info.name = sanitize_uia_name(&name);
-            info.control_type = control_type_name(ctrl.0).to_string();
-            info.is_password = is_pw || looks_like_password_field(&info.name);
+                // If focus landed on an inner Text/Custom node inside an Edit/ComboBox, climb up to the actual input!
+                if !matches!(best_ctrl.0, 50003 | 50004) {
+                    if let Ok(walker) = uia.ControlViewWalker() {
+                        let mut cur = elem.clone();
+                        for _ in 0..4 {
+                            let Ok(parent) = walker.GetParentElement(&cur) else {
+                                break;
+                            };
+                            let p_ctrl = parent
+                                .CurrentControlType()
+                                .unwrap_or(UIA_CONTROLTYPE_ID(0));
+                            if p_ctrl.0 == 50032 {
+                                break; // Window root
+                            }
+                            if parent.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                                is_pw = true;
+                            }
+                            if matches!(p_ctrl.0, 50003 | 50004) {
+                                let p_name = read_name(&parent);
+                                best_elem = parent;
+                                best_ctrl = p_ctrl;
+                                if !p_name.is_empty() {
+                                    best_name = p_name;
+                                }
+                                break;
+                            }
+                            cur = parent;
+                        }
+                    }
+                }
 
-            if let Ok(pid) = elem.CurrentProcessId() {
-                info.app_name = friendly_process_name(pid as u32);
-            }
-            if let Ok(rect) = elem.CurrentBoundingRectangle() {
-                let bw = rect.right - rect.left;
-                let bh = rect.bottom - rect.top;
-                if bw > 4 && bh > 4 {
-                    info.element_rect = NormRect::from_pixels(
-                        rect.left - monitor.left,
-                        rect.top - monitor.top,
-                        bw,
-                        bh,
-                        monitor.width as u32,
-                        monitor.height as u32,
-                    );
+                info.name = sanitize_uia_name(&best_name);
+                info.control_type = control_type_name(best_ctrl.0).to_string();
+                info.is_password = is_pw || looks_like_password_field(&info.name);
+
+                if info.app_name.is_empty() {
+                    if let Ok(pid) = best_elem.CurrentProcessId() {
+                        info.app_name = friendly_process_name(pid as u32);
+                    }
+                }
+
+                if let Ok(rect) = best_elem.CurrentBoundingRectangle() {
+                    let bw = rect.right - rect.left;
+                    let bh = rect.bottom - rect.top;
+                    if is_reasonable_input_rect(best_ctrl.0, bw, bh, monitor) {
+                        info.element_rect = NormRect::from_pixels(
+                            rect.left - monitor.left,
+                            rect.top - monitor.top,
+                            bw,
+                            bh,
+                            monitor.width as u32,
+                            monitor.height as u32,
+                        );
+                    } else if matches!(best_ctrl.0, 50003 | 50004) && bw > 20 && bh > 220 {
+                        // Browser omnibox / combobox sometimes reports input + full open dropdown height combined:
+                        // clamp cleanly to the top single-line input strip (~44px)!
+                        let strip_h = 44.min(bh);
+                        if bw < (monitor.width as f32 * 0.85) as i32 {
+                            info.element_rect = NormRect::from_pixels(
+                                rect.left - monitor.left,
+                                rect.top - monitor.top,
+                                bw,
+                                strip_h,
+                                monitor.width as u32,
+                                monitor.height as u32,
+                            );
+                        }
+                    }
                 }
             }
         }
 
+        // If UIA returned a giant container or no bounding rect, locate the blinking Win32 text caret!
+        if info.element_rect.is_none() {
+            info.element_rect = focused_caret_rect(monitor);
+        }
+
         info
     }
+}
+
+/// Rejects full-window / full-page container bounding boxes so highlights target real UI controls.
+fn is_reasonable_element_rect(ctrl_id: i32, bw: i32, bh: i32, monitor: MonitorRect) -> bool {
+    if bw <= 4 || bh <= 4 {
+        return false;
+    }
+    // Never highlight a raw top-level Window or Pane container
+    if matches!(ctrl_id, 50032 | 50033) {
+        return false;
+    }
+    let mw = monitor.width.max(1) as f64;
+    let mh = monitor.height.max(1) as f64;
+    let w_frac = bw as f64 / mw;
+    let h_frac = bh as f64 / mh;
+    let area_frac = w_frac * h_frac;
+    if area_frac > 0.25 {
+        return false;
+    }
+    if w_frac > 0.82 && h_frac > 0.28 {
+        return false;
+    }
+    // Document / Group / Custom boxes taller than ~260px are usually page containers, not controls
+    if matches!(ctrl_id, 50030 | 50026 | 50025) && bh > 260 && h_frac > 0.22 {
+        return false;
+    }
+    true
+}
+
+/// Even stricter bounding box check for keyboard-focused text input fields (prevents Edge/Chrome
+/// omnibox popups or webpage containers from taking over the highlight box).
+fn is_reasonable_input_rect(ctrl_id: i32, bw: i32, bh: i32, monitor: MonitorRect) -> bool {
+    if !is_reasonable_element_rect(ctrl_id, bw, bh, monitor) {
+        return false;
+    }
+    let mh = monitor.height.max(1) as f64;
+    let h_frac = bh as f64 / mh;
+    // Allow normal single-line inputs & multiline textareas, reject giant >35% screen height containers
+    if h_frac > 0.35 {
+        return false;
+    }
+    // For Edit/ComboBox, if taller than 220px it's likely an expanded autocomplete popup
+    if matches!(ctrl_id, 50003 | 50004) && bh > 220 {
+        return false;
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -304,5 +412,33 @@ fn control_type_name(id: i32) -> &'static str {
         50036 => "Table",
         50037 => "TitleBar",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uia_rect_filters_reject_giant_windows_and_omnibox_dropdowns() {
+        let mon = MonitorRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Normal Edge address bar (Edit 50004): 920x36 -> ACCEPTED
+        assert!(is_reasonable_input_rect(50004, 920, 36, mon));
+        // Normal Google search bar (Edit 50004): 580x48 -> ACCEPTED
+        assert!(is_reasonable_input_rect(50004, 580, 48, mon));
+        // Normal textarea (Edit 50004): 500x140 -> ACCEPTED
+        assert!(is_reasonable_input_rect(50004, 500, 140, mon));
+        // Giant Edge window Pane (50033): 1300x800 -> REJECTED
+        assert!(!is_reasonable_element_rect(50033, 1300, 800, mon));
+        assert!(!is_reasonable_input_rect(50033, 1300, 800, mon));
+        // Giant browser Document (50030): 1280x740 -> REJECTED
+        assert!(!is_reasonable_element_rect(50030, 1280, 740, mon));
+        // Expanded omnibox + autocomplete dropdown (Edit 50004): 780x420 -> REJECTED (triggers top-strip clamp)
+        assert!(!is_reasonable_input_rect(50004, 780, 420, mon));
     }
 }
