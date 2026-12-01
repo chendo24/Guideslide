@@ -185,8 +185,11 @@ pub fn export_pptx(
         SLIDE_LAYOUT_RELS_XML,
         opts,
     )?;
-    let theme_content = load_template_theme_xml(project.branding.pptx_template_path.as_deref())
-        .unwrap_or_else(|| theme_xml(&accent_hex, &project.branding.font_name));
+    let theme_content = build_safe_theme_xml(
+        project.branding.pptx_template_path.as_deref(),
+        &accent_hex,
+        &project.branding.font_name,
+    );
     write_zip_str(
         &mut zip,
         "ppt/theme/theme1.xml",
@@ -194,13 +197,45 @@ pub fn export_pptx(
         opts,
     )?;
 
-    // 7. Slide 1: Cover Slide
-    let cover_xml = build_cover_slide_xml(project, &accent_hex);
+    // 7. Slide 1: Cover Slide (with optional company logo)
+    let mut cover_logo_dim: Option<(u32, u32)> = None;
+    if let Some(ref lp) = project.branding.logo_path {
+        if let Ok(dyn_img) = image::open(lp) {
+            let rgba = dyn_img.to_rgba8();
+            let mut png_bytes = Vec::new();
+            let enc = PngEncoder::new(Cursor::new(&mut png_bytes));
+            if enc
+                .write_image(
+                    rgba.as_raw(),
+                    rgba.width(),
+                    rgba.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .is_ok()
+            {
+                zip.start_file("ppt/media/company_logo.png", opts)
+                    .map_err(|e| e.to_string())?;
+                zip.write_all(&png_bytes).map_err(|e| e.to_string())?;
+                cover_logo_dim = Some((rgba.width(), rgba.height()));
+            }
+        }
+    }
+
+    let cover_xml = build_cover_slide_xml(project, &accent_hex, cover_logo_dim);
     write_zip_str(&mut zip, "ppt/slides/slide1.xml", &cover_xml, opts)?;
+    let cover_rels = if cover_logo_dim.is_some() {
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/company_logo.png"/>
+</Relationships>"#
+    } else {
+        SLIDE_BASE_RELS_XML
+    };
     write_zip_str(
         &mut zip,
         "ppt/slides/_rels/slide1.xml.rels",
-        SLIDE_BASE_RELS_XML,
+        cover_rels,
         opts,
     )?;
 
@@ -302,10 +337,14 @@ pub fn export_pptx(
     Ok(())
 }
 
-fn build_cover_slide_xml(project: &Project, accent: &str) -> String {
+fn build_cover_slide_xml(
+    project: &Project,
+    accent: &str,
+    logo_dim: Option<(u32, u32)>,
+) -> String {
     let date_str = project.updated_at.format("%d-%m-%Y").to_string();
     let company = if project.branding.company_name.trim().is_empty() {
-        "Guideslide"
+        "GuideSlide"
     } else {
         project.branding.company_name.trim()
     };
@@ -380,8 +419,21 @@ fn build_cover_slide_xml(project: &Project, accent: &str) -> String {
         "64748B",
         "l",
     ));
+    if let Some((lw, lh)) = logo_dim {
+        let max_w = 2_400_000f64;
+        let max_h = 820_000f64;
+        let aspect = lw as f64 / lh.max(1) as f64;
+        let (dw, dh) = if max_h * aspect <= max_w {
+            ((max_h * aspect).round() as i64, max_h.round() as i64)
+        } else {
+            (max_w.round() as i64, (max_w / aspect).round() as i64)
+        };
+        let lx = SLIDE_W_EMU - 720_000 - dw;
+        let ly = 820_000 + (820_000 - dh) / 2;
+        shapes.push_str(&picture_shape(9, "CompanyLogo", "rId2", lx, ly, dw, dh));
+    }
 
-    wrap_slide_xml(&shapes)
+    wrap_slide_xml(&shapes, &project.branding.font_name)
 }
 
 fn build_step_slide_xml(
@@ -537,9 +589,9 @@ fn build_step_slide_xml(
             if let Some((cx_n, cy_n)) = click_pos {
                 let outer_r = 185_000i64;
                 let cx = (pic_x + (cx_n as f64 * pic_w as f64).round() as i64)
-                    .clamp(pic_x + outer_r, (pic_x + pic_w - outer_r).max(pic_x + outer_r));
+                    .clamp(pic_x, pic_x + pic_w);
                 let cy = (pic_y + (cy_n as f64 * pic_h as f64).round() as i64)
-                    .clamp(pic_y + outer_r, (pic_y + pic_h - outer_r).max(pic_y + outer_r));
+                    .clamp(pic_y, pic_y + pic_h);
 
                 // White contrast halo so click ring stands out on dark & light UIs
                 shapes.push_str(&halo_ring_ellipse(
@@ -731,7 +783,7 @@ fn build_step_slide_xml(
         "l",
     ));
 
-    wrap_slide_xml(&shapes)
+    wrap_slide_xml(&shapes, &project.branding.font_name)
 }
 
 fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
@@ -781,10 +833,23 @@ fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
         "64748B",
         "ctr",
     ));
-    wrap_slide_xml(&shapes)
+    wrap_slide_xml(&shapes, &project.branding.font_name)
 }
 
-fn wrap_slide_xml(shapes: &str) -> String {
+fn wrap_slide_xml(shapes: &str, font_name: &str) -> String {
+    let font = if font_name.trim().is_empty() {
+        "Segoe UI".to_string()
+    } else {
+        xml_escape(font_name.trim())
+    };
+    let rendered_shapes = if font == "Segoe UI" {
+        shapes.to_string()
+    } else {
+        shapes.replace(
+            r#"<a:latin typeface="Segoe UI"/>"#,
+            &format!(r#"<a:latin typeface="{font}"/>"#),
+        )
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -805,7 +870,7 @@ fn wrap_slide_xml(shapes: &str) -> String {
           <a:chExt cx="0" cy="0"/>
         </a:xfrm>
       </p:grpSpPr>
-{shapes}
+{rendered_shapes}
     </p:spTree>
   </p:cSld>
   <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
@@ -1120,7 +1185,18 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn load_template_theme_xml(template_path: Option<&str>) -> Option<String> {
+/// Builds a 100% self-contained OOXML `theme1.xml`. If a `.potx`/`.pptx` template is configured,
+/// only its `<a:clrScheme>` and `<a:fontScheme>` are spliced into our safe theme skeleton so
+/// dangling `r:embed` image/media references in corporate templates can never corrupt PowerPoint.
+fn build_safe_theme_xml(template_path: Option<&str>, accent: &str, font_name: &str) -> String {
+    let base = theme_xml(accent, font_name);
+    let Some(raw) = load_raw_template_theme_xml(template_path) else {
+        return base;
+    };
+    sanitize_template_theme_into_base(&base, &raw)
+}
+
+fn load_raw_template_theme_xml(template_path: Option<&str>) -> Option<String> {
     use std::io::Read;
     let p = Path::new(template_path?);
     if !p.exists() {
@@ -1137,6 +1213,37 @@ fn load_template_theme_xml(template_path: Option<&str>) -> Option<String> {
     } else {
         None
     }
+}
+
+fn extract_xml_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)?;
+    let after = &xml[start..];
+    // Ensure tag boundary (space or '>')
+    let next_ch = after.as_bytes().get(open.len()).copied()?;
+    if next_ch != b' ' && next_ch != b'>' {
+        return None;
+    }
+    let end = after.find(&close)? + close.len();
+    let slice = &after[..end];
+    if slice.contains("r:embed") || slice.contains("r:link") {
+        return None;
+    }
+    Some(slice)
+}
+
+fn sanitize_template_theme_into_base(base: &str, template_xml: &str) -> String {
+    let mut out = base.to_string();
+    for tag in ["a:clrScheme", "a:fontScheme"] {
+        if let (Some(src_block), Some(dst_block)) = (
+            extract_xml_element(template_xml, tag),
+            extract_xml_element(&out, tag).map(|s| s.to_string()),
+        ) {
+            out = out.replacen(&dst_block, src_block, 1);
+        }
+    }
+    out
 }
 
 fn write_zip_str(
@@ -1330,6 +1437,30 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_template_theme_strips_dangling_embed_and_keeps_schemes() {
+        let base = theme_xml("2B59F0", "Segoe UI");
+        let corporate = r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Corp">
+          <a:themeElements>
+            <a:clrScheme name="Corp">
+              <a:dk1><a:srgbClr val="111111"/></a:dk1>
+              <a:accent1><a:srgbClr val="D97706"/></a:accent1>
+            </a:clrScheme>
+            <a:fontScheme name="Corp">
+              <a:majorFont><a:latin typeface="Calibri"/></a:majorFont>
+              <a:minorFont><a:latin typeface="Calibri"/></a:minorFont>
+            </a:fontScheme>
+            <a:fmtScheme name="Corp">
+              <a:bgFillStyleLst><a:blipFill><a:blip r:embed="rId99"/></a:blipFill></a:bgFillStyleLst>
+            </a:fmtScheme>
+          </a:themeElements>
+        </a:theme>"#;
+        let out = sanitize_template_theme_into_base(&base, corporate);
+        assert!(out.contains("D97706"), "should preserve corporate clrScheme");
+        assert!(out.contains("Calibri"), "should preserve corporate fontScheme");
+        assert!(!out.contains("r:embed"), "must never keep dangling r:embed references");
     }
 
     fn resolve_ooxml_path(base_dir: &str, rel_target: &str) -> String {

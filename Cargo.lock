@@ -1783,10 +1783,11 @@ dependencies = [
 
 [[package]]
 name = "guideslide"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "base64 0.22.1",
  "candle-core",
+ "candle-nn",
  "candle-transformers",
  "chrono",
  "directories",

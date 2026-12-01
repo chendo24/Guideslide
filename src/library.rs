@@ -79,8 +79,9 @@ pub fn create_new_guide(
 ) -> Result<(Project, PathBuf), String> {
     let stamp = Local::now().format("%Y%m%d_%H%M%S");
     let slug = slugify(title);
-    let dir = library_root_dir().join(format!("{slug}_{stamp}"));
     let mut proj = Project::new(title, branding);
+    let short_id = &proj.id[..6];
+    let dir = library_root_dir().join(format!("{slug}_{stamp}_{short_id}"));
     proj.save_to_dir(&dir)?;
     Ok((proj, dir))
 }
@@ -99,7 +100,9 @@ pub fn duplicate_guide(dir_name: &str) -> Result<(Project, PathBuf), String> {
     let (mut orig, orig_dir) = load_guide_by_dir_name(dir_name)?;
     let stamp = Local::now().format("%Y%m%d_%H%M%S");
     let new_title = format!("{} (kopie)", orig.title);
-    let new_dir = library_root_dir().join(format!("{}_{stamp}", slugify(&orig.title)));
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let short_id = &new_id[..6];
+    let new_dir = library_root_dir().join(format!("{}_{stamp}_{short_id}", slugify(&orig.title)));
     fs::create_dir_all(new_dir.join("screenshots")).map_err(|e| e.to_string())?;
 
     // Copy screenshots cleanly
@@ -117,7 +120,7 @@ pub fn duplicate_guide(dir_name: &str) -> Result<(Project, PathBuf), String> {
         }
     }
 
-    orig.id = uuid::Uuid::new_v4().to_string();
+    orig.id = new_id;
     orig.title = new_title;
     orig.created_at = Local::now();
     orig.save_to_dir(&new_dir)?;

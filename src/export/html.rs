@@ -77,13 +77,52 @@ pub fn export_interactive_html(
         });
     }
 
-    let steps_json = serde_json::to_string(&payloads).map_err(|e| e.to_string())?;
+    let raw_steps_json = serde_json::to_string(&payloads).map_err(|e| e.to_string())?;
+    // Prevent </script> breakout / XSS inside inline <script> tag
+    let steps_json = raw_steps_json
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let show_step_numbers_js = if project.branding.show_step_numbers { "true" } else { "false" };
     let [ar, ag, ab] = project.branding.accent_color;
     let accent_hex = format!("#{ar:02x}{ag:02x}{ab:02x}");
     let title_esc = html_escape(&project.title);
     let sub_esc = html_escape(&project.subtitle);
     let intro_esc = html_escape(&project.introduction);
     let brand_esc = html_escape(&project.branding.company_name);
+    let font_css = project
+        .branding
+        .font_name
+        .trim()
+        .replace('\'', "")
+        .replace('"', "")
+        .replace(';', "");
+    let font_family = if font_css.is_empty() || font_css.eq_ignore_ascii_case("Segoe UI") {
+        "'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif".to_string()
+    } else {
+        format!("'{font_css}', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif")
+    };
+    let logo_html = project
+        .branding
+        .logo_path
+        .as_deref()
+        .and_then(|lp| {
+            let bytes = fs::read(lp).ok()?;
+            let mime = if lp.to_ascii_lowercase().ends_with(".jpg")
+                || lp.to_ascii_lowercase().ends_with(".jpeg")
+            {
+                "image/jpeg"
+            } else {
+                "image/png"
+            };
+            Some(format!(
+                r#"<img class="brand-logo" src="data:{mime};base64,{}" alt="{brand_esc}">"#,
+                B64.encode(&bytes)
+            ))
+        })
+        .unwrap_or_default();
     let date_esc = project.updated_at.format("%d-%m-%Y").to_string();
     let favicon_b64 = B64.encode(include_bytes!("../../assets/favicon.svg"));
 
@@ -119,7 +158,7 @@ pub fn export_interactive_html(
   }}
   * {{ box-sizing: border-box; }}
   body {{
-    margin: 0; font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    margin: 0; font-family: {font_family};
     background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column;
     -webkit-font-smoothing: antialiased;
   }}
@@ -130,6 +169,8 @@ pub fn export_interactive_html(
     border-bottom: 1px solid var(--border);
     padding: 14px 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
   }}
+  .brand-head {{ display: flex; align-items: center; gap: 14px; min-width: 0; }}
+  .brand-logo {{ max-height: 36px; max-width: 140px; object-fit: contain; border-radius: 6px; }}
   .brand-title h1 {{ margin: 0; font-size: 1.15rem; font-weight: 600; letter-spacing: -0.01em; }}
   .brand-title p {{ margin: 3px 0 0; color: var(--muted); font-size: 0.84rem; }}
   .header-actions {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
@@ -187,10 +228,6 @@ pub fn export_interactive_html(
   }}
   .click-badge.flip-bottom {{ top: auto; bottom: -11px; }}
   .click-badge.flip-left {{ right: auto; left: -11px; }}
-  .elem-highlight {{
-    position: absolute; border: 2px solid var(--accent); background: var(--accent-soft);
-    border-radius: 6px; pointer-events: none;
-  }}
   @keyframes pulse {{
     0%, 100% {{ box-shadow: 0 0 0 2.5px rgba(255,255,255,0.92), 0 0 0 4px var(--accent-soft); }}
     50% {{ box-shadow: 0 0 0 2.5px rgba(255,255,255,0.92), 0 0 0 11px rgba({ar},{ag},{ab},0.05); }}
@@ -233,9 +270,12 @@ pub fn export_interactive_html(
 </head>
 <body>
 <header>
-  <div class="brand-title">
-    <h1>{title_esc}</h1>
-    <p>{sub_esc} • {brand_esc} • {date_esc}</p>
+  <div class="brand-head">
+    {logo_html}
+    <div class="brand-title">
+      <h1>{title_esc}</h1>
+      <p>{sub_esc} • {brand_esc} • {date_esc}</p>
+    </div>
   </div>
   <div class="header-actions">
     <div class="seg" role="tablist">
@@ -283,6 +323,7 @@ pub fn export_interactive_html(
 
 <script>
 const STEPS = {steps_json};
+const SHOW_STEP_NUMBERS = {show_step_numbers_js};
 let idx = 0;
 
 function setView(v) {{
@@ -299,22 +340,30 @@ function toggleTheme() {{
 
 function applyMarker(markerEl, badgeEl, s) {{
   if (s.show_click && s.click_x !== null && s.click_y !== null) {{
-    // Clamp visually inside 2%..98% so ring never clips outside frame
     const cx = Math.min(0.98, Math.max(0.02, s.click_x));
     const cy = Math.min(0.98, Math.max(0.02, s.click_y));
     markerEl.style.display = 'block';
     markerEl.style.left = (cx * 100) + '%';
     markerEl.style.top = (cy * 100) + '%';
-    badgeEl.textContent = s.num;
-    badgeEl.classList.toggle('flip-bottom', cy < 0.14);
-    badgeEl.classList.toggle('flip-left', cx > 0.88);
+    if (SHOW_STEP_NUMBERS) {{
+      badgeEl.style.display = 'flex';
+      badgeEl.textContent = s.num;
+      badgeEl.classList.toggle('flip-bottom', cy < 0.14);
+      badgeEl.classList.toggle('flip-left', cx > 0.88);
+    }} else {{
+      badgeEl.style.display = 'none';
+    }}
   }} else {{
     markerEl.style.display = 'none';
   }}
 }}
 
 function renderSlide() {{
-  if (!STEPS.length) return;
+  if (!STEPS.length) {{
+    document.getElementById('slideView').innerHTML =
+      '<div class="info-card"><h2 class="step-title">Geen stappen</h2><p class="step-desc">Deze handleiding bevat nog geen stappen.</p></div>';
+    return;
+  }}
   const s = STEPS[idx];
   document.getElementById('progressFill').style.width = (((idx + 1) / STEPS.length) * 100) + '%';
   document.getElementById('stepPill').textContent = 'STAP ' + s.num + ' VAN ' + STEPS.length;
@@ -368,13 +417,14 @@ function renderList() {{
       <div class="list-head">
         <span class="step-pill">STAP ${{s.num}}</span>
         <h2 class="step-title"></h2>
-        <span style="margin-left:auto;color:var(--muted);font-size:0.82rem">${{s.app_name ? s.action + ' • ' + s.app_name : s.action}}</span>
+        <span class="list-meta" style="margin-left:auto;color:var(--muted);font-size:0.82rem"></span>
       </div>
       <p class="step-desc"></p>
       ${{s.tip && s.tip.trim() ? '<div class="tip-box" style="margin-top:10px"></div>' : ''}}
       ${{s.image_data_uri ? '<div class="stage-card"><div class="stage-inner"><img alt="Stap screenshot"><div class="click-marker" style="display:none"><span class="click-badge"></span></div></div></div>' : ''}}
     `;
     card.querySelector('.step-title').textContent = s.title;
+    card.querySelector('.list-meta').textContent = s.app_name ? (s.action + ' • ' + s.app_name) : s.action;
     card.querySelector('.step-desc').textContent = s.description;
     const tb = card.querySelector('.tip-box');
     if (tb) tb.textContent = 'Tip: ' + s.tip;

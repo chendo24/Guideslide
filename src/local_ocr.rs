@@ -242,6 +242,7 @@ pub fn analyze_project_screenshots(
     project: &Project,
     project_dir: &Path,
     mut on_step: impl FnMut(usize, usize),
+    is_cancelled: impl Fn() -> bool,
 ) -> Vec<ScreenshotAnalysis> {
     let total = project.steps.len();
     let mut results = Vec::with_capacity(total);
@@ -253,6 +254,9 @@ pub fn analyze_project_screenshots(
     let mut prev_img: Option<RgbaImage> = None;
 
     for (i, step) in project.steps.iter().enumerate() {
+        if is_cancelled() {
+            break;
+        }
         on_step(i, total);
         let mut analysis = ScreenshotAnalysis::default();
 
@@ -308,14 +312,14 @@ pub fn analyze_project_screenshots(
         }
 
         if let Some((ref p_thumb, pw, ph)) = prev_thumb {
-            if pw == img_w && ph == img_h {
+            let prev_step = i.checked_sub(1).and_then(|pi| project.steps.get(pi));
+            let prev_was_typing = prev_step.is_some_and(|ps| ps.kind == StepKind::TypeText);
+            if pw == img_w && ph == img_h && !prev_was_typing {
                 let (mean_diff, changed_ratio) = compare_thumbnails(p_thumb, &thumb);
                 let prev_click_changed = prev_img
                     .as_ref()
                     .and_then(|pimg| {
-                        project
-                            .steps
-                            .get(i.saturating_sub(1))
+                        prev_step
                             .and_then(|ps| ps.click_pos)
                             .map(|(cx, cy)| local_patch_diff(pimg, &shot, cx, cy, 36) > 8.0)
                     })
@@ -329,10 +333,20 @@ pub fn analyze_project_screenshots(
                     })
                     .unwrap_or(false);
 
+                let moved_to_distinct_control =
+                    match (prev_step.and_then(|ps| ps.click_pos), step.click_pos) {
+                        (Some((ax, ay)), Some((bx, by))) => {
+                            let d = ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
+                            d > 0.04 && !is_weak_or_noisy_ui_label(&step.ui_info.name)
+                        }
+                        _ => false,
+                    };
+
                 if mean_diff < 0.30
                     && changed_ratio < 0.004
                     && !prev_click_changed
                     && !cur_click_changed
+                    && !moved_to_distinct_control
                     && matches!(
                         step.kind,
                         StepKind::LeftClick | StepKind::RightClick | StepKind::DoubleClick
@@ -509,7 +523,12 @@ fn analyze_with_windows_ocr(
                 110.0 * scale as f32,
                 None,
             ) {
-                if !is_chrome_noise(&best.text) {
+                // Allow real dialog buttons like "Sluiten"/"Close" as clicked labels (only reject pure URLs/1-char)
+                let low = best.text.trim().to_lowercase();
+                if best.text.chars().count() >= 2
+                    && !low.starts_with("http://")
+                    && !low.starts_with("https://")
+                {
                     analysis.clicked_label = Some(best.text);
                     analysis.clicked_label_exact = exact;
                 }
@@ -736,7 +755,7 @@ fn run_ocr_groups(
                     let prev = last_group.last().unwrap();
                     let gap = item.1 - prev.3;
                     let avg_h = ((prev.4 - prev.2) + (item.4 - item.2)) * 0.5;
-                    if gap >= -avg_h * 0.5 && gap <= avg_h * 2.2 {
+                    if gap >= -avg_h * 0.45 && gap <= avg_h * 1.35 {
                         last_group.push(item);
                         continue;
                     }
@@ -1020,20 +1039,24 @@ fn normalize_alnum(s: &str) -> String {
 fn ocr_contains_typed_text(ocr_text: &str, typed: &str) -> bool {
     let ocr_norm = normalize_alnum(ocr_text);
     let typed_norm = normalize_alnum(typed);
-    if typed_norm.len() < 3 {
+    let typed_chars = typed_norm.chars().count();
+    if typed_chars < 3 {
         return true;
     }
     if ocr_norm.contains(&typed_norm) {
         return true;
     }
-    // Tolerate OCR slightly clipping a long URL or sentence: check first 6-char core or matching tokens
-    if typed_norm.len() >= 6 && ocr_norm.contains(&typed_norm[..6]) {
-        return true;
+    // Char-safe prefix check (never byte-slice UTF-8 strings with Dutch accents like 'België'/'café'!)
+    if typed_chars >= 6 {
+        let core: String = typed_norm.chars().take(6).collect();
+        if ocr_norm.contains(&core) {
+            return true;
+        }
     }
     let words: Vec<String> = typed
         .split(|c: char| !c.is_alphanumeric())
         .map(normalize_alnum)
-        .filter(|w| w.len() >= 3)
+        .filter(|w| w.chars().count() >= 3)
         .collect();
     if !words.is_empty() {
         let matched = words.iter().filter(|w| ocr_norm.contains(w.as_str())).count();
@@ -1061,34 +1084,63 @@ fn is_covered_by_blur(rect: &NormRect, blurs: &[NormRect]) -> bool {
     false
 }
 
+fn iban_expected_len(cc: [u8; 2]) -> Option<usize> {
+    match &cc {
+        b"NL" => Some(18),
+        b"BE" => Some(16),
+        b"DE" => Some(22),
+        b"FR" => Some(27),
+        b"ES" => Some(24),
+        b"IT" => Some(27),
+        b"LU" => Some(20),
+        b"GB" => Some(22),
+        b"AT" => Some(20),
+        b"CH" => Some(21),
+        _ => None,
+    }
+}
+
+fn iban_mod97_valid(iban: &[u8]) -> bool {
+    // ISO 13616: move first 4 chars to end, convert A..Z -> 10..35, compute mod 97 == 1
+    let mut rem: u32 = 0;
+    for &b in iban[4..].iter().chain(&iban[..4]) {
+        if b.is_ascii_digit() {
+            rem = (rem * 10 + (b - b'0') as u32) % 97;
+        } else if b.is_ascii_uppercase() {
+            let val = (b - b'A' + 10) as u32;
+            rem = (rem * 100 + val) % 97;
+        } else {
+            return false;
+        }
+    }
+    rem == 1
+}
+
 fn contains_iban(text: &str) -> bool {
-    // Detect NL/BE/DE/FR/ES/IT/LU/GB/AT/CH IBAN patterns with or without spaces
+    // Detect real ISO 13616 EU/NL IBAN numbers with mod-97 checksum validation
+    // (eliminates false positives on invoice numbers like 'NL2026001234567890'!)
     let compact: String = text
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect::<String>()
         .to_ascii_uppercase();
     let bytes = compact.as_bytes();
-    if bytes.len() < 15 {
+    if bytes.len() < 16 {
         return false;
     }
-    const PREFIXES: &[&[u8; 2]] = &[
-        b"NL", b"BE", b"DE", b"FR", b"ES", b"IT", b"LU", b"GB", b"AT", b"CH",
-    ];
-    for i in 0..=bytes.len().saturating_sub(15) {
-        let p = [bytes[i], bytes[i + 1]];
-        if PREFIXES.iter().any(|&&cc| cc == p)
-            && bytes[i + 2].is_ascii_digit()
+    for i in 0..bytes.len().saturating_sub(15) {
+        let cc = [bytes[i], bytes[i + 1]];
+        let Some(exp_len) = iban_expected_len(cc) else {
+            continue;
+        };
+        if i + exp_len > bytes.len() {
+            continue;
+        }
+        if bytes[i + 2].is_ascii_digit()
             && bytes[i + 3].is_ascii_digit()
+            && iban_mod97_valid(&bytes[i..i + exp_len])
         {
-            let tail_end = (i + 18).min(bytes.len());
-            let digits = bytes[i + 4..tail_end]
-                .iter()
-                .filter(|b| b.is_ascii_digit())
-                .count();
-            if digits >= 7 {
-                return true;
-            }
+            return true;
         }
     }
     false
@@ -1201,7 +1253,6 @@ mod tests {
             crop_mode: CropMode::SmartZoom,
             zoom_level: 1.5,
             show_click_indicator: true,
-            show_element_highlight: false,
             blur_rects: vec![],
             duration_secs: 4.0,
             flagged_misclick: false,
@@ -1271,7 +1322,6 @@ mod tests {
             crop_mode: CropMode::SmartZoom,
             zoom_level: 1.5,
             show_click_indicator: true,
-            show_element_highlight: false,
             blur_rects: vec![],
             duration_secs: 4.0,
             flagged_misclick: false,
@@ -1283,7 +1333,7 @@ mod tests {
             make_step("screenshots/s3.png", 0.5, 0.72),
         ];
 
-        let analyses = analyze_project_screenshots(&proj, &tmp, |_, _| {});
+        let analyses = analyze_project_screenshots(&proj, &tmp, |_, _| {}, || false);
         assert_eq!(analyses.len(), 3);
         assert!(analyses[0].photo_checked);
         assert!(analyses[1].same_as_previous_screen, "Shot 2 must be flagged as identical screen");
@@ -1317,7 +1367,11 @@ mod tests {
         assert!(is_weak_or_noisy_ui_label("Hyves Hyves hyves.nl"));
         assert_eq!(clean_ui_label("Hyves Hyves hyves.nl"), "Hyves");
         assert!(contains_iban("Rekening NL91 ABNA 0417 1643 00 t.n.v."));
+        assert!(!contains_iban("Ordernummer NL2026001234567890"));
         assert!(contains_personal_email("Contact: jan.jansen@bedrijf.nl."));
         assert!(!contains_personal_email("Vul in: voorbeeld@bedrijf.nl"));
+        // UTF-8 safety test with Dutch accented characters at byte 6
+        assert!(ocr_contains_typed_text("Welkom in België bij het café", "België"));
+        assert!(!ocr_contains_typed_text("Geen overeenkomst", "café-speciële"));
     }
 }

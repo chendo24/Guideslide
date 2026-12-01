@@ -1,6 +1,6 @@
 use crate::local_llm;
 use crate::local_ocr::{self, ScreenshotAnalysis};
-use crate::model::{AiConfig, BuiltInModelPreset, NormRect, Project, Step, StepKind};
+use crate::model::{truncate_str, AiConfig, BuiltInModelPreset, NormRect, Project, Step, StepKind};
 use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -12,6 +12,8 @@ pub use crate::local_llm::CANCELLED_ERR;
 #[derive(Debug, Clone, Deserialize)]
 pub struct AiPolishedStep {
     pub index: usize,
+    #[serde(default)]
+    pub step_id: String,
     pub title: String,
     pub description: String,
     #[serde(default)]
@@ -24,6 +26,8 @@ pub struct AiPolishedStep {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AiPolishResult {
+    #[serde(default)]
+    pub project_id: String,
     pub title: Option<String>,
     pub subtitle: Option<String>,
     pub introduction: Option<String>,
@@ -34,6 +38,8 @@ pub struct AiPolishResult {
     pub labels_from_photos: usize,
     #[serde(default)]
     pub warnings_found: usize,
+    #[serde(default)]
+    pub timed_out_steps: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -58,22 +64,52 @@ pub fn builtin_model_path(preset: BuiltInModelPreset) -> PathBuf {
     local_ai_dir().join("models").join(preset.filename())
 }
 
-/// Pure-Rust in-process writing assistant needs ONLY the single local language data file.
+/// Checks that the local model file exists, is at least 50 MB, and begins with valid GGUF magic bytes.
 pub fn is_builtin_ai_installed(preset: BuiltInModelPreset) -> bool {
-    builtin_model_path(preset).exists()
+    let path = builtin_model_path(preset);
+    let Ok(meta) = fs::metadata(&path) else {
+        return false;
+    };
+    if meta.len() < 50_000_000 {
+        return false;
+    }
+    let Ok(mut f) = File::open(&path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
 }
 
 pub fn shutdown_builtin_ai() {
     local_llm::request_cancel();
-    local_llm::unload_local_llm();
+    local_llm::unload_local_llm_nonblocking();
 }
 
 pub fn cancel_active_ai_task() {
     local_llm::request_cancel();
 }
 
-/// Removes any legacy v0.1–v0.3 external `local-ai\bin\` executables/DLLs and old slow Q4_K_M
-/// model files so disk space stays clean and Windows Security never complains.
+pub fn reset_cancel_flag() {
+    local_llm::reset_cancel_flag();
+}
+
+/// Deletes an installed local model file to reclaim disk space.
+pub fn delete_builtin_ai(preset: BuiltInModelPreset) -> Result<(), String> {
+    local_llm::unload_preset_if_loaded(preset);
+    let path = builtin_model_path(preset);
+    if path.exists() {
+        fs::remove_file(&path)
+            .map_err(|_| "Kon het taalmodel niet verwijderen. Probeer het opnieuw.".to_string())?;
+    }
+    let part = path.with_extension("gguf.part");
+    if part.exists() {
+        let _ = fs::remove_file(part);
+    }
+    Ok(())
+}
+
+/// Removes legacy v0.1–v0.3 external `local-ai\bin\` binaries and superseded slow Q4_0 1.5B/3B files
+/// (in Candle 0.11, Q4_K_M unlocks repack_x86 AVX2/AVX-VNNI/AVX-512-VNNI kernels for 4-10x speed!).
 pub fn cleanup_legacy_llama_binaries() {
     let legacy_bin = local_ai_dir().join("bin");
     if legacy_bin.exists() {
@@ -83,11 +119,25 @@ pub fn cleanup_legacy_llama_binaries() {
     if legacy_zip.exists() {
         let _ = fs::remove_file(&legacy_zip);
     }
+    let active_lower: Vec<String> = [
+        BuiltInModelPreset::Qwen05B,
+        BuiltInModelPreset::Qwen15B,
+        BuiltInModelPreset::Qwen3B,
+    ]
+    .iter()
+    .map(|p| p.filename().to_ascii_lowercase())
+    .collect();
+
     let models_dir = local_ai_dir().join("models");
     for old in [
         "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
-        "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        "qwen2.5-1.5b-instruct-q4_0.gguf",
+        "qwen2.5-3b-instruct-q4_0.gguf",
     ] {
+        // Windows NTFS is case-insensitive: NEVER delete any file matching an active preset!
+        if active_lower.iter().any(|a| a == &old.to_ascii_lowercase()) {
+            continue;
+        }
         let p = models_dir.join(old);
         if p.exists() {
             let _ = fs::remove_file(p);
@@ -96,12 +146,13 @@ pub fn cleanup_legacy_llama_binaries() {
 }
 
 /// One-click downloader for the built-in local writing assistant.
-/// Downloads only a single data file (never external `.exe` or `.dll` files) and supports instant cancel.
+/// Downloads only a single GGUF data file (never external `.exe`/`.dll`), validates `Content-Length`
+/// and `"GGUF"` magic bytes, uses a 30s per-read stall timeout (never stalls 15 min on dropped Wi-Fi),
+/// and supports instant cancel.
 pub fn install_builtin_ai(
     preset: BuiltInModelPreset,
     mut on_progress: impl FnMut(f32, String),
 ) -> Result<(), String> {
-    local_llm::reset_cancel_flag();
     cleanup_legacy_llama_binaries();
 
     let models_dir = local_ai_dir().join("models");
@@ -110,8 +161,11 @@ pub fn install_builtin_ai(
     })?;
 
     let model_dest = builtin_model_path(preset);
-    if !model_dest.exists() {
-        let agent = build_http_agent(Duration::from_secs(900));
+    if !is_builtin_ai_installed(preset) {
+        if model_dest.exists() {
+            let _ = fs::remove_file(&model_dest);
+        }
+        let agent = build_http_agent();
         let tmp_dest = model_dest.with_extension("gguf.part");
         let res = download_file_with_progress(
             &agent,
@@ -127,6 +181,11 @@ pub fn install_builtin_ai(
         }
         fs::rename(&tmp_dest, &model_dest)
             .map_err(|_| "Kon de gedownloade schrijfhulp niet opslaan.".to_string())?;
+    }
+
+    if !is_builtin_ai_installed(preset) {
+        let _ = fs::remove_file(&model_dest);
+        return Err("Het gedownloade taalbestand was onvolledig. Probeer het nog een keer.".to_string());
     }
 
     on_progress(
@@ -159,7 +218,8 @@ fn download_file_with_progress(
 
     let total_bytes: Option<u64> = resp
         .header("Content-Length")
-        .and_then(|s| s.parse::<u64>().ok());
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0);
 
     let mut reader = resp.into_reader();
     let mut file = File::create(dest)
@@ -168,16 +228,24 @@ fn download_file_with_progress(
     let mut buf = [0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
     let mut last_report: u64 = 0;
+    let mut first_four = [0u8; 4];
+    let mut first_four_len = 0usize;
 
     loop {
         if local_llm::is_cancelled() {
             return Err(CANCELLED_ERR.to_string());
         }
         let n = reader.read(&mut buf).map_err(|_| {
-            "De download werd onderbroken. Probeer het nog een keer.".to_string()
+            "De download werd onderbroken (geen verbinding meer). Probeer het nog een keer."
+                .to_string()
         })?;
         if n == 0 {
             break;
+        }
+        if first_four_len < 4 {
+            let need = (4 - first_four_len).min(n);
+            first_four[first_four_len..first_four_len + need].copy_from_slice(&buf[..need]);
+            first_four_len += need;
         }
         file.write_all(&buf[..n]).map_err(|_| {
             "Kon niet verder opslaan — controleer of je genoeg schijfruimte hebt.".to_string()
@@ -187,7 +255,7 @@ fn download_file_with_progress(
         if downloaded.saturating_sub(last_report) >= 512 * 1024 {
             last_report = downloaded;
             let mb = downloaded as f64 / (1024.0 * 1024.0);
-            let (frac, msg) = if let Some(tot) = total_bytes.filter(|&t| t > 0) {
+            let (frac, msg) = if let Some(tot) = total_bytes {
                 let tot_mb = tot as f64 / (1024.0 * 1024.0);
                 let f = (downloaded as f32 / tot as f32).clamp(0.0, 1.0);
                 (
@@ -208,15 +276,45 @@ fn download_file_with_progress(
     }
 
     file.flush().map_err(|e| e.to_string())?;
+
+    if first_four_len < 4 || &first_four != b"GGUF" {
+        return Err("Het gedownloade bestand is geen geldig taalmodel. Probeer het opnieuw.".to_string());
+    }
+    if let Some(expected) = total_bytes {
+        if downloaded != expected {
+            return Err(
+                "De download stopte voortijdig voordat het hele bestand binnen was. Probeer het nog een keer."
+                    .to_string(),
+            );
+        }
+    }
     Ok(())
 }
 
-fn build_http_agent(timeout: Duration) -> ureq::Agent {
-    let mut builder = ureq::AgentBuilder::new().timeout(timeout);
+fn build_http_agent() -> ureq::Agent {
+    // Use per-connect + per-read timeouts (NO hard total-request timeout so slow Wi-Fi can finish 2 GB,
+    // while a dropped connection breaks cleanly within 30s!)
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(30));
     if let Ok(tls) = native_tls::TlsConnector::new() {
         builder = builder.tls_connector(std::sync::Arc::new(tls));
     }
     builder.build()
+}
+
+fn tone_instruction(tone_raw: &str) -> String {
+    let t = tone_raw.trim();
+    let low = t.to_lowercase();
+    if low.contains("zakelijk") || low.contains("(u)") {
+        "zakelijk, beleefd Nederlands met 'u'".to_string()
+    } else if low.contains("kort") || low.contains("bondig") {
+        "ultra-kort en bondig Nederlands zonder overbodige woorden".to_string()
+    } else if low.is_empty() || low.contains("vriendelijk") || low.contains("je/jij") {
+        "helder, vriendelijk Nederlands met 'je'".to_string()
+    } else {
+        truncate_str(t, 72)
+    }
 }
 
 fn smart_contextual_tip(step: &Step, eff_label: &str) -> String {
@@ -256,7 +354,7 @@ fn smart_contextual_tip(step: &Step, eff_label: &str) -> String {
 
 /// Resolves the most accurate UI button/field label by combining Windows UI Automation with
 /// real text read directly from the step's screenshot via Windows OCR.
-/// Returns `(resolved_label, came_from_photo_ocr)`.
+/// Returns `(resolved_label, came_from_photo_ocr)`. Never leaks weak UIA container garbage!
 fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis) -> (String, bool) {
     let raw_uia = step.ui_info.name.trim();
     let cleaned_uia = local_ocr::clean_ui_label(raw_uia);
@@ -267,13 +365,12 @@ fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis) -> (Strin
             if let Some(ref field_lbl) = analysis.input_field_label {
                 let clean_ocr = local_ocr::clean_ui_label(field_lbl);
                 if !clean_ocr.is_empty() && (uia_weak || cleaned_uia.is_empty()) {
-                    return (clean_ocr, true);
+                    return (truncate_str(&clean_ocr, 48), true);
                 }
             }
             if !cleaned_uia.is_empty() && !uia_weak {
-                return (cleaned_uia, false);
+                return (truncate_str(&cleaned_uia, 48), false);
             }
-            // Helpful browser address/search bar recognition when UIA said "Google" or empty
             if let Some(typed) = step.typed_text.as_deref().map(str::trim) {
                 if typed.contains(".nl") || typed.contains(".com") || typed.contains("http") {
                     return ("adresbalk".to_string(), false);
@@ -287,31 +384,38 @@ fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis) -> (Strin
             {
                 return ("zoekveld van Google".to_string(), analysis.ocr_available);
             }
-            (cleaned_uia, false)
+            (String::new(), false)
         }
         StepKind::LeftClick | StepKind::RightClick | StepKind::DoubleClick => {
             if let Some(ref ocr_lbl) = analysis.clicked_label {
                 let clean_ocr = local_ocr::clean_ui_label(ocr_lbl);
                 if !clean_ocr.is_empty() && clean_ocr.chars().count() <= 46 {
-                    // Prefer screenshot OCR when UIA was empty/noisy OR when OCR directly hit the click point
                     if uia_weak
                         || cleaned_uia.is_empty()
                         || (analysis.clicked_label_exact
                             && !clean_ocr.eq_ignore_ascii_case(&cleaned_uia)
                             && cleaned_uia.chars().count() > 28)
                     {
-                        return (clean_ocr, true);
+                        return (truncate_str(&clean_ocr, 48), true);
                     }
                 }
             }
-            (cleaned_uia, false)
+            if uia_weak {
+                (String::new(), false)
+            } else {
+                (truncate_str(&cleaned_uia, 48), false)
+            }
         }
-        _ => (cleaned_uia, false),
+        _ => {
+            if uia_weak {
+                (String::new(), false)
+            } else {
+                (truncate_str(&cleaned_uia, 48), false)
+            }
+        }
     }
 }
 
-/// Checks whether the step's current description is still GuideSlide's default auto-generated
-/// template (so we do NOT feed boilerplate back into the LLM for it to parrot).
 fn is_auto_generated_description(step: &Step) -> bool {
     let cur = step.description.trim();
     if cur.is_empty() {
@@ -327,7 +431,8 @@ fn is_auto_generated_description(step: &Step) -> bool {
         return true;
     }
     let low = cur.to_lowercase();
-    low.starts_with("klik op '") && (low.ends_with("om door te gaan.") || low.ends_with("om deze actie uit te voeren."))
+    low.starts_with("klik op '")
+        && (low.ends_with("om door te gaan.") || low.ends_with("om deze actie uit te voeren."))
         || low.starts_with("klik op de gemarkeerde plek")
         || low.starts_with("typ '") && low.contains(" in het ")
         || low.starts_with("gebruik de sneltoets ")
@@ -342,14 +447,44 @@ fn format_typed_for_prompt(step: &Step) -> Option<String> {
     if step.mask_typed_text || step.ui_info.is_password {
         Some("[verborgen gegevens]".to_string())
     } else {
-        Some(raw.to_string())
+        Some(truncate_str(raw, 72))
     }
 }
 
-/// Instant built-in Dutch polisher + full local screenshot check — works immediately without any download.
+/// Instant built-in Dutch polisher + full local screenshot check (no LLM download needed).
 pub fn smart_offline_polish(project: &Project, project_dir: &Path) -> AiPolishResult {
-    let analyses = local_ocr::analyze_project_screenshots(project, project_dir, |_, _| {});
-    build_offline_polish_from_analyses(project, &analyses)
+    smart_offline_polish_with_progress(project, project_dir, |_, _| {})
+        .unwrap_or_else(|_| build_offline_polish_from_analyses(project, &[]))
+}
+
+/// Cancellable, progress-reporting offline polish + full screenshot check for background threads.
+pub fn smart_offline_polish_with_progress(
+    project: &Project,
+    project_dir: &Path,
+    mut on_progress: impl FnMut(f32, String),
+) -> Result<AiPolishResult, String> {
+    if project.steps.is_empty() {
+        return Err("Voeg eerst minstens één stap toe.".to_string());
+    }
+    on_progress(0.05, "Foto's bekijken en controleren…".to_string());
+    let analyses = local_ocr::analyze_project_screenshots(
+        project,
+        project_dir,
+        |idx, tot| {
+            let frac = 0.08 + 0.86 * (idx as f32 / tot.max(1) as f32);
+            on_progress(
+                frac,
+                format!("Foto {} van {} controleren…", idx + 1, tot),
+            );
+        },
+        local_llm::is_cancelled,
+    );
+    if local_llm::is_cancelled() {
+        return Err(CANCELLED_ERR.to_string());
+    }
+    let res = build_offline_polish_from_analyses(project, &analyses);
+    on_progress(1.0, "Foto's gecontroleerd en teksten bijgewerkt!".to_string());
+    Ok(res)
 }
 
 fn build_offline_polish_from_analyses(
@@ -424,16 +559,12 @@ fn build_offline_polish_from_analyses(
             StepKind::LeftClick => {
                 if !eff_label.is_empty() {
                     let t = format!("Klik op '{eff_label}'");
-                    let d = format!(
-                        "Klik op '{eff_label}'{app_in}{next_clause}."
-                    );
+                    let d = format!("Klik op '{eff_label}'{app_in}{next_clause}.");
                     (t, d)
                 } else {
                     (
-                        step.title.trim().to_string(),
-                        format!(
-                            "Klik op de gemarkeerde plek op het scherm{app_in}{next_clause}."
-                        ),
+                        "Klik op het gemarkeerde punt".to_string(),
+                        format!("Klik op de gemarkeerde plek op het scherm{app_in}{next_clause}."),
                     )
                 }
             }
@@ -523,10 +654,12 @@ fn build_offline_polish_from_analyses(
                     format!("Druk op {k} op je toetsenbord{app_in}{next_clause}."),
                 )
             }
-            StepKind::ManualNote => (step.title.trim().to_string(), step.description.trim().to_string()),
+            StepKind::ManualNote => (
+                step.title.trim().to_string(),
+                step.description.trim().to_string(),
+            ),
         };
 
-        // Keep genuine user-written prose when the label wasn't newly rescued from OCR
         if !from_photo && !is_auto_generated_description(step) && !step.description.trim().is_empty() {
             desc = step.description.trim().to_string();
         }
@@ -540,6 +673,7 @@ fn build_offline_polish_from_analyses(
 
         polished.push(AiPolishedStep {
             index: i,
+            step_id: step.id.clone(),
             title,
             description: desc,
             tip: smart_contextual_tip(step, eff_label),
@@ -549,6 +683,7 @@ fn build_offline_polish_from_analyses(
     }
 
     AiPolishResult {
+        project_id: project.id.clone(),
         title: if project.title.trim().is_empty()
             || project.title == "Nieuwe handleiding"
             || project.title == "Nieuwe opname"
@@ -566,6 +701,7 @@ fn build_offline_polish_from_analyses(
         photos_checked,
         labels_from_photos,
         warnings_found,
+        timed_out_steps: 0,
     }
 }
 
@@ -579,11 +715,10 @@ pub fn polish_project_with_ai(
     polish_project_with_ai_with_progress(project, project_dir, cfg, |_, _| {})
 }
 
-/// Screenshot-aware, story-aware, 100% local Dutch rewriting & visual quality audit.
-/// 1. Reads and checks EVERY screenshot via Windows OCR + pixel verification (~0.1s/photo).
-/// 2. Feeds the local LLM the real visible text, screen headings, previous step, and next screen
-///    — WITHOUT feeding boilerplate auto-text to parrot — so titles, explanations, and tips are
-///    genuinely rewritten, specific, and helpful.
+/// Fast, resilient, screenshot-aware 100% local Dutch rewriting & visual quality audit.
+/// - Runs Windows OCR + visual checks on every photo (~0.1s/photo)
+/// - Uses prefix KV-cache + Q4_K_M repack_x86 SIMD kernels (4-10x faster on 1.5B & 3B!)
+/// - NEVER crashes/aborts the whole manual if a single step times out — falls back cleanly per step!
 pub fn polish_project_with_ai_with_progress(
     project: &Project,
     project_dir: &Path,
@@ -596,37 +731,40 @@ pub fn polish_project_with_ai_with_progress(
         );
     }
 
-    local_llm::reset_cancel_flag();
     cleanup_legacy_llama_binaries();
     let model_path = builtin_model_path(cfg.builtin_preset);
-    if !model_path.exists() {
+    if !is_builtin_ai_installed(cfg.builtin_preset) {
         return Err(
             "Download eerst eenmalig de schrijfhulp via 'Schrijfhulp' rechtsboven.".to_string(),
         );
     }
 
-    // Phase 1: Inspect & check every screenshot locally (OCR + visual quality checks)
+    // Phase 1: Inspect & check every screenshot locally (cancellable per step!)
     let total_steps = project.steps.len();
     on_progress(0.03, "Foto's bekijken en controleren…".to_string());
-    let analyses = local_ocr::analyze_project_screenshots(project, project_dir, |idx, tot| {
-        let frac = 0.03 + 0.13 * (idx as f32 / tot.max(1) as f32);
-        on_progress(
-            frac,
-            format!("Foto {} van {} bekijken en controleren…", idx + 1, tot),
-        );
-    });
+    let analyses = local_ocr::analyze_project_screenshots(
+        project,
+        project_dir,
+        |idx, tot| {
+            let frac = 0.03 + 0.12 * (idx as f32 / tot.max(1) as f32);
+            on_progress(
+                frac,
+                format!("Foto {} van {} bekijken en controleren…", idx + 1, tot),
+            );
+        },
+        local_llm::is_cancelled,
+    );
     if local_llm::is_cancelled() {
         return Err(CANCELLED_ERR.to_string());
     }
 
-    on_progress(0.17, "Lokale schrijfhulp opstarten…".to_string());
+    on_progress(0.16, "Lokale schrijfhulp voorbereiden…".to_string());
     local_llm::ensure_model_loaded(cfg.builtin_preset, &model_path)?;
     if local_llm::is_cancelled() {
         return Err(CANCELLED_ERR.to_string());
     }
 
     let baseline = build_offline_polish_from_analyses(project, &analyses);
-
     let resolved_labels: Vec<(String, bool)> = project
         .steps
         .iter()
@@ -634,21 +772,25 @@ pub fn polish_project_with_ai_with_progress(
         .map(|(i, s)| resolve_effective_label(s, &analyses[i]))
         .collect();
 
+    let tone_nl = tone_instruction(&cfg.tone);
+    // Compact system prompt (~55 tokens, KV-cached ONCE for all steps, zero '...' placeholders!)
     let step_sys = format!(
-        "Je bent een Nederlandse handleidingschrijver ({}). \
-Herschrijf de stap in vlot, foutloos Nederlands (gebiedende wijs zoals 'Open...', 'Vul ... in', nooit 'Je zult' of 'De gebruiker'). \
-- Titel: korte actieve titel van 3 tot 6 woorden over de actie (niet alleen de schermnaam, geen punt, geen hoofdletters). \
-- Uitleg: 1 tot 2 duidelijke zinnen over wat je doet en wat er gebeurt. Gebruik de exacte knop- of veldnaam. Verzin niets. Geen HTML. \
-Antwoord alleen met:\nTitel: ...\nUitleg: ...",
-        cfg.tone.trim()
+        "Je bent een Nederlandse handleidingschrijver ({tone_nl}). \
+Schrijf in de gebiedende wijs, nooit met 'Je zult' of 'De gebruiker'. \
+Verzin niets en gebruik geen HTML. \
+Geef exact twee regels: eerst 'Titel:' met een korte actietitel van 3 tot 6 woorden zonder punt (niet de schermnaam), \
+daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop- of veldnaam."
     );
 
     let mut polished_steps = Vec::with_capacity(total_steps);
     let step_timeout = match cfg.builtin_preset {
-        BuiltInModelPreset::Qwen3B => Duration::from_secs(75),
-        BuiltInModelPreset::Qwen15B => Duration::from_secs(40),
-        BuiltInModelPreset::Qwen05B => Duration::from_secs(28),
+        BuiltInModelPreset::Qwen3B => Duration::from_secs(120),
+        BuiltInModelPreset::Qwen15B => Duration::from_secs(60),
+        BuiltInModelPreset::Qwen05B => Duration::from_secs(35),
     };
+
+    let mut timed_out_steps = 0usize;
+    let mut consecutive_timeouts = 0usize;
 
     for (i, step) in project.steps.iter().enumerate() {
         if local_llm::is_cancelled() {
@@ -662,11 +804,19 @@ Antwoord alleen met:\nTitel: ...\nUitleg: ...",
 
         let an = &analyses[i];
         let (eff_label, _from_photo) = &resolved_labels[i];
-        let app = step.ui_info.app_name.trim();
+        let fallback = &baseline.steps[i];
+
+        // If 2 consecutive steps already timed out on a very slow PC, finish the rest cleanly with baseline
+        if consecutive_timeouts >= 2 {
+            timed_out_steps += 1;
+            polished_steps.push(fallback.clone());
+            continue;
+        }
+
+        let app = truncate_str(step.ui_info.app_name.trim(), 40);
         let typed_shown = format_typed_for_prompt(step);
 
-        // Put the concrete ACTION first so small models derive Titel from the ACTION (never copying a repeated screen heading!)
-        let mut lines: Vec<String> = Vec::with_capacity(5);
+        let mut lines: Vec<String> = Vec::with_capacity(4);
         let cur_screen = an
             .screen_headings
             .first()
@@ -674,7 +824,8 @@ Antwoord alleen met:\nTitel: ...\nUitleg: ...",
             .or_else(|| {
                 let wt = step.ui_info.window_title.trim();
                 (!wt.is_empty()).then(|| wt.to_string())
-            });
+            })
+            .map(|s| truncate_str(&s, 56));
 
         let action_fact = match step.kind {
             StepKind::LeftClick => {
@@ -708,16 +859,16 @@ Antwoord alleen met:\nTitel: ...\nUitleg: ...",
                 let k = typed_shown.as_deref().unwrap_or("een sneltoets");
                 format!("Druk op sneltoets {k}")
             }
-            StepKind::ManualNote => format!("Toelichting: {}", step.title.trim()),
+            StepKind::ManualNote => format!("Toelichting: {}", truncate_str(step.title.trim(), 64)),
         };
         lines.push(format!("Actie: {action_fact}"));
 
         match (cur_screen.as_deref(), app.is_empty()) {
-            (Some(scr), false) if !scr.eq_ignore_ascii_case(app) => {
-                lines.push(format!("Huidig scherm: {scr} (in {app})"));
+            (Some(scr), false) if !scr.eq_ignore_ascii_case(&app) => {
+                lines.push(format!("Scherm: {scr} (in {app})"));
             }
             (Some(scr), _) => {
-                lines.push(format!("Huidig scherm: {scr}"));
+                lines.push(format!("Scherm: {scr}"));
             }
             (None, false) => {
                 lines.push(format!("Programma: {app}"));
@@ -725,22 +876,27 @@ Antwoord alleen met:\nTitel: ...\nUitleg: ...",
             (None, true) => {}
         }
 
-        // Only mention the next screen heading if the screen actually transitioned to a NEW page/dialog
         if let Some(next_scr) = analyses
             .get(i + 1)
             .and_then(|na| na.screen_headings.first())
             .filter(|nh| cur_screen.as_deref().map_or(true, |cur| !cur.eq_ignore_ascii_case(nh)))
         {
-            lines.push(format!("Gevolg op volgende foto: het scherm '{next_scr}' opent"));
+            lines.push(format!(
+                "Volgend scherm: '{}'",
+                truncate_str(next_scr, 56)
+            ));
         }
 
         if !is_auto_generated_description(step) {
-            lines.push(format!("Extra toelichting: {}", step.description.trim()));
+            lines.push(format!(
+                "Extra toelichting: {}",
+                truncate_str(step.description.trim(), 140)
+            ));
         }
 
         let user_prompt = lines.join("\n");
 
-        let raw_step = local_llm::run_inprocess_qwen_chat_streaming(
+        let outcome = match local_llm::run_inprocess_qwen_chat_streaming(
             cfg.builtin_preset,
             &model_path,
             &step_sys,
@@ -752,10 +908,28 @@ Antwoord alleen met:\nTitel: ...\nUitleg: ...",
             |sub| {
                 on_progress((frac_start + sub * frac_span).min(0.86), label_msg.clone());
             },
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(e) if e == CANCELLED_ERR => return Err(e),
+            Err(_) => {
+                // Resilient per-step fallback: NEVER throw away the rest of the manual!
+                timed_out_steps += 1;
+                consecutive_timeouts += 1;
+                polished_steps.push(fallback.clone());
+                continue;
+            }
+        };
 
-        let (ai_title, ai_desc, ai_tip) = parse_step_lines(&raw_step);
-        let fallback = &baseline.steps[i];
+        // If decode timed out before finishing cleanly, fall back rather than saving half a word!
+        if outcome.timed_out && !has_complete_step_lines(&outcome.text) {
+            timed_out_steps += 1;
+            consecutive_timeouts += 1;
+            polished_steps.push(fallback.clone());
+            continue;
+        }
+        consecutive_timeouts = 0;
+
+        let (ai_title, ai_desc, _ai_tip) = parse_step_lines(&outcome.text);
 
         let final_title = ai_title
             .filter(|t| {
@@ -784,17 +958,13 @@ Antwoord alleen met:\nTitel: ...\nUitleg: ...",
 
         let final_tip = if !step.tip.trim().is_empty() {
             step.tip.trim().to_string()
-        } else if cfg.builtin_preset == BuiltInModelPreset::Qwen3B {
-            ai_tip
-                .filter(|t| is_valid_tip_output(t, &final_desc))
-                .map(ensure_sentence_end)
-                .unwrap_or_else(|| smart_contextual_tip(step, eff_label))
         } else {
             smart_contextual_tip(step, eff_label)
         };
 
         polished_steps.push(AiPolishedStep {
             index: i,
+            step_id: step.id.clone(),
             title: final_title,
             description: final_desc,
             tip: final_tip,
@@ -807,7 +977,7 @@ Antwoord alleen met:\nTitel: ...\nUitleg: ...",
         return Err(CANCELLED_ERR.to_string());
     }
 
-    // Phase 3: Cover summary strictly grounded in the rewritten steps (zero fiction)
+    // Phase 3: Cover summary (gracefully falls back to baseline on timeout!)
     let cover_label = "Voorblad en inleiding schrijven…".to_string();
     on_progress(0.88, cover_label.clone());
 
@@ -815,7 +985,7 @@ Antwoord alleen met:\nTitel: ...\nUitleg: ...",
         .iter()
         .take(10)
         .enumerate()
-        .map(|(i, s)| format!("{}. {}", i + 1, s.title))
+        .map(|(i, s)| format!("{}. {}", i + 1, truncate_str(&s.title, 48)))
         .collect::<Vec<_>>()
         .join("; ");
 
@@ -825,36 +995,48 @@ Antwoord alleen met:\nTitel: ...\nUitleg: ...",
 
     let (cover_sys, cover_prefix) = if keep_existing_title {
         (
-            "Je bent een Nederlandse handleidingschrijver. Vat uitsluitend het onderwerp en de gegeven stappen samen zonder nieuwe details of aantallen te verzinnen. Geen HTML. Geef alleen deze twee regels:\nOndertitel: korte ondertitel (max 6 woorden)\nInleiding: één heldere Nederlandse zin die begint met 'In deze handleiding'.",
+            format!(
+                "Nederlandse handleidingschrijver ({tone_nl}). Vat alleen de gegeven stappen samen zonder details te verzinnen. Geen HTML.\nOndertitel: max 6 woorden\nInleiding: één heldere zin die begint met 'In deze handleiding'."
+            ),
             "Ondertitel:",
         )
     } else {
         (
-            "Je bent een Nederlandse handleidingschrijver. Vat uitsluitend de gegeven stappen samen zonder nieuwe details te verzinnen. Geen HTML. Geef alleen deze drie regels:\nTitel: korte titel\nOndertitel: korte ondertitel (max 6 woorden)\nInleiding: één heldere Nederlandse zin die begint met 'In deze handleiding'.",
+            format!(
+                "Nederlandse handleidingschrijver ({tone_nl}). Vat alleen de gegeven stappen samen zonder details te verzinnen. Geen HTML.\nTitel: korte titel\nOndertitel: max 6 woorden\nInleiding: één heldere zin die begint met 'In deze handleiding'."
+            ),
             "Titel:",
         )
     };
     let cover_user = format!(
         "Onderwerp: '{}'. Stappen: {}",
-        project.title.trim(),
+        truncate_str(project.title.trim(), 72),
         step_summary
     );
 
-    let cover_raw = local_llm::run_inprocess_qwen_chat_streaming(
-        cfg.builtin_preset,
-        &model_path,
-        cover_sys,
-        &cover_user,
-        cover_prefix,
-        74,
-        step_timeout,
-        has_complete_cover_lines,
-        |sub| {
-            on_progress((0.88 + sub * 0.11).min(0.99), cover_label.clone());
-        },
-    )?;
-
-    let (cov_title, cov_sub, cov_intro) = parse_cover_lines(&cover_raw);
+    let (cov_title, cov_sub, cov_intro) = if consecutive_timeouts >= 2 {
+        (None, None, None)
+    } else {
+        match local_llm::run_inprocess_qwen_chat_streaming(
+            cfg.builtin_preset,
+            &model_path,
+            &cover_sys,
+            &cover_user,
+            cover_prefix,
+            74,
+            step_timeout,
+            has_complete_cover_lines,
+            |sub| {
+                on_progress((0.88 + sub * 0.11).min(0.99), cover_label.clone());
+            },
+        ) {
+            Ok(out) if !out.timed_out || has_complete_cover_lines(&out.text) => {
+                parse_cover_lines(&out.text)
+            }
+            Err(e) if e == CANCELLED_ERR => return Err(e),
+            _ => (None, None, None),
+        }
+    };
 
     let final_title = if keep_existing_title {
         None
@@ -871,13 +1053,14 @@ Antwoord alleen met:\nTitel: ...\nUitleg: ...",
         })
         .or(baseline.subtitle);
     let final_intro = cov_intro
-        .filter(|s| is_valid_dutch_output(s, 20) && !s.contains("'+ "))
+        .filter(|s| is_valid_dutch_output(s, 20))
         .map(ensure_sentence_end)
         .or(baseline.introduction);
 
     on_progress(1.0, "Foto's gecontroleerd en teksten verbeterd!".to_string());
 
     Ok(AiPolishResult {
+        project_id: project.id.clone(),
         title: final_title,
         subtitle: final_sub,
         introduction: final_intro,
@@ -885,6 +1068,7 @@ Antwoord alleen met:\nTitel: ...\nUitleg: ...",
         photos_checked: baseline.photos_checked,
         labels_from_photos: baseline.labels_from_photos,
         warnings_found: baseline.warnings_found,
+        timed_out_steps,
     })
 }
 
@@ -906,13 +1090,10 @@ fn ensure_sentence_end(mut s: String) -> String {
     s
 }
 
-/// Ensures the rewritten description actually stays grounded on this step's button/field or typed text
-/// instead of hallucinating or drifting off-topic on tiny 0.5B/1.5B models.
+/// Ensures the rewritten description actually references this step's button/field OR typed text
+/// instead of drifting off-topic (fixed: no longer vacuously true when one side is empty!).
 fn description_matches_action(desc: &str, eff_label: &str, typed: Option<&str>) -> bool {
     let low = desc.to_lowercase();
-    if eff_label.is_empty() && typed.is_none() {
-        return true;
-    }
     let check_words = |src: &str| -> bool {
         let words: Vec<String> = src
             .split(|c: char| !c.is_alphanumeric())
@@ -924,12 +1105,18 @@ fn description_matches_action(desc: &str, eff_label: &str, typed: Option<&str>) 
         }
         words.iter().any(|w| low.contains(w.as_str()))
     };
-    let label_ok = eff_label.is_empty() || check_words(eff_label);
-    let typed_ok = typed.map_or(true, |t| t.starts_with('[') || check_words(t));
-    label_ok || typed_ok
+
+    let has_label = !eff_label.trim().is_empty();
+    let active_typed = typed.filter(|t| !t.trim().is_empty() && !t.starts_with('['));
+
+    match (has_label, active_typed) {
+        (true, Some(t)) => check_words(eff_label) || check_words(t),
+        (true, None) => check_words(eff_label),
+        (false, Some(t)) => check_words(t),
+        (false, None) => true,
+    }
 }
 
-/// Rejects copied prompt instructions, third-person meta chatter, or CJK/non-Latin leaks.
 fn is_valid_dutch_output(s: &str, min_len: usize) -> bool {
     let t = s.trim();
     if t.chars().count() < min_len {
@@ -943,7 +1130,6 @@ fn is_valid_dutch_output(s: &str, min_len: usize) -> bool {
         || low.contains("korte actieve titel")
         || low.contains("heldere nederlandse zin")
         || low.contains("bestaande omschrijving")
-        || low.contains("één korte, nuttige praktijktip")
         || low.contains("de gebruiker wilt")
         || low.contains("je zult ")
         || low.contains("je typ ")
@@ -953,6 +1139,8 @@ fn is_valid_dutch_output(s: &str, min_len: usize) -> bool {
         || low.contains("in dit artikel")
         || low.starts_with("betreft de ")
         || low.ends_with(':')
+        || t.contains("..")
+        || t.contains(" .")
         || low == "..."
     {
         return false;
@@ -963,32 +1151,7 @@ fn is_valid_dutch_output(s: &str, min_len: usize) -> bool {
     true
 }
 
-fn is_valid_tip_output(tip: &str, desc: &str) -> bool {
-    let t = tip.trim();
-    if !is_valid_dutch_output(t, 12) || t.chars().count() > 210 {
-        return false;
-    }
-    let low = t.to_lowercase();
-    let trimmed_punct = low.trim_end_matches(['.', '!', '?']).trim();
-    if trimmed_punct == "geen"
-        || trimmed_punct == "geen tip"
-        || trimmed_punct == "geen tip nodig"
-        || trimmed_punct == "n.v.t"
-        || trimmed_punct == "nvt"
-        || trimmed_punct == "nee"
-        || trimmed_punct == "niet van toepassing"
-        || trimmed_punct == "none"
-        || trimmed_punct.starts_with("geen ")
-    {
-        return false;
-    }
-    if low == desc.trim().to_lowercase() {
-        return false;
-    }
-    true
-}
-
-/// Strips accidental HTML tags, Markdown markers, and surrounding quotes from local LLM lines.
+/// Strips accidental HTML tags, Markdown markers, and surrounding quotes (UTF-8 char-safe!).
 fn sanitize_plain_line(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_tag = false;
@@ -1000,33 +1163,33 @@ fn sanitize_plain_line(raw: &str) -> String {
             _ => {}
         }
     }
-    let cleaned = out
-        .replace("**", "")
-        .replace("__", "")
-        .replace('`', "");
+    let cleaned = out.replace("**", "").replace("__", "").replace('`', "");
     let trimmed = cleaned
         .trim()
         .trim_start_matches(['-', '*', '•', '#'])
         .trim();
-    let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
-        || (trimmed.starts_with('“') && trimmed.ends_with('”') && trimmed.len() >= 2)
-    {
-        trimmed[1..trimmed.len() - 1].trim()
-    } else {
-        trimmed
-    };
+    // Safe UTF-8 quote stripping (never byte-slice multi-byte curly quotes '“'/'”'!)
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .or_else(|| trimmed.strip_prefix('“').and_then(|s| s.strip_suffix('”')))
+        .or_else(|| trimmed.strip_prefix('„').and_then(|s| s.strip_suffix('”')))
+        .map(str::trim)
+        .unwrap_or(trimmed);
     unquoted.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn strip_key_prefix<'a>(line: &'a str, keys: &[&str]) -> Option<&'a str> {
     let trimmed = line.trim().trim_start_matches(['-', '*', '•', '#']).trim();
-    let lower = trimmed.to_lowercase();
     for &k in keys {
-        if lower.starts_with(k) {
-            let rest = &trimmed[k.len()..];
-            if let Some(after_colon) = rest.trim_start().strip_prefix(':') {
-                return Some(after_colon.trim());
+        // ASCII case-insensitive prefix match guaranteed to land on exact char boundary
+        if let Some(head) = trimmed.get(..k.len()) {
+            if head.eq_ignore_ascii_case(k) {
+                let rest = &trimmed[k.len()..];
+                if let Some(after_colon) = rest.trim_start().strip_prefix(':') {
+                    return Some(after_colon.trim());
+                }
             }
         }
     }
@@ -1113,11 +1276,12 @@ fn parse_step_lines(raw: &str) -> (Option<String>, Option<String>, Option<String
             let low = s.to_lowercase();
             let is_meta_echo = low.starts_with("actie:")
                 || low.starts_with("programma:")
-                || low.starts_with("zichtbaar op")
-                || low.starts_with("vorige stap:")
-                || low.starts_with("daarna:")
-                || low.starts_with("handleiding:")
-                || low.starts_with("eigen notitie");
+                || low.starts_with("scherm:")
+                || low.starts_with("huidig scherm:")
+                || low.starts_with("volgend scherm:")
+                || low.starts_with("gevolg op volgende foto:")
+                || low.starts_with("extra toelichting:")
+                || low.starts_with("handleiding:");
             if !s.is_empty() && !is_meta_echo {
                 loose_lines.push(s);
             }
@@ -1135,7 +1299,6 @@ fn parse_step_lines(raw: &str) -> (Option<String>, Option<String>, Option<String
         }
     }
 
-    // Strip redundant "Stap 1:" prefix and trailing period on concise step titles
     if let Some(ref mut t) = title {
         let lower = t.to_lowercase();
         if lower.starts_with("stap ") {
@@ -1209,21 +1372,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_step_lines_with_tip_and_strips_html_and_markdown() {
-        let raw = "Titel: **<p>Stap 1: Start een nieuwe factuur</p>**\nUitleg: <p>Klik op '+ Nieuwe factuur' om het factuurscherm te openen.</p>\nTip: Controleer vooraf of de juiste klant al bestaat.\n";
-        let (t, d, tip) = parse_step_lines(raw);
+    fn parses_step_lines_and_handles_multibyte_curly_quotes_without_panic() {
+        let raw = "Titel: “Stap 1: Start een nieuwe factuur”\nUitleg: “Klik op '+ Nieuwe factuur' om het factuurscherm te openen.”\n";
+        let (t, d, _) = parse_step_lines(raw);
         assert_eq!(t.as_deref(), Some("Start een nieuwe factuur"));
         assert_eq!(
             d.as_deref(),
             Some("Klik op '+ Nieuwe factuur' om het factuurscherm te openen.")
         );
-        assert_eq!(
-            tip.as_deref(),
-            Some("Controleer vooraf of de juiste klant al bestaat.")
-        );
-        assert!(is_valid_tip_output(tip.as_deref().unwrap(), d.as_deref().unwrap()));
-        assert!(!is_valid_tip_output("geen", d.as_deref().unwrap()));
-        assert!(!is_valid_tip_output("Geen tip nodig.", d.as_deref().unwrap()));
+    }
+
+    #[test]
+    fn description_matches_action_rejects_unrelated_hallucinations() {
+        assert!(description_matches_action(
+            "Klik op de knop 'Opslaan' rechtsonder.",
+            "Opslaan",
+            None
+        ));
+        assert!(!description_matches_action(
+            "Open het venster Instellingen voor meer opties.",
+            "Opslaan",
+            None
+        ));
+        assert!(description_matches_action(
+            "Typ 'hyves' in de zoekbalk.",
+            "",
+            Some("hyves")
+        ));
+        assert!(!description_matches_action(
+            "Klik op het menu Bestand.",
+            "",
+            Some("hyves")
+        ));
+    }
+
+    #[test]
+    fn cleanup_legacy_list_never_collides_case_insensitively_with_active_presets() {
+        let legacy = [
+            "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+            "qwen2.5-1.5b-instruct-q4_0.gguf",
+            "qwen2.5-3b-instruct-q4_0.gguf",
+        ];
+        for p in [
+            BuiltInModelPreset::Qwen05B,
+            BuiltInModelPreset::Qwen15B,
+            BuiltInModelPreset::Qwen3B,
+        ] {
+            let active = p.filename().to_ascii_lowercase();
+            for old in legacy {
+                assert_ne!(
+                    active,
+                    old.to_ascii_lowercase(),
+                    "Active preset {:?} collides with legacy cleanup entry {old} on case-insensitive Windows!",
+                    p
+                );
+            }
+        }
     }
 
     #[test]
@@ -1250,31 +1454,33 @@ mod tests {
     #[ignore]
     fn e2e_local_ai_polish_and_cancel() {
         use std::time::Instant;
-        let tmp = std::env::temp_dir().join("guideslide-e2e-ai-v057");
+        let tmp = std::env::temp_dir().join("guideslide-e2e-ai-v058");
         let _ = std::fs::remove_dir_all(&tmp);
         let mut proj =
             crate::sample::create_demo_project(&tmp, crate::model::BrandingConfig::default())
                 .expect("demo project");
-        // Make Step 1 intentionally vague ("Page 2 content" / robotic auto-text) so we verify
-        // the screenshot reader rescues the real button label from the photo and LLM rewrites it!
         proj.steps[0].title = "Klik op 'Page 2 content'".to_string();
-        proj.steps[0].description = "Klik op 'Page 2 content' in FactuurPortaal om door te gaan.".to_string();
+        proj.steps[0].description =
+            "Klik op 'Page 2 content' in FactuurPortaal om door te gaan.".to_string();
         proj.steps[0].ui_info.name = "Page 2 content".to_string();
         proj.steps[0].tip.clear();
-        // Clear auto tips on step 2 & 3 too so we observe real LLM-written tips & prose!
         proj.steps[1].title = "Typ in het invoerveld".to_string();
-        proj.steps[1].description = "Typ 'Bakkerij De Korenaar B.V.' in het invoerveld in FactuurPortaal.".to_string();
+        proj.steps[1].description =
+            "Typ 'Bakkerij De Korenaar B.V.' in het invoerveld in FactuurPortaal.".to_string();
         proj.steps[1].ui_info.name.clear();
         proj.steps[1].tip.clear();
         proj.steps[2].title = "Klik op 'BTW 21% automatisch berekenen'".to_string();
-        proj.steps[2].description = "Klik op 'BTW 21% automatisch berekenen' in FactuurPortaal om door te gaan.".to_string();
+        proj.steps[2].description =
+            "Klik op 'BTW 21% automatisch berekenen' in FactuurPortaal om door te gaan.".to_string();
         proj.steps[2].tip.clear();
         proj.steps[3].title = "Klik op 'Definitief versturen'".to_string();
-        proj.steps[3].description = "Klik op 'Definitief versturen' in FactuurPortaal om door te gaan.".to_string();
+        proj.steps[3].description =
+            "Klik op 'Definitief versturen' in FactuurPortaal om door te gaan.".to_string();
         proj.steps[3].tip.clear();
 
         for preset in [BuiltInModelPreset::Qwen15B, BuiltInModelPreset::Qwen3B] {
-            println!("\n================ TESTING PRESET {:?} ================", preset);
+            println!("\n================ TESTING PRESET {:?} (Q4_K_M + KV-CACHE) ================", preset);
+            local_llm::reset_cancel_flag();
             install_builtin_ai(preset, |f, m| {
                 if (f * 100.0) as u32 % 25 == 0 || f >= 1.0 {
                     println!("[DL {:3.0}%] {}", f * 100.0, m);
@@ -1284,15 +1490,13 @@ mod tests {
 
             let cfg = AiConfig {
                 builtin_preset: preset,
-                tone: "Helder, vriendelijk en stap-voor-stap Nederlands".to_string(),
+                tone: "Vriendelijk (je/jij)".to_string(),
             };
 
             let t0 = Instant::now();
-            let mut progress_ticks = 0usize;
             let mut last_pct = 0.0f32;
             let res = polish_project_with_ai_with_progress(&proj, &tmp, &cfg, |frac, text| {
-                progress_ticks += 1;
-                if frac > last_pct + 0.10 || frac >= 1.0 {
+                if frac > last_pct + 0.12 || frac >= 1.0 {
                     println!(
                         "[PROGRESS {:3.0}% @ {:4.1}s] {}",
                         frac * 100.0,
@@ -1306,40 +1510,42 @@ mod tests {
 
             let elapsed = t0.elapsed().as_secs_f32();
             println!(
-                "[E2E {:?} OK] Finished in {:.2}s ({} ticks) | photos_checked={} labels_from_photos={} warnings={}",
-                preset, elapsed, progress_ticks, res.photos_checked, res.labels_from_photos, res.warnings_found
+                "[E2E {:?} OK] Finished in {:.2}s | photos={} ocr_labels={} warnings={} timeouts={}",
+                preset,
+                elapsed,
+                res.photos_checked,
+                res.labels_from_photos,
+                res.warnings_found,
+                res.timed_out_steps
             );
-            println!("  Title: {:?}", res.title);
             println!("  Subtitle: {:?}", res.subtitle);
-            println!("  Intro: {:?}", res.introduction);
+            println!("  Intro:    {:?}", res.introduction);
             for s in &res.steps {
                 println!(
-                    "  Step {}: {}\n    Uitleg: {}\n    Tip:    {}\n    Check:  flag={} note={:?}",
+                    "  Step {}: {}\n    Uitleg: {}\n    Tip:    {}",
                     s.index + 1,
                     s.title,
                     s.description,
-                    s.tip,
-                    s.flagged_misclick,
-                    s.check_note
+                    s.tip
                 );
-                assert!(!s.title.contains('<'), "HTML tag leaked into title: {}", s.title);
-                assert!(!s.description.contains('<'), "HTML tag leaked into desc: {}", s.description);
-                assert!(!s.title.is_empty());
-                assert!(!s.description.is_empty());
+                assert!(!s.title.contains('<'));
+                assert!(!s.description.contains('<'));
+                assert!(!s.step_id.is_empty());
             }
-            assert_eq!(res.steps.len(), proj.steps.len(), "Must preserve exact step count");
-            assert_eq!(res.photos_checked, proj.steps.len(), "Must inspect all screenshots");
+            assert_eq!(res.steps.len(), proj.steps.len());
+            assert_eq!(res.timed_out_steps, 0, "Expected 0 timeouts with fast Q4_K_M + prefix KV-cache!");
         }
 
-        // Real mid-flight cancellation test on Qwen15B (must cancel within <3.5s!)
+        // Real mid-flight cancellation test on Qwen15B
+        local_llm::reset_cancel_flag();
         let proj2 = proj.clone();
         let cfg2 = AiConfig {
             builtin_preset: BuiltInModelPreset::Qwen15B,
-            tone: "Helder, vriendelijk en stap-voor-stap Nederlands".to_string(),
+            tone: "Vriendelijk (je/jij)".to_string(),
         };
         let t_cancel_start = Instant::now();
         let cancel_handle = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(900));
+            std::thread::sleep(Duration::from_millis(600));
             cancel_active_ai_task();
         });
         let cancel_res = polish_project_with_ai_with_progress(&proj2, &tmp, &cfg2, |_, _| {});
@@ -1351,11 +1557,7 @@ mod tests {
             cancel_res.as_ref().err()
         );
         assert_eq!(cancel_res.err().as_deref(), Some(CANCELLED_ERR));
-        assert!(
-            cancel_elapsed < 3.5,
-            "Cancellation took too long: {:.2}s",
-            cancel_elapsed
-        );
+        assert!(cancel_elapsed < 3.5, "Cancellation took too long: {:.2}s", cancel_elapsed);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

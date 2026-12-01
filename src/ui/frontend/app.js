@@ -1,13 +1,15 @@
 /* ============================================================================
-   GUIDESLIDE 5.0 — Reinvented Craft-First Living Document Frontend Controller
-   Document-first inline editing, Stap | Document modes, collapsible rail,
-   native popovers & slide-over Opties drawer. 100% local, zero jargon.
+   GUIDESLIDE — Living Document Frontend Controller
+   Zero duplicate settings, draft-safe Instellingen, pointer-captured media
+   canvas, aspect-accurate crops, multi-step save queue. 100% local.
    ============================================================================ */
 
 const state = {
   project: null,
+  projectId: null,
   projectDirName: '',
   settings: null,
+  settingsDraft: null,
   library: [],
   recording: false,
   paused: false,
@@ -85,21 +87,14 @@ const KIND_LABELS = {
   ManualNote: 'Notitie',
 };
 
-const CTRL_TYPE_NL = {
-  Button: 'Knop',
-  Edit: 'Invoerveld',
-  MenuItem: 'Menu-optie',
-  TabItem: 'Tabblad',
-  CheckBox: 'Selectievakje',
-  RadioButton: 'Keuzerondje',
-  ComboBox: 'Keuzemenu',
-  Hyperlink: 'Link',
-  ListItem: 'Lijstitem',
-  TreeItem: 'Onderdeel',
-  SplitButton: 'Keuzeknop',
-  DataItem: 'Tabelcel',
-  Document: 'Document',
-};
+const TONE_PRESETS = ['Vriendelijk (je/jij)', 'Zakelijk (u)', 'Kort & bondig'];
+
+function normalizeToneValue(raw) {
+  const low = (raw || '').toLowerCase();
+  if (low.includes('zakelijk') || low.includes('(u)')) return 'Zakelijk (u)';
+  if (low.includes('kort') || low.includes('bondig')) return 'Kort & bondig';
+  return 'Vriendelijk (je/jij)';
+}
 
 const SUPPORTS_FIELD_SIZING = Boolean(window.CSS?.supports?.('field-sizing', 'content'));
 
@@ -107,6 +102,10 @@ function sendIpc(cmd, payload = {}) {
   if (window.ipc && window.ipc.postMessage) {
     window.ipc.postMessage(JSON.stringify({ cmd, payload }));
   }
+}
+
+function cloneJson(v) {
+  return JSON.parse(JSON.stringify(v));
 }
 
 function autoResizeFallback(el) {
@@ -120,7 +119,7 @@ function refreshFallbackTextareas(scope = document) {
   scope.querySelectorAll('textarea.inline-field').forEach(autoResizeFallback);
 }
 
-/* --- Dialog Light-Dismiss & Top-Layer Exit Fallback --- */
+/* --- Dialog Helpers, Light-Dismiss Fallback & Top-Layer Exit --- */
 let supportsDisplayTransition;
 function canTransitionDisplay() {
   if (supportsDisplayTransition !== undefined) return supportsDisplayTransition;
@@ -139,6 +138,12 @@ function canTransitionDisplay() {
 
 function supportsTopLayerExit() {
   return Boolean(window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay());
+}
+
+function openDialogSafe(dlg) {
+  if (!dlg || dlg.open) return;
+  dlg.returnValue = '';
+  dlg.showModal();
 }
 
 async function closeDialogAnimated(dialog) {
@@ -173,21 +178,34 @@ function showPopoverSafe(id) {
 }
 
 function wireDialogs() {
+  const outsideDialog = (e, dlg) => {
+    const r = dlg.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+
   document.querySelectorAll('dialog').forEach((dlg) => {
     dlg.addEventListener('cancel', (ev) => {
       ev.preventDefault();
       closeDialogAnimated(dlg);
     });
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      dlg.addEventListener('click', (event) => {
-        if (event.target !== dlg) return;
-        const rect = dlg.getBoundingClientRect();
-        const inside =
-          rect.top <= event.clientY &&
-          event.clientY <= rect.top + rect.height &&
-          rect.left <= event.clientX &&
-          event.clientX <= rect.left + rect.width;
-        if (!inside) closeDialogAnimated(dlg);
+    dlg.addEventListener('close', () => {
+      dlg.returnValue = '';
+      if (dlg.id === 'settingsDialog' && state.settingsDraft) {
+        // Revert any live accent preview if the user cancelled/dismissed without saving
+        state.settingsDraft = null;
+        applyBrandingAndTheme();
+      }
+    });
+    if (!('closedBy' in HTMLDialogElement.prototype) && dlg.getAttribute('closedby') === 'any') {
+      let pressedOutside = false;
+      dlg.addEventListener('pointerdown', (e) => {
+        pressedOutside = outsideDialog(e, dlg);
+      });
+      dlg.addEventListener('pointerup', (e) => {
+        if (pressedOutside && outsideDialog(e, dlg)) {
+          closeDialogAnimated(dlg);
+        }
+        pressedOutside = false;
       });
     }
   });
@@ -245,8 +263,13 @@ function setSaveChipState(saved) {
 window.__gs_receive = function (msg) {
   const { type, data } = msg;
   switch (type) {
-    case 'state':
+    case 'state': {
+      const prevRecording = state.recording;
+      const incomingProjectId = data.project?.id || null;
+      const switchedProject = incomingProjectId !== state.projectId;
+
       state.project = data.project;
+      state.projectId = incomingProjectId;
       state.projectDirName = data.project_dir_name;
       state.settings = data.settings;
       state.library = data.library || [];
@@ -257,11 +280,32 @@ window.__gs_receive = function (msg) {
       state.canUndo = Boolean(data.can_undo);
       state.canRedo = Boolean(data.can_redo);
       state.imgRev++;
+
+      if (switchedProject) {
+        state.editingOverview = false;
+        state.selectedStepId = null;
+        state.lastSelectedStepIdx = 0;
+        state.outlineSignature = '';
+        preloadedShots.clear();
+      }
+      if (!prevRecording && state.recording) {
+        state.lastRecordedLabel = '';
+        const recLastEl = document.getElementById('recLast');
+        if (recLastEl) recLastEl.textContent = 'Klik op het scherm om stappen vast te leggen';
+      }
+
+      // If Settings modal is currently open, preserve user's unsaved draft fields while
+      // updating brand files & installed AI state that changed on disk!
+      if (state.settingsDraft && document.getElementById('settingsDialog')?.open) {
+        mergeExternalSettingsIntoDraft(state.settingsDraft, state.settings);
+      }
+
       ensureSelectionValid();
       applyBrandingAndTheme();
       renderAll();
       setSaveChipState(true);
       break;
+    }
     case 'history':
       state.canUndo = Boolean(data.can_undo);
       state.canRedo = Boolean(data.can_redo);
@@ -292,11 +336,9 @@ window.__gs_receive = function (msg) {
       renderEditor();
       if (data.modal === 'export') {
         syncExportDialogValues();
-        document.getElementById('exportDialog').showModal();
+        openDialogSafe(document.getElementById('exportDialog'));
       } else if (data.modal === 'settings') {
         openSettingsModal(data.stab || 'branding');
-      } else if (data.drawer === 'options') {
-        requestAnimationFrame(() => showPopoverSafe('optionsDrawer'));
       } else if (data.popover === 'ai') {
         requestAnimationFrame(() => showPopoverSafe('aiPopover'));
       } else if (data.open_select) {
@@ -342,15 +384,33 @@ window.__gs_receive = function (msg) {
       showToast('success', 'Schrijfhulp klaar!', data.message);
       break;
     case 'toast':
-      hideProgress();
+      if (data.clear_progress) hideProgress();
       showToast(data.kind || 'info', data.title || '', data.message || '');
       break;
     case 'error':
-      hideProgress();
+      if (data.clear_progress !== false) hideProgress();
       showToast('error', 'Melding', data.message || 'Er ging iets mis.');
       break;
   }
 };
+
+function mergeExternalSettingsIntoDraft(draft, fresh) {
+  if (!draft || !fresh) return;
+  const db = draft.branding;
+  const fb = fresh.branding;
+  db.logo_path = fb.logo_path;
+  db.logo_source_name = fb.logo_source_name;
+  db.docx_template_path = fb.docx_template_path;
+  db.docx_source_name = fb.docx_source_name;
+  db.pptx_template_path = fb.pptx_template_path;
+  db.pptx_source_name = fb.pptx_source_name;
+  db.template_source_name = fb.template_source_name;
+  db.font_name = fb.font_name;
+  db.accent_color = [...(fb.accent_color || [43, 89, 240])];
+  if (fresh.ai?.builtin_preset && state.aiInstalledPresets.includes(fresh.ai.builtin_preset)) {
+    draft.ai.builtin_preset = fresh.ai.builtin_preset;
+  }
+}
 
 function ensureSelectionValid() {
   const steps = state.project?.steps || [];
@@ -379,12 +439,13 @@ function getSelectedStep() {
 }
 
 function applyBrandingAndTheme() {
-  if (!state.settings) return;
+  const activeSettings = state.settingsDraft || state.settings;
+  if (!activeSettings) return;
   const root = document.documentElement;
-  const dark = Boolean(state.settings.dark_mode);
+  const dark = Boolean(state.settings?.dark_mode);
   root.dataset.theme = dark ? 'dark' : 'light';
 
-  const [r, g, b] = state.settings.branding.accent_color || [43, 89, 240];
+  const [r, g, b] = activeSettings.branding?.accent_color || [43, 89, 240];
   root.style.setProperty('--accent-r', r);
   root.style.setProperty('--accent-g', g);
   root.style.setProperty('--accent-b', b);
@@ -415,7 +476,9 @@ function renderAll() {
   renderViewVisibility();
   renderLibrary();
   renderEditor();
-  syncSettingsDialogValues();
+  if (document.getElementById('settingsDialog')?.open) {
+    syncSettingsDialogValues();
+  }
   syncExportDialogValues();
 }
 
@@ -430,10 +493,10 @@ function syncAiMenuState() {
 
   const primaryTitle = document.getElementById('popAiPrimaryTitle');
   const primarySub = document.getElementById('popAiPrimarySub');
-  const sizeLabel = preset === 'Qwen3B' ? '~1,9 GB' : preset === 'Qwen15B' ? '~1 GB' : '~400 MB';
+  const sizeLabel = preset === 'Qwen3B' ? '~2,0 GB' : preset === 'Qwen15B' ? '~1,1 GB' : '~400 MB';
 
   if (aiReady) {
-    primaryTitle.textContent = 'Foto\'s checken & teksten herschrijven';
+    primaryTitle.textContent = "Foto's checken & teksten herschrijven";
     primarySub.textContent = 'Leest je screenshots, checkt foutjes en schrijft vlotte uitleg + tips';
   } else {
     primaryTitle.textContent = 'Schrijfhulp downloaden';
@@ -477,7 +540,7 @@ function renderViewVisibility() {
 }
 
 /* ============================================================================
-   BIBLIOTHEEK GALLERY (Warm Craft Document Desk)
+   BIBLIOTHEEK GALLERY
    ============================================================================ */
 function renderLibrary() {
   const grid = document.getElementById('libraryGrid');
@@ -491,7 +554,7 @@ function renderLibrary() {
 
   grid.innerHTML = '';
   if (list.length === 0) {
-    grid.innerHTML = `<div class="muted-text" style="grid-column:1/-1;padding:36px 16px;text-align:center">Geen handleidingen gevonden. Klik op <strong>Nieuwe opname starten</strong> om te beginnen.</div>`;
+    grid.innerHTML = `<div class="muted-text" style="grid-column:1/-1;padding:36px 16px;text-align:center">Geen handleidingen gevonden. Klik links op <strong>Nieuwe opname</strong> om te beginnen.</div>`;
     return;
   }
 
@@ -529,6 +592,7 @@ function renderLibrary() {
     card.querySelector('.guide-card-title').textContent = item.title;
 
     const openFn = () => {
+      flushAllPendingSaves();
       state.view = 'editor';
       sendIpc('open_library_guide', { dir_name: item.dir_name });
     };
@@ -574,7 +638,8 @@ function renderEditor() {
     'active',
     state.view === 'editor' && state.editorMode === 'step' && state.editingOverview
   );
-  document.getElementById('btnClearAll').disabled = steps.length === 0;
+  const contBtn = document.getElementById('btnContinueRecord');
+  if (contBtn) contBtn.hidden = steps.length === 0;
 
   renderOutlineList(steps);
 
@@ -586,7 +651,6 @@ function renderEditor() {
     emptyEl.hidden = false;
     focusEl.hidden = true;
     docEl.hidden = true;
-    syncOptionsDrawer(null);
     return;
   }
 
@@ -596,12 +660,10 @@ function renderEditor() {
     focusEl.hidden = true;
     docEl.hidden = false;
     renderDocumentView(steps);
-    syncOptionsDrawer(getSelectedStep());
   } else {
     docEl.hidden = true;
     focusEl.hidden = false;
     renderFocusStage(steps);
-    syncOptionsDrawer(state.editingOverview ? null : getSelectedStep());
   }
 }
 
@@ -614,8 +676,6 @@ function renderOutlineList(steps) {
     return;
   }
 
-  // Fast structural signature: when only the active step changes, update `.active` in-place
-  // instead of nuking the DOM and re-fetching every sidebar thumbnail!
   const sig = steps
     .map((s) => `${s.id}|${s.title}|${s.kind}|${s.flagged_misclick ? 1 : 0}|${s.check_note ? 1 : 0}|${stepShotKey(s)}|${s.show_click_indicator ? 1 : 0}|${s.click_pos ? `${s.click_pos[0].toFixed(2)},${s.click_pos[1].toFixed(2)}` : ''}`)
     .join('\n');
@@ -668,7 +728,7 @@ function renderOutlineList(steps) {
     item.querySelector('.outline-title').textContent = step.title || `Stap ${idx + 1}`;
 
     item.addEventListener('click', () => {
-      flushPendingStepTextSave();
+      flushAllPendingSaves();
       state.view = 'editor';
       state.selectedStepId = step.id;
       state.editingOverview = false;
@@ -676,7 +736,6 @@ function renderOutlineList(steps) {
       renderViewVisibility();
       if (state.editorMode === 'document') {
         syncOutlineSelection();
-        syncOptionsDrawer(getSelectedStep());
         const target = document.getElementById(`doc-step-${step.id}`);
         if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
       } else {
@@ -684,7 +743,6 @@ function renderOutlineList(steps) {
       }
     });
 
-    // Drag & Drop reordering right inside the Craft outline
     item.addEventListener('dragstart', (e) => {
       state.draggingStepId = step.id;
       item.classList.add('dragging');
@@ -736,26 +794,25 @@ function syncOutlineSelection() {
 function moveStep(fromIdx, toIdx) {
   const steps = state.project?.steps || [];
   if (toIdx < 0 || toIdx >= steps.length) return;
+  flushAllPendingSaves();
   const ids = steps.map((s) => s.id);
   const [moved] = ids.splice(fromIdx, 1);
   ids.splice(toIdx, 0, moved);
   sendIpc('reorder_steps', { ids });
 }
 
-/* --- CROP & OVERLAY PROJECTION (Shared between Stap & Document views!) --- */
+/* --- CROP & OVERLAY PROJECTION (True aspect-ratio match with Rust render.rs!) --- */
 function computeNormalizedCrop(step) {
   if (step.crop_mode === 'ActiveWindow' && step.ui_info?.window_rect) {
     const w = step.ui_info.window_rect;
-    if (w.w > 0.1 && w.h > 0.1) {
-      const side = Math.min(1.0, Math.max(w.w, w.h));
-      const cx = w.x + w.w * 0.5;
-      const cy = w.y + w.h * 0.5;
-      return {
-        x: Math.min(1 - side, Math.max(0, cx - side * 0.5)),
-        y: Math.min(1 - side, Math.max(0, cy - side * 0.5)),
-        w: side,
-        h: side,
-      };
+    const x0 = Math.min(1, Math.max(0, w.x));
+    const y0 = Math.min(1, Math.max(0, w.y));
+    const x1 = Math.min(1, Math.max(x0, w.x + w.w));
+    const y1 = Math.min(1, Math.max(y0, w.y + w.h));
+    const cw = x1 - x0;
+    const ch = y1 - y0;
+    if (cw > 0.1 && ch > 0.1) {
+      return { x: x0, y: y0, w: cw, h: ch };
     }
   }
   if (step.crop_mode === 'SmartZoom') {
@@ -776,8 +833,6 @@ function computeNormalizedCrop(step) {
       let x = Math.min(1 - cw, Math.max(0, cx - cw / 2));
       const y = Math.min(1 - ch, Math.max(0, cy - ch / 2));
 
-      // Keep the LEFT start of wide input fields (e.g. Edge address bar) inside the zoom crop
-      // so typed LTR text like 'hyves' is NEVER cut off on the left!
       if (step.kind === 'TypeText' && step.ui_info?.element_rect) {
         const er = step.ui_info.element_rect;
         const focusNearEr = !step.click_pos || (
@@ -800,7 +855,7 @@ function computeNormalizedCrop(step) {
 }
 
 /* ============================================================================
-   MODE A: FOCUSED SINGLE-STEP / COVER CRAFT PAPER SHEET
+   MODE A: FOCUSED SINGLE-STEP / COVER PAPER SHEET
    ============================================================================ */
 function renderFocusStage(steps) {
   const ovSheet = document.getElementById('overviewSheet');
@@ -866,23 +921,18 @@ function renderFocusStage(steps) {
       checkNote || 'Dit lijkt op een dubbele klik op dezelfde plek.';
   }
 
-  // Inline Editorial Title, Description, Typed text & Tip Callout
+  // Inline Editorial Title, Description & Tip Callout
   setValSafe('inspTitle', step.title || '');
   setValSafe('inspDesc', step.description || '');
   setValSafe('inspTip', step.tip || '');
   document.getElementById('tipCallout').classList.toggle('has-tip', Boolean((step.tip || '').trim()));
-
-  const showTyped = step.kind === 'TypeText' || step.kind === 'Shortcut' || Boolean(step.typed_text);
-  document.getElementById('typedInlineRow').hidden = !showTyped;
-  setValSafe('inspTyped', step.typed_text || '');
-  document.getElementById('inspMaskTyped').checked = Boolean(step.mask_typed_text);
 
   // Stepper Pill
   document.getElementById('stepperText').textContent = `${idx + 1} / ${steps.length}`;
   document.getElementById('btnPrevStep').disabled = idx === 0;
   document.getElementById('btnNextStep').disabled = idx === steps.length - 1;
 
-  // Hero Media Block (hidden cleanly on text-only notes!)
+  // Hero Media Block (hidden cleanly on text-only notes)
   const mediaBlock = document.getElementById('heroMediaBlock');
   if (!step.screenshot_file) {
     ++state.stageLoadToken;
@@ -895,6 +945,8 @@ function renderFocusStage(steps) {
   // Sync Docked Media Strip
   document.getElementById('toolMoveClick').classList.toggle('active', state.tool === 'move');
   document.getElementById('toolDrawBlur').classList.toggle('active', state.tool === 'blur');
+  syncClickDotToggle(step);
+
   document.querySelectorAll('#cropGroup [data-crop]').forEach((b) => {
     b.classList.toggle('active', b.dataset.crop === step.crop_mode);
   });
@@ -924,16 +976,12 @@ function renderFocusStage(steps) {
   const token = ++state.stageLoadToken;
 
   if (img.dataset.srcKey === nextSrc) {
-    // Same screenshot already loaded: update crop/click/blur overlays synchronously
     applyStageOverlays(step, idx + 1);
   } else if (preloadedShots.has(nextSrc)) {
-    // Bitmap is ALREADY decoded in memory: swap src + transform + overlays atomically in 1 frame!
     img.dataset.srcKey = nextSrc;
     img.src = nextSrc;
     applyStageOverlays(step, idx + 1);
   } else {
-    // First time showing this shot: decode offscreen BEFORE touching img.src or transform,
-    // so the previous slide's screenshot NEVER jumps to the new slide's crop coordinates!
     const loader = new Image();
     loader.decoding = 'async';
     loader.src = nextSrc;
@@ -961,13 +1009,53 @@ function renderFocusStage(steps) {
   refreshFallbackTextareas(stSheet);
 }
 
+function syncClickDotToggle(step) {
+  const btn = document.getElementById('btnToggleClickDot');
+  const lbl = document.getElementById('btnToggleClickDotLabel');
+  if (!btn || !lbl) return;
+  const on = Boolean(step.show_click_indicator);
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  lbl.textContent = on ? 'Cirkel aan' : 'Cirkel uit';
+}
+
 function applyStageOverlays(step, stepNum) {
   const crop = computeNormalizedCrop(step);
   const img = document.getElementById('stageImage');
+  const mask = document.getElementById('shotCropMask');
+  const viewport = document.getElementById('shotViewport');
 
-  const sx = 1 / crop.w;
-  const sy = 1 / crop.h;
-  img.style.transform = `scale(${sx}, ${sy}) translate(${-crop.x * 100}%, ${-crop.y * 100}%)`;
+  const nonUniformCrop = Math.abs(crop.w - crop.h) > 0.005;
+  const natW = img.naturalWidth || step.image_width || 1600;
+  const natH = img.naturalHeight || step.image_height || 900;
+
+  if (nonUniformCrop && natW > 0 && natH > 0) {
+    // True aspect-preserving ActiveWindow preview (zero horizontal/vertical stretching!)
+    const cropAspect = (crop.w * natW) / Math.max(1, crop.h * natH);
+    const maxW = Math.max(240, (viewport?.clientWidth || 720));
+    const maxH = Math.max(180, Math.round(window.innerHeight * 0.41));
+    const dispW = Math.min(maxW, maxH * cropAspect);
+    const dispH = dispW / cropAspect;
+    const fullW = dispW / crop.w;
+    const fullH = dispH / crop.h;
+
+    mask.style.width = `${dispW}px`;
+    mask.style.height = `${dispH}px`;
+    img.style.maxWidth = 'none';
+    img.style.maxHeight = 'none';
+    img.style.width = `${fullW}px`;
+    img.style.height = `${fullH}px`;
+    img.style.transform = `translate(${-crop.x * fullW}px, ${-crop.y * fullH}px)`;
+  } else {
+    mask.style.width = '';
+    mask.style.height = '';
+    img.style.maxWidth = '';
+    img.style.maxHeight = '';
+    img.style.width = '';
+    img.style.height = '';
+    const sx = 1 / crop.w;
+    const sy = 1 / crop.h;
+    img.style.transform = `scale(${sx}, ${sy}) translate(${-crop.x * 100}%, ${-crop.y * 100}%)`;
+  }
 
   const mapPt = (nx, ny) => [
     (nx - crop.x) / crop.w,
@@ -982,7 +1070,7 @@ function applyStageOverlays(step, stepNum) {
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   };
 
-  // Click circle + auto-flipping badge (no blue element highlight boxes)
+  // Click circle + auto-flipping badge
   const marker = document.getElementById('clickMarker');
   const badge = document.getElementById('clickBadge');
   if (step.show_click_indicator && step.click_pos) {
@@ -1031,7 +1119,7 @@ function applyStageOverlays(step, stepNum) {
 }
 
 /* ============================================================================
-   MODE B: FULL SCROLLING CRAFT DOCUMENT VIEW (Cover + All Inline-Editable Steps)
+   MODE B: FULL SCROLLING DOCUMENT VIEW
    ============================================================================ */
 function renderDocumentView(steps) {
   const container = document.getElementById('documentStage');
@@ -1040,7 +1128,6 @@ function renderDocumentView(steps) {
   const company = (state.settings?.branding?.company_name || 'HANDLEIDING').toUpperCase();
   const hasLogo = Boolean(state.settings?.branding?.logo_path);
 
-  // 1. Cover Document Card
   const cover = document.createElement('article');
   cover.className = 'doc-cover-card';
   cover.innerHTML = `
@@ -1071,7 +1158,7 @@ function renderDocumentView(steps) {
     document.getElementById('headerTitleInput').value = state.project.title;
     document.getElementById('sidebarGuideTitle').textContent = state.project.title || 'Naamloze handleiding';
     setSaveChipState(false);
-    saveMetaDebounced();
+    scheduleMetaSave();
   };
   [docTitleEl, docSubEl, docIntroEl].forEach((ta) => {
     ta.addEventListener('input', () => {
@@ -1081,7 +1168,6 @@ function renderDocumentView(steps) {
   });
   container.appendChild(cover);
 
-  // 2. All Step Cards (Stacked Craft Document Flow)
   const showStepNumbers = Boolean(state.settings?.branding?.show_step_numbers);
   steps.forEach((step, idx) => {
     const card = document.createElement('article');
@@ -1094,9 +1180,10 @@ function renderDocumentView(steps) {
     let shotHtml = '';
     if (step.screenshot_file) {
       const crop = computeNormalizedCrop(step);
-      const sx = 1 / crop.w;
-      const sy = 1 / crop.h;
-      const imgTransform = `scale(${sx}, ${sy}) translate(${-crop.x * 100}%, ${-crop.y * 100}%)`;
+      const natW = step.image_width || 1600;
+      const natH = step.image_height || 900;
+      const cropAspect = ((crop.w * natW) / Math.max(1, crop.h * natH)).toFixed(4);
+      const imgStyle = `position:absolute;left:${(-crop.x / crop.w) * 100}%;top:${(-crop.y / crop.h) * 100}%;width:${(1 / crop.w) * 100}%;height:${(1 / crop.h) * 100}%;max-width:none;`;
 
       let markerHtml = '';
       if (step.show_click_indicator && step.click_pos) {
@@ -1114,8 +1201,8 @@ function renderDocumentView(steps) {
       }
 
       shotHtml = `
-        <div class="doc-step-shot" data-edit-step="${step.id}" title="Klik om in Stap-modus te bewerken">
-          <img src="${stepShotUrl(step, false)}" alt="" loading="lazy" style="transform:${imgTransform}">
+        <div class="doc-step-shot" data-edit-step="${step.id}" style="aspect-ratio:${cropAspect}" title="Klik om in Stap-modus te bewerken">
+          <img src="${stepShotUrl(step, false)}" alt="" loading="lazy" style="${imgStyle}">
           ${markerHtml}
           <span class="doc-step-shot-hover">Klik om afbeelding te bewerken</span>
         </div>
@@ -1151,6 +1238,15 @@ function renderDocumentView(steps) {
     titleField.value = step.title || '';
     descField.value = step.description || '';
 
+    const selectOnFocus = () => {
+      if (state.selectedStepId !== step.id) {
+        state.selectedStepId = step.id;
+        syncOutlineSelection();
+      }
+    };
+    titleField.addEventListener('focus', selectOnFocus);
+    descField.addEventListener('focus', selectOnFocus);
+
     titleField.addEventListener('input', () => {
       autoResizeFallback(titleField);
       step.title = titleField.value;
@@ -1167,6 +1263,7 @@ function renderDocumentView(steps) {
     });
 
     const jumpToStep = () => {
+      flushAllPendingSaves();
       state.selectedStepId = step.id;
       state.editingOverview = false;
       state.editorMode = 'step';
@@ -1182,7 +1279,6 @@ function renderDocumentView(steps) {
     container.appendChild(card);
   });
 
-  // 3. Calm Document Footer Action Row
   const foot = document.createElement('div');
   foot.className = 'doc-footer-bar';
   foot.innerHTML = `
@@ -1192,58 +1288,17 @@ function renderDocumentView(steps) {
       <span>Verder opnemen</span>
     </button>
   `;
-  foot.querySelector('[data-doc-add-note]').addEventListener('click', () => sendIpc('add_note_step'));
-  foot.querySelector('[data-doc-continue-rec]').addEventListener('click', () =>
-    sendIpc('start_recording', { new_guide: false })
-  );
+  foot.querySelector('[data-doc-add-note]').addEventListener('click', () => {
+    flushAllPendingSaves();
+    sendIpc('add_note_step');
+  });
+  foot.querySelector('[data-doc-continue-rec]').addEventListener('click', () => {
+    flushAllPendingSaves();
+    sendIpc('start_recording', { new_guide: false });
+  });
   container.appendChild(foot);
 
   refreshFallbackTextareas(container);
-}
-
-/* ============================================================================
-   SLIDE-OVER OPTIES DRAWER SYNC (Secondary controls kept off the page)
-   ============================================================================ */
-function syncOptionsDrawer(sel) {
-  const heading = document.getElementById('drawerHeading');
-  const sub = document.getElementById('drawerSub');
-  const showClick = document.getElementById('inspShowClick');
-  const dur = document.getElementById('inspDuration');
-  const durVal = document.getElementById('inspDurationVal');
-  const btnVision = document.getElementById('btnVisionStep');
-
-  if (!sel) {
-    heading.textContent = 'Stap-opties';
-    sub.textContent = 'Selecteer eerst een stap';
-    showClick.checked = false;
-    showClick.disabled = true;
-    dur.disabled = true;
-    durVal.textContent = '—';
-    document.getElementById('uiaApp').textContent = '—';
-    document.getElementById('uiaName').textContent = '—';
-    document.getElementById('uiaType').textContent = '—';
-    document.getElementById('uiaPasswordBadge').hidden = true;
-    btnVision.disabled = true;
-    return;
-  }
-
-  const { step, idx } = sel;
-  heading.textContent = `Opties voor stap ${idx + 1}`;
-  sub.textContent = step.title || 'Markeringen, video & knopdetails';
-
-  showClick.disabled = false;
-  dur.disabled = false;
-
-  showClick.checked = Boolean(step.show_click_indicator);
-  dur.value = step.duration_secs || 4.0;
-  durVal.textContent = `${(step.duration_secs || 4.0).toFixed(1)}s`;
-
-  document.getElementById('uiaApp').textContent = step.ui_info?.app_name || '—';
-  document.getElementById('uiaName').textContent = step.ui_info?.name || '—';
-  const rawType = step.ui_info?.control_type || '';
-  document.getElementById('uiaType').textContent = CTRL_TYPE_NL[rawType] || rawType || '—';
-  document.getElementById('uiaPasswordBadge').hidden = !step.ui_info?.is_password;
-  btnVision.disabled = !step.screenshot_file;
 }
 
 function setValSafe(id, value) {
@@ -1254,23 +1309,50 @@ function setValSafe(id, value) {
 }
 
 /* ============================================================================
-   SETTINGS & EXPORT DIALOG SYNC
+   SETTINGS (DRAFT-BUFFERED) & EXPORT DIALOG SYNC
    ============================================================================ */
 function openSettingsModal(stab = 'branding') {
+  if (!state.settings) return;
+  state.settingsDraft = cloneJson(state.settings);
   syncSettingsDialogValues();
+  switchSettingsTab(stab);
+  openDialogSafe(document.getElementById('settingsDialog'));
+}
+
+function switchSettingsTab(stab) {
   document.querySelectorAll('#settingsTabs .modal-tab').forEach((t) => {
-    t.classList.toggle('active', t.dataset.stab === stab);
+    const active = t.dataset.stab === stab;
+    t.classList.toggle('active', active);
+    t.setAttribute('aria-selected', active ? 'true' : 'false');
   });
   document.querySelectorAll('.stab-panel').forEach((p) => {
     p.hidden = p.id !== `stab-${stab}`;
   });
-  document.getElementById('settingsDialog').showModal();
 }
 
-function syncBrandFormatSlots(b) {
+function syncSettingsDialogValues() {
+  const s = state.settingsDraft || state.settings;
+  if (!s) return;
+  const b = s.branding || {};
+
+  // Tab 1: Huisstijl
+  setValSafe('setCompany', b.company_name || 'GuideSlide');
+  const hex = rgbToHex(b.accent_color || [43, 89, 240]);
+  document.getElementById('setAccentCustom').value = hex;
+  document.querySelectorAll('#accentSwatches .swatch').forEach((sw) => {
+    sw.classList.toggle('active', sw.dataset.color.toLowerCase() === hex.toLowerCase());
+  });
+  document.getElementById('setShowNumbers').checked = Boolean(b.show_step_numbers);
+
+  const hasLogo = Boolean(b.logo_path);
+  document.getElementById('brandLogoPreview').hidden = !hasLogo;
+  if (hasLogo) {
+    document.getElementById('brandLogoImg').src = `/api/brand/logo?v=${state.imgRev}`;
+  }
+
+  const logoName = b.logo_path ? (b.logo_source_name || 'Eigen bedrijfslogo') : null;
   const wordName = b.docx_template_path ? (b.docx_source_name || b.template_source_name || 'Word-sjabloon') : null;
   const pptxName = b.pptx_template_path ? (b.pptx_source_name || b.template_source_name || 'PowerPoint-sjabloon') : null;
-  const genName = b.logo_path || b.logo_source_name ? (b.logo_source_name || 'Eigen bedrijfslogo') : null;
 
   const setSlot = (pillId, clearId, activeName, fallbackLabel) => {
     const pill = document.getElementById(pillId);
@@ -1282,86 +1364,95 @@ function syncBrandFormatSlots(b) {
     }
     if (clearBtn) clearBtn.hidden = !activeName;
   };
-
-  setSlot('expWordFile', 'expWordClear', wordName, 'Standaard opmaak');
-  setSlot('expPptxFile', 'expPptxClear', pptxName, 'Standaard thema');
-  setSlot('expGeneralFile', 'expGeneralClear', genName, 'Standaard opmaak');
-
+  setSlot('setLogoFile', 'setLogoClear', logoName, 'Geen logo ingesteld');
   setSlot('setWordFile', 'setWordClear', wordName, 'Standaard opmaak');
   setSlot('setPptxFile', 'setPptxClear', pptxName, 'Standaard thema');
-  setSlot('setGeneralFile', 'setGeneralClear', genName, 'Standaard opmaak');
 
-  return { wordName, pptxName, genName, hasAny: Boolean(wordName || pptxName || genName) };
-}
+  const resetRow = document.getElementById('brandResetRow');
+  if (resetRow) resetRow.hidden = !(logoName || wordName || pptxName);
 
-function syncSettingsDialogValues() {
-  if (!state.settings) return;
-  const s = state.settings;
-
+  // Tab 2: Schrijfhulp
+  const curPreset = s.ai?.builtin_preset || 'Qwen15B';
   document.querySelectorAll('input[name="builtinPreset"]').forEach((r) => {
-    r.checked = r.value === s.ai.builtin_preset;
+    r.checked = r.value === curPreset;
   });
 
-  const installedCur = state.aiInstalledPresets.includes(s.ai.builtin_preset);
+  document.querySelectorAll('[data-preset-badge]').forEach((el) => {
+    const installed = state.aiInstalledPresets.includes(el.dataset.presetBadge);
+    el.classList.toggle('installed', installed);
+    el.textContent = installed ? 'Geïnstalleerd ✓' : 'Niet gedownload';
+  });
+
+  const installedCur = state.aiInstalledPresets.includes(curPreset);
   const badge = document.getElementById('settingsAiBadge');
   badge.classList.toggle('ready', installedCur);
-  badge.textContent = installedCur ? 'Gedownload & klaar voor gebruik' : 'Nog niet gedownload';
-  document.getElementById('btnSettingsInstallAiText').textContent = installedCur
-    ? 'Opnieuw controleren'
-    : 'Schrijfhulp downloaden';
+  badge.textContent = installedCur ? 'Geïnstalleerd & klaar voor gebruik' : 'Nog niet gedownload';
 
-  setValSafe('setAiTone', s.ai.tone || '');
-  setValSafe('setCompany', s.branding.company_name || 'GuideSlide');
+  const installBtn = document.getElementById('btnSettingsInstallAi');
+  const deleteBtn = document.getElementById('btnSettingsDeleteAi');
+  installBtn.hidden = installedCur;
+  deleteBtn.hidden = !installedCur;
 
-  const hex = rgbToHex(s.branding.accent_color || [43, 89, 240]);
-  document.getElementById('setAccentCustom').value = hex;
-  document.querySelectorAll('#accentSwatches .swatch').forEach((sw) => {
-    sw.classList.toggle('active', sw.dataset.color.toLowerCase() === hex.toLowerCase());
-  });
-  const indStyle = s.branding.indicator_style === 'TargetRing' ? 'TargetRing' : 'CircleAndBadge';
-  document.getElementById('setIndicatorStyle').value = indStyle;
-  document.getElementById('setShowNumbers').checked = Boolean(s.branding.show_step_numbers);
-
-  const hasLogo = Boolean(s.branding.logo_path);
-  document.getElementById('brandLogoPreview').hidden = !hasLogo;
-  if (hasLogo) {
-    document.getElementById('brandLogoImg').src = `/api/brand/logo?v=${state.imgRev}`;
+  const normalizedTone = normalizeToneValue(s.ai?.tone);
+  const toneSel = document.getElementById('setAiTone');
+  if (toneSel && TONE_PRESETS.includes(normalizedTone)) {
+    toneSel.value = normalizedTone;
   }
-  const { hasAny } = syncBrandFormatSlots(s.branding || {});
-  document.getElementById('btnSettingsClearBrand').hidden = !hasAny;
 
+  // Tab 3: Opnemen
   document.getElementById('setDefCrop').value = s.default_crop_mode || 'SmartZoom';
-  document.getElementById('setDefZoom').value = s.default_zoom_level || 1.55;
-  document.getElementById('setDefZoomVal').textContent = `${(s.default_zoom_level || 1.55).toFixed(2)}×`;
-  document.getElementById('setDefDur').value = s.default_step_duration || 4.0;
-  document.getElementById('setDefDurVal').textContent = `${(s.default_step_duration || 4.0).toFixed(1)}s`;
-  document.getElementById('setAutoBlurPw').checked = Boolean(s.auto_blur_passwords);
   document.getElementById('setCaptureShortcuts').checked = Boolean(s.capture_shortcuts);
 }
 
 function syncExportDialogValues() {
   if (!state.settings) return;
-  const mp4q = state.settings.mp4_quality || 'FullHd1080p';
+  let mp4q = state.settings.mp4_quality || 'FullHd1080p';
+  if (mp4q === 'Ultra1080p60') mp4q = 'FullHd1080p';
   document.querySelectorAll('#mp4QualityCards .q-card').forEach((c) => {
     c.classList.toggle('active', c.dataset.mp4q === mp4q);
   });
-  const iq = String(state.settings.export_image_quality || 92);
-  document.querySelectorAll('#imgQualitySeg [data-imgq]').forEach((b) => {
-    b.classList.toggle('active', b.dataset.imgq === iq);
+
+  const pace = state.settings.video_pace || 'Normal';
+  document.querySelectorAll('#videoPaceSeg [data-pace]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.pace === pace);
   });
 
   const b = state.settings.branding || {};
-  const { wordName } = syncBrandFormatSlots(b);
+  const wordName = b.docx_template_path ? (b.docx_source_name || b.template_source_name || 'Word-sjabloon') : null;
+  const pptxName = b.pptx_template_path ? (b.pptx_source_name || b.template_source_name || 'PowerPoint-thema') : null;
+  const logoName = b.logo_path ? (b.logo_source_name || 'Bedrijfslogo') : null;
+
   const docxDesc = document.getElementById('docxCardDesc');
   if (docxDesc) {
     docxDesc.textContent = wordName
       ? `Plaatst je handleiding direct in '${wordName}' met behoud van kop- en voettekst.`
       : 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en optioneel jouw eigen briefpapier.';
   }
+  const pptxDesc = document.getElementById('pptxCardDesc');
+  if (pptxDesc) {
+    pptxDesc.textContent = pptxName
+      ? `Gebruikt het kleurenpalet en lettertype van '${pptxName}' met bewerkbare vormen.`
+      : 'Presentatie waarin je elke afbeelding, cirkel en tekst nog los kunt aanpassen.';
+  }
+
+  const parts = [];
+  if (b.company_name && b.company_name.trim() && b.company_name.trim() !== 'GuideSlide') {
+    parts.push(b.company_name.trim());
+  }
+  if (logoName) parts.push('Eigen logo');
+  if (wordName) parts.push(`Word: ${wordName}`);
+  if (pptxName) parts.push(`PowerPoint: ${pptxName}`);
+
+  const summaryEl = document.getElementById('exportBrandSummaryText');
+  if (summaryEl) {
+    summaryEl.textContent = parts.length
+      ? `Huisstijl: ${parts.join(' · ')}`
+      : 'Huisstijl: Standaard opmaak';
+  }
 }
 
 /* ============================================================================
-   PROGRESS, TOASTS & CONFIRMATION (Top-Layer popover="manual" above any modal)
+   PROGRESS, TOASTS & CONFIRMATION
    ============================================================================ */
 function promoteTopLayer(el) {
   if (!el || typeof el.showPopover !== 'function') return;
@@ -1451,7 +1542,6 @@ function showToast(kind, title, message, actions = []) {
   }
 
   stack.appendChild(el);
-  // Promote toast stack to top of the Top Layer so it renders crisp above any open <dialog>!
   promoteTopLayer(stack);
 
   if (typeof document.ariaNotify === 'function') {
@@ -1483,73 +1573,82 @@ function openConfirm(title, message, okText, onConfirm) {
   document.getElementById('confirmMessage').textContent = message;
   document.getElementById('btnConfirmOk').textContent = okText;
   state.pendingConfirm = onConfirm;
-  document.getElementById('confirmDialog').showModal();
+  openDialogSafe(document.getElementById('confirmDialog'));
 }
 
-/* --- HELPERS & DEBOUNCED SAVERS --- */
+/* --- HELPERS & MULTI-STEP DEBOUNCED SAVE QUEUE --- */
 function rgbToHex([r, g, b]) {
-  return '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('');
+  return '#' + [r, g, b].map((v) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0')).join('');
 }
 
 function hexToRgb(hex) {
-  const c = hex.replace('#', '');
-  return [
-    parseInt(c.slice(0, 2), 16) || 43,
-    parseInt(c.slice(2, 4), 16) || 89,
-    parseInt(c.slice(4, 6), 16) || 240,
-  ];
+  const c = String(hex || '').replace('#', '').trim();
+  const parse = (s, fb) => {
+    const n = parseInt(s, 16);
+    return Number.isNaN(n) ? fb : n;
+  };
+  return [parse(c.slice(0, 2), 43), parse(c.slice(2, 4), 89), parse(c.slice(4, 6), 240)];
 }
 
 function escapeHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function debounce(fn, ms) {
-  let t;
-  return (...args) => {
-    clearTimeout(t);
-    t = setTimeout(() => fn(...args), ms);
-  };
+let pendingMetaTimer = null;
+let pendingMetaDirty = false;
+
+function scheduleMetaSave() {
+  pendingMetaDirty = true;
+  clearTimeout(pendingMetaTimer);
+  pendingMetaTimer = setTimeout(flushPendingMetaSave, 300);
 }
 
-const saveMetaDebounced = debounce(() => {
-  if (!state.project) return;
+function flushPendingMetaSave() {
+  if (!pendingMetaDirty || !state.project) return;
+  clearTimeout(pendingMetaTimer);
+  pendingMetaTimer = null;
+  pendingMetaDirty = false;
   sendIpc('update_project_meta', {
     title: state.project.title,
     subtitle: state.project.subtitle,
     introduction: state.project.introduction,
   });
   setSaveChipState(true);
-}, 320);
+}
 
+const pendingStepSaves = new Map();
 let pendingStepSaveTimer = null;
-let pendingStepSaveSnapshot = null;
 
 function flushPendingStepTextSave() {
-  if (pendingStepSaveTimer && pendingStepSaveSnapshot) {
+  if (pendingStepSaveTimer) {
     clearTimeout(pendingStepSaveTimer);
     pendingStepSaveTimer = null;
-    const s = pendingStepSaveSnapshot;
-    pendingStepSaveSnapshot = null;
+  }
+  if (pendingStepSaves.size === 0) return;
+  for (const s of pendingStepSaves.values()) {
     sendIpc('update_step', {
       id: s.id,
       title: s.title,
       description: s.description,
       tip: s.tip,
-      typed_text: s.typed_text,
     });
-    setSaveChipState(true);
   }
+  pendingStepSaves.clear();
+  setSaveChipState(true);
+}
+
+function flushAllPendingSaves() {
+  flushPendingMetaSave();
+  flushPendingStepTextSave();
 }
 
 function saveStepTextDebounced(step) {
-  pendingStepSaveSnapshot = {
+  pendingStepSaves.set(step.id, {
     id: step.id,
     title: step.title,
     description: step.description,
     tip: step.tip,
-    typed_text: step.typed_text,
-  };
+  });
   clearTimeout(pendingStepSaveTimer);
   pendingStepSaveTimer = setTimeout(flushPendingStepTextSave, 280);
 }
@@ -1570,13 +1669,21 @@ function wireEvents() {
   document.getElementById('btnRailToggle').addEventListener('click', toggleRail);
   document.getElementById('btnRailClose').addEventListener('click', toggleRail);
   document.getElementById('railBackdrop').addEventListener('click', closeRailOverlayIfNarrow);
-  window.addEventListener('resize', syncRailClasses);
+  window.addEventListener('resize', () => {
+    syncRailClasses();
+    const sel = getSelectedStep();
+    if (sel && state.view === 'editor' && state.editorMode === 'step' && !state.editingOverview && sel.step.screenshot_file) {
+      applyStageOverlays(sel.step, sel.idx + 1);
+    }
+  });
 
   // Undo / Redo & Cancel Progress Buttons
   document.getElementById('btnUndo').addEventListener('click', () => {
+    flushAllPendingSaves();
     if (state.canUndo) sendIpc('undo');
   });
   document.getElementById('btnRedo').addEventListener('click', () => {
+    flushAllPendingSaves();
     if (state.canRedo) sendIpc('redo');
   });
   document.getElementById('btnCancelProgress').addEventListener('click', (e) => {
@@ -1589,6 +1696,7 @@ function wireEvents() {
 
   // Navigation: Bibliotheek & Brand Home
   const goToLibrary = () => {
+    flushAllPendingSaves();
     state.view = 'library';
     closeRailOverlayIfNarrow();
     renderViewVisibility();
@@ -1598,41 +1706,47 @@ function wireEvents() {
   document.getElementById('btnBrandHome').addEventListener('click', goToLibrary);
   document.getElementById('btnCrumbLib').addEventListener('click', goToLibrary);
 
-  // Centered Craft Mode Switch (Stap | Document)
+  // Centered Mode Switch (Stap | Document)
   document.getElementById('modeStepBtn').addEventListener('click', () => {
+    flushAllPendingSaves();
     state.editorMode = 'step';
     renderViewVisibility();
     renderEditor();
   });
   document.getElementById('modeDocBtn').addEventListener('click', () => {
+    flushAllPendingSaves();
     state.editorMode = 'document';
     state.editingOverview = false;
     renderViewVisibility();
     renderEditor();
   });
 
-  // Recording & Save CTAs
+  // Recording CTAs:
+  // 'Nieuwe opname' ALWAYS starts a fresh manual; 'Verder opnemen' appends to current manual!
   document.getElementById('btnRecord').addEventListener('click', () => {
+    flushAllPendingSaves();
     closeRailOverlayIfNarrow();
-    sendIpc('start_recording', { new_guide: state.view === 'library' });
+    sendIpc('start_recording', { new_guide: true });
   });
-  document.getElementById('btnEmptyRecord').addEventListener('click', () =>
-    sendIpc('start_recording', { new_guide: false })
-  );
+  document.getElementById('btnContinueRecord').addEventListener('click', () => {
+    flushAllPendingSaves();
+    closeRailOverlayIfNarrow();
+    sendIpc('start_recording', { new_guide: false });
+  });
+  document.getElementById('btnEmptyRecord').addEventListener('click', () => {
+    flushAllPendingSaves();
+    sendIpc('start_recording', { new_guide: false });
+  });
   document.getElementById('btnEmptyDemo').addEventListener('click', () => sendIpc('load_demo_guide'));
-  document.getElementById('btnSaveNow').addEventListener('click', () => {
-    setSaveChipState(false);
-    sendIpc('save_now');
-  });
 
-  // Header Breadcrumb Title live edit
+  // Header Title live edit
   document.getElementById('headerTitleInput').addEventListener('input', (e) => {
     if (!state.project) return;
     state.project.title = e.target.value;
     document.getElementById('sidebarGuideTitle').textContent = e.target.value || 'Naamloze handleiding';
     setValSafe('ovTitleInput', e.target.value);
     setSaveChipState(false);
-    saveMetaDebounced();
+    scheduleMetaSave();
   });
 
   // Theme 2-Segment Toggle (Licht | Donker)
@@ -1647,10 +1761,12 @@ function wireEvents() {
 
   // Schrijfhulp Popover Actions
   document.getElementById('btnPopOfflinePolish').addEventListener('click', () => {
+    flushAllPendingSaves();
     hidePopoverSafe('aiPopover');
     sendIpc('smart_offline_polish');
   });
   document.getElementById('btnPopAiPrimary').addEventListener('click', () => {
+    flushAllPendingSaves();
     hidePopoverSafe('aiPopover');
     const preset = state.settings?.ai?.builtin_preset || 'Qwen15B';
     const aiReady = state.aiInstalledPresets.includes(preset);
@@ -1667,8 +1783,9 @@ function wireEvents() {
 
   // Modals Open
   document.getElementById('btnOpenExport').addEventListener('click', () => {
+    flushAllPendingSaves();
     syncExportDialogValues();
-    document.getElementById('exportDialog').showModal();
+    openDialogSafe(document.getElementById('exportDialog'));
   });
   document.getElementById('btnOpenSettings').addEventListener('click', () => {
     closeRailOverlayIfNarrow();
@@ -1683,24 +1800,21 @@ function wireEvents() {
     if (fn) fn();
   });
 
-  // Library Quick-Start Cards & Actions
+  // Library Actions
   document.getElementById('libSearch').addEventListener('input', renderLibrary);
-  document.getElementById('btnLibNewRecord').addEventListener('click', () =>
-    sendIpc('start_recording', { new_guide: true })
-  );
   document.getElementById('btnLibNewEmpty').addEventListener('click', () => {
+    flushAllPendingSaves();
     state.view = 'editor';
     sendIpc('create_new_guide', { title: 'Nieuwe handleiding' });
   });
-  document.getElementById('btnLibOpenBrand').addEventListener('click', () => openSettingsModal('branding'));
-  document.getElementById('btnLibLoadDemo').addEventListener('click', () => {
-    state.view = 'editor';
-    sendIpc('load_demo_guide');
+  document.getElementById('btnLibOpenFile').addEventListener('click', () => {
+    flushAllPendingSaves();
+    sendIpc('open_project_file');
   });
-  document.getElementById('btnLibOpenFile').addEventListener('click', () => sendIpc('open_project_file'));
 
   // Rail Outline Actions
   document.getElementById('btnSelectOverview').addEventListener('click', () => {
+    flushAllPendingSaves();
     state.view = 'editor';
     state.editorMode = 'step';
     state.editingOverview = true;
@@ -1709,18 +1823,9 @@ function wireEvents() {
     renderEditor();
   });
   document.getElementById('btnAddNote').addEventListener('click', () => {
+    flushAllPendingSaves();
     state.view = 'editor';
     sendIpc('add_note_step');
-  });
-  document.getElementById('btnClearAll').addEventListener('click', () => {
-    const n = state.project?.steps?.length || 0;
-    if (!n) return;
-    openConfirm(
-      'Alle stappen in één keer wissen?',
-      `Alle ${n} stappen in "${state.project.title}" worden verwijderd. Daarna kun je direct opnieuw opnemen.`,
-      'Ja, alles wissen',
-      () => sendIpc('clear_all_steps')
-    );
   });
 
   // Cover Sheet Inline Editing
@@ -1735,11 +1840,12 @@ function wireEvents() {
       document.getElementById('headerTitleInput').value = state.project.title;
       document.getElementById('sidebarGuideTitle').textContent = state.project.title || 'Naamloze handleiding';
       setSaveChipState(false);
-      saveMetaDebounced();
+      scheduleMetaSave();
     });
   });
 
   document.getElementById('btnJumpFirstStep').addEventListener('click', () => {
+    flushAllPendingSaves();
     const steps = state.project?.steps || [];
     if (!steps.length) return;
     state.selectedStepId = steps[0].id;
@@ -1758,14 +1864,15 @@ function wireEvents() {
     if (sel && sel.idx < steps.length - 1) moveStep(sel.idx, sel.idx + 1);
   });
   document.getElementById('btnStepDup').addEventListener('click', () => {
+    flushAllPendingSaves();
     const sel = getSelectedStep();
     if (sel) sendIpc('duplicate_step', { id: sel.step.id });
   });
   document.getElementById('btnStepDel').addEventListener('click', () => {
+    flushAllPendingSaves();
     const sel = getSelectedStep();
     if (!sel) return;
     const steps = state.project?.steps || [];
-    // Countdown deletion: deleting slide 12 -> move to 11 -> 10 -> ... -> 1!
     const nextSel = sel.idx > 0
       ? steps[sel.idx - 1]
       : steps[sel.idx + 1] || null;
@@ -1782,7 +1889,6 @@ function wireEvents() {
     sel.step.title = e.target.value;
     const outlineTitle = document.querySelector(`.outline-step[data-id="${sel.step.id}"] .outline-title`);
     if (outlineTitle) outlineTitle.textContent = sel.step.title || `Stap ${sel.idx + 1}`;
-    document.getElementById('drawerSub').textContent = sel.step.title || 'Markeringen, video & knopdetails';
     setSaveChipState(false);
     saveStepTextDebounced(sel.step);
   });
@@ -1806,14 +1912,6 @@ function wireEvents() {
     saveStepTextDebounced(sel.step);
   });
 
-  document.getElementById('inspTyped').addEventListener('input', (e) => {
-    const sel = getSelectedStep();
-    if (!sel) return;
-    sel.step.typed_text = e.target.value || null;
-    setSaveChipState(false);
-    saveStepTextDebounced(sel.step);
-  });
-
   document.getElementById('inspKind').addEventListener('change', (e) => {
     const sel = getSelectedStep();
     if (!sel) return;
@@ -1828,13 +1926,6 @@ function wireEvents() {
     }
     sendIpc('update_step', payload);
     renderEditor();
-  });
-
-  document.getElementById('inspMaskTyped').addEventListener('change', (e) => {
-    const sel = getSelectedStep();
-    if (!sel) return;
-    sel.step.mask_typed_text = e.target.checked;
-    sendIpc('update_step', { id: sel.step.id, mask_typed_text: sel.step.mask_typed_text });
   });
 
   document.getElementById('btnDismissMisclick').addEventListener('click', () => {
@@ -1854,6 +1945,18 @@ function wireEvents() {
   document.getElementById('toolDrawBlur').addEventListener('click', () => {
     state.tool = 'blur';
     renderEditor();
+  });
+
+  document.getElementById('btnToggleClickDot').addEventListener('click', () => {
+    const sel = getSelectedStep();
+    if (!sel) return;
+    sel.step.show_click_indicator = !sel.step.show_click_indicator;
+    syncClickDotToggle(sel.step);
+    applyStageOverlays(sel.step, sel.idx + 1);
+    sendIpc('update_step', {
+      id: sel.step.id,
+      show_click_indicator: sel.step.show_click_indicator,
+    });
   });
 
   document.querySelectorAll('#cropGroup [data-crop]').forEach((btn) => {
@@ -1880,6 +1983,7 @@ function wireEvents() {
   });
 
   document.getElementById('btnQuickRecognize').addEventListener('click', () => {
+    flushAllPendingSaves();
     const sel = getSelectedStep();
     if (sel && sel.step.screenshot_file) sendIpc('vision_step', { id: sel.step.id });
   });
@@ -1895,7 +1999,7 @@ function wireEvents() {
   document.getElementById('btnPrevStep').addEventListener('click', () => stepBy(-1));
   document.getElementById('btnNextStep').addEventListener('click', () => stepBy(1));
 
-  // Interactive Screenshot Click & Drag-to-Blur
+  // Pointer-Captured Screenshot Click & Drag-to-Blur (left-click only, stepId-locked!)
   const mask = document.getElementById('shotCropMask');
   const dragBox = document.getElementById('dragBlurPreview');
 
@@ -1912,7 +2016,8 @@ function wireEvents() {
     };
   }
 
-  mask.addEventListener('mousedown', (ev) => {
+  mask.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
     if (ev.target.closest('.blur-box-del')) return;
     const sel = getSelectedStep();
     if (!sel || !sel.step.screenshot_file) return;
@@ -1920,11 +2025,9 @@ function wireEvents() {
 
     if (state.tool === 'move') {
       if (sel.step.kind === 'TypeText' && !sel.step.show_click_indicator) {
-        // On typing steps, clicking moves the SmartZoom focus cleanly WITHOUT placing a click dot or blue box!
         sel.step.click_pos = [pt.ox, pt.oy];
         if (sel.step.ui_info) sel.step.ui_info.element_rect = null;
         applyStageOverlays(sel.step, sel.idx + 1);
-        syncOptionsDrawer(sel);
         sendIpc('update_step', {
           id: sel.step.id,
           click_pos: [pt.ox, pt.oy],
@@ -1933,8 +2036,8 @@ function wireEvents() {
       } else {
         sel.step.click_pos = [pt.ox, pt.oy];
         sel.step.show_click_indicator = true;
+        syncClickDotToggle(sel.step);
         applyStageOverlays(sel.step, sel.idx + 1);
-        syncOptionsDrawer(sel);
         sendIpc('update_step', {
           id: sel.step.id,
           click_pos: [pt.ox, pt.oy],
@@ -1942,27 +2045,33 @@ function wireEvents() {
         });
       }
     } else if (state.tool === 'blur') {
-      state.blurDrag = { start: pt, cur: pt };
+      state.blurDrag = { stepId: sel.step.id, pointerId: ev.pointerId, start: pt, cur: pt };
+      try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
       dragBox.hidden = false;
       updateDragPreview();
     }
   });
 
-  window.addEventListener('mousemove', (ev) => {
-    if (!state.blurDrag) return;
+  mask.addEventListener('pointermove', (ev) => {
+    if (!state.blurDrag || state.blurDrag.pointerId !== ev.pointerId) return;
     const sel = getSelectedStep();
-    if (!sel) return;
+    if (!sel || sel.step.id !== state.blurDrag.stepId) {
+      cancelBlurDrag();
+      return;
+    }
     state.blurDrag.cur = screenToOrig(ev.clientX, ev.clientY, sel.step);
     updateDragPreview();
   });
 
-  window.addEventListener('mouseup', () => {
-    if (!state.blurDrag) return;
-    const { start, cur } = state.blurDrag;
+  const finishBlurDrag = (ev) => {
+    if (!state.blurDrag || state.blurDrag.pointerId !== ev.pointerId) return;
+    const { stepId, start, cur, pointerId } = state.blurDrag;
     state.blurDrag = null;
     dragBox.hidden = true;
+    try { mask.releasePointerCapture(pointerId); } catch (_) {}
+
     const sel = getSelectedStep();
-    if (!sel) return;
+    if (!sel || sel.step.id !== stepId) return;
     const x = Math.min(start.ox, cur.ox);
     const y = Math.min(start.oy, cur.oy);
     const w = Math.abs(cur.ox - start.ox);
@@ -1972,7 +2081,17 @@ function wireEvents() {
       sel.step.blur_rects = next;
       sendIpc('update_step', { id: sel.step.id, blur_rects: next });
     }
-  });
+  };
+
+  function cancelBlurDrag() {
+    if (!state.blurDrag) return;
+    try { mask.releasePointerCapture(state.blurDrag.pointerId); } catch (_) {}
+    state.blurDrag = null;
+    dragBox.hidden = true;
+  }
+
+  mask.addEventListener('pointerup', finishBlurDrag);
+  mask.addEventListener('pointercancel', cancelBlurDrag);
 
   function updateDragPreview() {
     const { start, cur } = state.blurDrag;
@@ -1986,34 +2105,6 @@ function wireEvents() {
     dragBox.style.height = `${h * 100}%`;
   }
 
-  // Slide-over Opties Drawer Controls
-  document.getElementById('inspShowClick').addEventListener('change', (e) => {
-    const sel = getSelectedStep();
-    if (!sel) return;
-    sel.step.show_click_indicator = e.target.checked;
-    if (state.editorMode === 'step') applyStageOverlays(sel.step, sel.idx + 1);
-    else renderDocumentView(state.project.steps);
-    sendIpc('update_step', { id: sel.step.id, show_click_indicator: sel.step.show_click_indicator });
-  });
-
-  document.getElementById('inspDuration').addEventListener('input', (e) => {
-    const sel = getSelectedStep();
-    if (!sel) return;
-    sel.step.duration_secs = parseFloat(e.target.value);
-    document.getElementById('inspDurationVal').textContent = `${sel.step.duration_secs.toFixed(1)}s`;
-  });
-  document.getElementById('inspDuration').addEventListener('change', (e) => {
-    const sel = getSelectedStep();
-    if (!sel) return;
-    sendIpc('update_step', { id: sel.step.id, duration_secs: parseFloat(e.target.value) });
-  });
-
-  document.getElementById('btnVisionStep').addEventListener('click', () => {
-    const sel = getSelectedStep();
-    hidePopoverSafe('optionsDrawer');
-    if (sel) sendIpc('vision_step', { id: sel.step.id });
-  });
-
   // Export Modal Controls
   document.querySelectorAll('#mp4QualityCards .q-card').forEach((card) => {
     card.addEventListener('click', () => {
@@ -2023,30 +2114,29 @@ function wireEvents() {
       sendIpc('update_settings', state.settings);
     });
   });
-  document.querySelectorAll('#imgQualitySeg [data-imgq]').forEach((btn) => {
+
+  document.querySelectorAll('#videoPaceSeg [data-pace]').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (!state.settings) return;
-      state.settings.export_image_quality = parseInt(btn.dataset.imgq, 10);
+      state.settings.video_pace = btn.dataset.pace;
       syncExportDialogValues();
       sendIpc('update_settings', state.settings);
     });
   });
 
   const exportDlg = document.getElementById('exportDialog');
+  document.getElementById('btnExportEditBrand').addEventListener('click', async () => {
+    await closeDialogAnimated(exportDlg);
+    openSettingsModal('branding');
+  });
+
   document.getElementById('btnDoExportDocx').addEventListener('click', () => {
     closeDialogAnimated(exportDlg);
-    sendIpc('export_docx', { image_quality: state.settings?.export_image_quality || 92 });
+    sendIpc('export_docx');
   });
-  document.querySelectorAll('[data-import-brand]').forEach((btn) => {
-    btn.addEventListener('click', () => sendIpc('import_brand', { target: btn.dataset.importBrand || 'all' }));
-  });
-  document.querySelectorAll('[data-clear-brand]').forEach((btn) => {
-    btn.addEventListener('click', () => sendIpc('clear_brand', { target: btn.dataset.clearBrand || 'all' }));
-  });
-  document.getElementById('btnSettingsClearBrand').addEventListener('click', () => sendIpc('clear_brand', { target: 'all' }));
   document.getElementById('btnDoExportPdf').addEventListener('click', () => {
     closeDialogAnimated(exportDlg);
-    sendIpc('export_pdf', { image_quality: state.settings?.export_image_quality || 92 });
+    sendIpc('export_pdf');
   });
   document.getElementById('btnDoExportPptx').addEventListener('click', () => {
     closeDialogAnimated(exportDlg);
@@ -2054,80 +2144,112 @@ function wireEvents() {
   });
   document.getElementById('btnDoExportMp4').addEventListener('click', () => {
     closeDialogAnimated(exportDlg);
-    sendIpc('export_mp4', { quality: state.settings?.mp4_quality || 'FullHd1080p' });
+    sendIpc('export_mp4', {
+      quality: state.settings?.mp4_quality || 'FullHd1080p',
+      video_pace: state.settings?.video_pace || 'Normal',
+    });
   });
   document.getElementById('btnDoExportHtml').addEventListener('click', () => {
     closeDialogAnimated(exportDlg);
-    sendIpc('export_html', { image_quality: state.settings?.export_image_quality || 92 });
+    sendIpc('export_html');
   });
 
-  // Settings Modal Tabs & Inputs
+  // Settings Modal: Tabs, Brand Imports, Draft-Buffered Controls
   document.querySelectorAll('#settingsTabs .modal-tab').forEach((tab) => {
-    tab.addEventListener('click', () => {
-      document.querySelectorAll('#settingsTabs .modal-tab').forEach((t) => t.classList.remove('active'));
-      tab.classList.add('active');
-      document.querySelectorAll('.stab-panel').forEach((p) => (p.hidden = true));
-      document.getElementById(`stab-${tab.dataset.stab}`).hidden = false;
-    });
+    tab.addEventListener('click', () => switchSettingsTab(tab.dataset.stab));
   });
 
-  document.querySelectorAll('input[name="builtinPreset"]').forEach((r) => {
-    r.addEventListener('change', () => {
-      if (!state.settings) return;
-      state.settings.ai.builtin_preset = r.value;
-      syncSettingsDialogValues();
-      syncAiMenuState();
-    });
+  document.querySelectorAll('[data-import-brand]').forEach((btn) => {
+    btn.addEventListener('click', () => sendIpc('import_brand', { target: btn.dataset.importBrand || 'all' }));
   });
+  document.querySelectorAll('[data-clear-brand]').forEach((btn) => {
+    btn.addEventListener('click', () => sendIpc('clear_brand', { target: btn.dataset.clearBrand || 'all' }));
+  });
+  document.getElementById('btnSettingsClearBrand').addEventListener('click', () =>
+    sendIpc('clear_brand', { target: 'all' })
+  );
 
-  document.getElementById('btnSettingsInstallAi').addEventListener('click', () => {
-    const preset = state.settings?.ai?.builtin_preset || 'Qwen15B';
-    sendIpc('install_builtin_ai', { preset });
+  document.getElementById('setCompany').addEventListener('input', (e) => {
+    if (state.settingsDraft) state.settingsDraft.branding.company_name = e.target.value;
   });
 
   document.querySelectorAll('#accentSwatches .swatch').forEach((sw) => {
     sw.addEventListener('click', () => {
-      if (!state.settings) return;
-      state.settings.branding.accent_color = hexToRgb(sw.dataset.color);
+      if (!state.settingsDraft) return;
+      state.settingsDraft.branding.accent_color = hexToRgb(sw.dataset.color);
       applyBrandingAndTheme();
       syncSettingsDialogValues();
     });
   });
   document.getElementById('setAccentCustom').addEventListener('input', (e) => {
-    if (!state.settings) return;
-    state.settings.branding.accent_color = hexToRgb(e.target.value);
+    if (!state.settingsDraft) return;
+    state.settingsDraft.branding.accent_color = hexToRgb(e.target.value);
     applyBrandingAndTheme();
+    document.querySelectorAll('#accentSwatches .swatch').forEach((sw) => {
+      sw.classList.toggle('active', sw.dataset.color.toLowerCase() === e.target.value.toLowerCase());
+    });
   });
 
-  document.getElementById('setDefZoom').addEventListener('input', (e) => {
-    document.getElementById('setDefZoomVal').textContent = `${parseFloat(e.target.value).toFixed(2)}×`;
+  document.getElementById('setShowNumbers').addEventListener('change', (e) => {
+    if (state.settingsDraft) state.settingsDraft.branding.show_step_numbers = e.target.checked;
   });
-  document.getElementById('setDefDur').addEventListener('input', (e) => {
-    document.getElementById('setDefDurVal').textContent = `${parseFloat(e.target.value).toFixed(1)}s`;
+
+  document.querySelectorAll('input[name="builtinPreset"]').forEach((r) => {
+    r.addEventListener('change', () => {
+      if (!state.settingsDraft) return;
+      state.settingsDraft.ai.builtin_preset = r.value;
+      syncSettingsDialogValues();
+    });
+  });
+
+  document.getElementById('setAiTone').addEventListener('change', (e) => {
+    if (state.settingsDraft) state.settingsDraft.ai.tone = e.target.value;
+  });
+
+  document.getElementById('setDefCrop').addEventListener('change', (e) => {
+    if (state.settingsDraft) state.settingsDraft.default_crop_mode = e.target.value;
+  });
+
+  document.getElementById('setCaptureShortcuts').addEventListener('change', (e) => {
+    if (state.settingsDraft) state.settingsDraft.capture_shortcuts = e.target.checked;
+  });
+
+  document.getElementById('btnSettingsInstallAi').addEventListener('click', () => {
+    const preset = state.settingsDraft?.ai?.builtin_preset || state.settings?.ai?.builtin_preset || 'Qwen15B';
+    sendIpc('install_builtin_ai', { preset });
+  });
+
+  document.getElementById('btnSettingsDeleteAi').addEventListener('click', () => {
+    const preset = state.settingsDraft?.ai?.builtin_preset || state.settings?.ai?.builtin_preset || 'Qwen15B';
+    sendIpc('delete_builtin_ai', { preset });
+  });
+
+  document.getElementById('btnCancelSettings').addEventListener('click', () => {
+    closeDialogAnimated(document.getElementById('settingsDialog'));
   });
 
   document.getElementById('btnSaveSettings').addEventListener('click', () => {
-    if (!state.settings) return;
-    const s = state.settings;
-    s.ai.tone = document.getElementById('setAiTone').value;
-
-    s.branding.company_name = document.getElementById('setCompany').value;
-    s.branding.indicator_style = document.getElementById('setIndicatorStyle').value;
+    if (!state.settingsDraft) return;
+    const s = state.settingsDraft;
+    s.branding.company_name = document.getElementById('setCompany').value.trim() || 'GuideSlide';
     s.branding.show_step_numbers = document.getElementById('setShowNumbers').checked;
-
+    s.ai.tone = document.getElementById('setAiTone').value;
     s.default_crop_mode = document.getElementById('setDefCrop').value;
-    s.default_zoom_level = parseFloat(document.getElementById('setDefZoom').value);
-    s.default_step_duration = parseFloat(document.getElementById('setDefDur').value);
-    s.auto_blur_passwords = document.getElementById('setAutoBlurPw').checked;
     s.capture_shortcuts = document.getElementById('setCaptureShortcuts').checked;
 
-    sendIpc('update_settings', s);
+    state.settings = cloneJson(s);
+    state.settingsDraft = null;
+    applyBrandingAndTheme();
+    sendIpc('update_settings', state.settings);
     closeDialogAnimated(document.getElementById('settingsDialog'));
     showToast('success', 'Instellingen opgeslagen', 'Je voorkeuren zijn direct toegepast.');
   });
 
-  // Keyboard Shortcuts (incl. Ctrl+Z Undo & Ctrl+Y / Ctrl+Shift+Z Redo)
+  // Global Keyboard Shortcuts (guarded against recording mode & open modals!)
   document.addEventListener('keydown', (e) => {
+    if (state.recording) return;
+    if (document.querySelector('dialog[open]')) return;
+
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
     const activeTag = (document.activeElement?.tagName || '').toLowerCase();
@@ -2135,16 +2257,19 @@ function wireEvents() {
 
     if (mod && key === 's') {
       e.preventDefault();
+      flushAllPendingSaves();
       setSaveChipState(false);
       sendIpc('save_now');
     } else if (mod && key === 'z' && !e.shiftKey) {
       if (!inTextField && state.view === 'editor' && state.canUndo) {
         e.preventDefault();
+        flushAllPendingSaves();
         sendIpc('undo');
       }
     } else if ((mod && key === 'y') || (mod && e.shiftKey && key === 'z')) {
       if (!inTextField && state.view === 'editor' && state.canRedo) {
         e.preventDefault();
+        flushAllPendingSaves();
         sendIpc('redo');
       }
     } else if (mod && e.key === '\\') {
@@ -2165,12 +2290,23 @@ function wireEvents() {
 function stepBy(delta) {
   const steps = state.project?.steps || [];
   if (!steps.length) return;
+
+  // Pressing Alt+Right from the Cover page jumps cleanly to Step 1
+  if (state.editingOverview && delta > 0) {
+    flushAllPendingSaves();
+    state.selectedStepId = steps[0].id;
+    state.editingOverview = false;
+    state.editorMode = 'step';
+    renderViewVisibility();
+    renderEditor();
+    return;
+  }
+
   const sel = getSelectedStep();
   const nextIdx = Math.min(steps.length - 1, Math.max(0, (sel ? sel.idx : 0) + delta));
   if (sel && nextIdx === sel.idx) return;
 
-  flushPendingStepTextSave();
-  // Blur any focused inline input/textarea so setValSafe always populates the new step cleanly
+  flushAllPendingSaves();
   const active = document.activeElement;
   if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT') && active.closest('#stepSheet')) {
     active.blur();

@@ -40,9 +40,6 @@ pub enum RecorderEvent {
 pub struct RecorderConfig {
     pub project_dir: PathBuf,
     pub default_crop_mode: CropMode,
-    pub default_zoom_level: f32,
-    pub default_step_duration: f32,
-    pub auto_blur_passwords: bool,
     pub capture_shortcuts: bool,
 }
 
@@ -53,13 +50,10 @@ enum RawHookEvent {
         y: i32,
         right_click: bool,
         time: Instant,
-        pre_typing_capture: Option<CapturedScreen>,
     },
     KeyChar(char),
     KeyBackspace,
-    KeyCommit {
-        pre_capture: Option<CapturedScreen>,
-    }, // Enter / Tab
+    KeyCommit, // Enter / Tab
     Shortcut(String),
     ManualScreenshot,
     Stop,
@@ -68,8 +62,6 @@ enum RawHookEvent {
 static GLOBAL_HOOK_TX: OnceLock<Mutex<Option<mpsc::Sender<RawHookEvent>>>> = OnceLock::new();
 static HOOK_PAUSED: AtomicBool = AtomicBool::new(false);
 static HOOK_CAPTURE_SHORTCUTS: AtomicBool = AtomicBool::new(true);
-static HOOK_TYPING_ACTIVE: AtomicBool = AtomicBool::new(false);
-static HOOK_MY_PID: AtomicU32 = AtomicU32::new(0);
 
 pub struct RecorderSession {
     paused: Arc<AtomicBool>,
@@ -91,8 +83,6 @@ impl RecorderSession {
         let paused = Arc::new(AtomicBool::new(false));
         HOOK_PAUSED.store(false, Ordering::SeqCst);
         HOOK_CAPTURE_SHORTCUTS.store(config.capture_shortcuts, Ordering::SeqCst);
-        HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
-        HOOK_MY_PID.store(std::process::id(), Ordering::SeqCst);
 
         let slot = GLOBAL_HOOK_TX.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = slot.lock() {
@@ -102,14 +92,18 @@ impl RecorderSession {
         let hook_thread_id = Arc::new(AtomicU32::new(0));
         let tid_clone = Arc::clone(&hook_thread_id);
         let worker_tx_err = event_tx.clone();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
         // Thread 1: Windows Low-Level Mouse & Keyboard Hook Pump
         let hook_join = thread::Builder::new()
             .name("guideslide-hooks".to_string())
             .spawn(move || {
-                run_windows_hook_loop(tid_clone, worker_tx_err);
+                run_windows_hook_loop(tid_clone, ready_tx, worker_tx_err);
             })
             .map_err(|e| format!("Kon hook-thread niet starten: {e}"))?;
+
+        // Wait until the hook thread has created its Win32 message queue & stored its TID (prevents stop() deadlock!)
+        let _ = ready_rx.recv_timeout(Duration::from_secs(2));
 
         // Thread 2: Capture & UI Automation STA Worker
         let worker_join = thread::Builder::new()
@@ -132,9 +126,6 @@ impl RecorderSession {
     pub fn set_paused(&self, p: bool) {
         self.paused.store(p, Ordering::SeqCst);
         HOOK_PAUSED.store(p, Ordering::SeqCst);
-        if p {
-            HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
-        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -145,9 +136,8 @@ impl RecorderSession {
         let _ = self.raw_tx.send(RawHookEvent::ManualScreenshot);
     }
 
-    pub fn stop(mut self) {
+    fn shutdown_internal(&mut self) {
         HOOK_PAUSED.store(true, Ordering::SeqCst);
-        HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
         if let Some(slot) = GLOBAL_HOOK_TX.get() {
             if let Ok(mut guard) = slot.lock() {
                 *guard = None;
@@ -159,13 +149,20 @@ impl RecorderSession {
         {
             let tid = self.hook_thread_id.load(Ordering::SeqCst);
             if tid != 0 {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                        tid,
-                        windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
+                for _ in 0..5 {
+                    let ok = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                            tid,
+                            windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        )
+                        .is_ok()
+                    };
+                    if ok {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
                 }
             }
         }
@@ -175,6 +172,24 @@ impl RecorderSession {
         }
         if let Some(w) = self._worker_join.take() {
             let _ = w.join();
+        }
+    }
+
+    /// Stops recording, flushes any pending typing step synchronously, and returns all remaining events!
+    pub fn stop(mut self) -> Vec<RecorderEvent> {
+        self.shutdown_internal();
+        let mut remaining = Vec::new();
+        while let Ok(evt) = self.events_rx.try_recv() {
+            remaining.push(evt);
+        }
+        remaining
+    }
+}
+
+impl Drop for RecorderSession {
+    fn drop(&mut self) {
+        if self._hook_join.is_some() || self._worker_join.is_some() {
+            self.shutdown_internal();
         }
     }
 }
@@ -197,22 +212,32 @@ fn run_capture_worker(
     let uia = UiaInspector::new();
 
     let mut last_click: Option<LastClickState> = None;
+    let mut last_active_monitor: Option<MonitorRect> = None;
     let mut typing_buf = String::new();
     let mut typing_last_key: Option<Instant> = None;
     let mut typing_is_password = false;
     let mut typing_focus: Option<(UiElementInfo, MonitorRect)> = None;
+    let mut latest_typing_shot: Option<(CapturedScreen, Instant)> = None;
+    let mut typing_shot_dirty = false;
 
     let flush_typing = |typing_buf: &mut String,
                         typing_last_key: &mut Option<Instant>,
                         typing_is_password: &mut bool,
                         typing_focus: &mut Option<(UiElementInfo, MonitorRect)>,
+                        latest_typing_shot: &mut Option<(CapturedScreen, Instant)>,
+                        typing_shot_dirty: &mut bool,
                         last_click: &mut Option<LastClickState>,
-                        pre_capture: Option<CapturedScreen>,
+                        prefer_cached_shot: bool,
                         uia: &UiaInspector,
                         event_tx: &mpsc::Sender<RecorderEvent>,
                         config: &RecorderConfig| {
-        HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
         let start_focus = typing_focus.take();
+        let cached_shot = latest_typing_shot
+            .take()
+            .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(3))
+            .map(|(cap, _)| cap);
+        *typing_shot_dirty = false;
+
         if typing_buf.trim().is_empty() && !*typing_is_password {
             typing_buf.clear();
             *typing_last_key = None;
@@ -224,9 +249,13 @@ fn run_capture_worker(
         *typing_last_key = None;
         *typing_is_password = false;
 
-        // Use the exact pre-Enter / pre-Click capture (taken BEFORE the app navigated away!)
-        // or capture the foreground monitor right now so the typed text is clearly visible inside the field.
-        let cap_opt = pre_capture.or_else(|| capture_foreground_monitor().ok());
+        // When committing via Enter/Tab/MouseDown, prefer our off-hook rolling pre-submit capture
+        // (or take an immediate capture off-hook if none cached yet) so typed text is cleanly frozen!
+        let cap_opt = if prefer_cached_shot {
+            cached_shot.or_else(|| capture_foreground_monitor().ok())
+        } else {
+            capture_foreground_monitor().ok().or(cached_shot)
+        };
 
         // Resolve the sharpest input-field UI info: prefer the focused input captured at the start of typing
         // (before Enter navigation or autocomplete popups shift focus), falling back to current focus.
@@ -364,7 +393,8 @@ fn run_capture_worker(
 
             let click_pos = ui_info.element_rect.map(typing_focus_point);
             let mut blur_rects = Vec::new();
-            if mask && config.auto_blur_passwords {
+            // Always auto-blur detected password fields for safety
+            if mask {
                 if let Some(er) = ui_info.element_rect {
                     blur_rects.push(er);
                 }
@@ -384,11 +414,10 @@ fn run_capture_worker(
                 typed_text: stored,
                 mask_typed_text: mask,
                 crop_mode: config.default_crop_mode,
-                zoom_level: config.default_zoom_level,
+                zoom_level: 1.55,
                 show_click_indicator: false,
-                show_element_highlight: false,
                 blur_rects,
-                duration_secs: config.default_step_duration,
+                duration_secs: 4.0,
                 flagged_misclick: false,
                 check_note: String::new(),
             };
@@ -397,16 +426,19 @@ fn run_capture_worker(
     };
 
     loop {
-        // Use timeout so idle typing bursts flush automatically after ~1.8 seconds
-        match raw_rx.recv_timeout(Duration::from_millis(250)) {
+        // Fast 140ms tick lets us take an off-hook rolling screenshot while typing (zero GDI inside LL hooks!)
+        // and flush idle typing bursts automatically after ~1.8 seconds.
+        match raw_rx.recv_timeout(Duration::from_millis(140)) {
             Ok(RawHookEvent::Stop) => {
                 flush_typing(
                     &mut typing_buf,
                     &mut typing_last_key,
                     &mut typing_is_password,
                     &mut typing_focus,
+                    &mut latest_typing_shot,
+                    &mut typing_shot_dirty,
                     &mut last_click,
-                    None,
+                    false,
                     &uia,
                     &event_tx,
                     &config,
@@ -417,42 +449,67 @@ fn run_capture_worker(
                 if foreground_window_pid() == my_pid {
                     continue;
                 }
-                // Inspect the focused input field right on the FIRST keystroke of a typing burst
-                // (while the input box itself has focus, before autocomplete popups or Enter submit!)
+                let mon = foreground_monitor_rect();
+                last_active_monitor = Some(mon);
+                // Check last-clicked password field INDEPENDENTLY (even on keystroke #1!)
+                if last_click.as_ref().is_some_and(|lc| lc.ui_info.is_password) {
+                    typing_is_password = true;
+                }
                 if typing_buf.is_empty() && typing_focus.is_none() {
-                    let mon = foreground_monitor_rect();
                     let focused = uia.inspect_focused(mon);
                     if focused.is_password {
                         typing_is_password = true;
                     }
                     typing_focus = Some((focused, mon));
-                } else if last_click.as_ref().is_some_and(|lc| lc.ui_info.is_password) {
-                    typing_is_password = true;
                 }
                 if !typing_is_password {
                     typing_buf.push(ch);
                 }
                 typing_last_key = Some(Instant::now());
+                typing_shot_dirty = true;
+                // Refresh off-hook rolling snapshot if >250ms old so rapid typists who hit Enter
+                // without pausing still have a clean pre-Enter capture ready!
+                if latest_typing_shot
+                    .as_ref()
+                    .map_or(true, |(_, ts)| ts.elapsed() > Duration::from_millis(250))
+                {
+                    if let Ok(cap) = capture_foreground_monitor() {
+                        latest_typing_shot = Some((cap, Instant::now()));
+                        typing_shot_dirty = false;
+                    }
+                }
             }
             Ok(RawHookEvent::KeyBackspace) => {
                 if !typing_is_password {
                     typing_buf.pop();
                 }
-                if !typing_buf.is_empty() {
+                if !typing_buf.is_empty() || typing_is_password {
                     typing_last_key = Some(Instant::now());
+                    typing_shot_dirty = true;
                 } else {
-                    HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
+                    typing_focus = None;
+                    typing_last_key = None;
+                    latest_typing_shot = None;
+                    typing_shot_dirty = false;
                 }
             }
-            Ok(RawHookEvent::KeyCommit { pre_capture }) => {
+            Ok(RawHookEvent::KeyCommit) => {
                 if !typing_buf.is_empty() || typing_is_password {
+                    // Refresh one quick off-hook capture if user typed since last rolling snapshot
+                    if typing_shot_dirty {
+                        if let Ok(cap) = capture_foreground_monitor() {
+                            latest_typing_shot = Some((cap, Instant::now()));
+                        }
+                    }
                     flush_typing(
                         &mut typing_buf,
                         &mut typing_last_key,
                         &mut typing_is_password,
                         &mut typing_focus,
+                        &mut latest_typing_shot,
+                        &mut typing_shot_dirty,
                         &mut last_click,
-                        pre_capture,
+                        true,
                         &uia,
                         &event_tx,
                         &config,
@@ -468,13 +525,16 @@ fn run_capture_worker(
                     &mut typing_last_key,
                     &mut typing_is_password,
                     &mut typing_focus,
+                    &mut latest_typing_shot,
+                    &mut typing_shot_dirty,
                     &mut last_click,
-                    None,
+                    false,
                     &uia,
                     &event_tx,
                     &config,
                 );
                 if let Ok(cap) = capture_foreground_monitor() {
+                    last_active_monitor = Some(cap.monitor);
                     let ui_info = uia.inspect_focused(cap.monitor);
                     let (title, description) = Step::build_auto_text_nl(
                         StepKind::Shortcut,
@@ -502,9 +562,8 @@ fn run_capture_worker(
                         crop_mode: CropMode::FullScreen,
                         zoom_level: 1.0,
                         show_click_indicator: false,
-                        show_element_highlight: false,
                         blur_rects: Vec::new(),
-                        duration_secs: config.default_step_duration,
+                        duration_secs: 4.0,
                         flagged_misclick: false,
                         check_note: String::new(),
                     };
@@ -517,13 +576,21 @@ fn run_capture_worker(
                     &mut typing_last_key,
                     &mut typing_is_password,
                     &mut typing_focus,
+                    &mut latest_typing_shot,
+                    &mut typing_shot_dirty,
                     &mut last_click,
-                    None,
+                    false,
                     &uia,
                     &event_tx,
                     &config,
                 );
-                if let Ok(cap) = capture_foreground_monitor() {
+                // Capture the last non-GuideSlide working monitor (clicking the floating bar focuses GuideSlide!)
+                let cap_res = if let Some(mon) = last_active_monitor {
+                    capture_monitor_at(mon.left + mon.width / 2, mon.top + mon.height / 2)
+                } else {
+                    capture_foreground_monitor()
+                };
+                if let Ok(cap) = cap_res {
                     let step_id = Uuid::new_v4().to_string();
                     let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
                     let _ = cap.image.save(config.project_dir.join(&rel_path));
@@ -535,7 +602,7 @@ fn run_capture_worker(
                     step.screenshot_file = Some(rel_path);
                     step.image_width = cap.image.width();
                     step.image_height = cap.image.height();
-                    step.duration_secs = config.default_step_duration;
+                    step.duration_secs = 4.0;
                     let _ = event_tx.send(RecorderEvent::NewStep(step));
                 }
             }
@@ -544,23 +611,23 @@ fn run_capture_worker(
                 y,
                 right_click,
                 time,
-                pre_typing_capture,
             }) => {
                 // Ignore clicks on Guideslide itself!
                 if window_pid_at(x, y) == my_pid {
                     continue;
                 }
 
-                // Flush any pending typed text BEFORE recording the new click,
-                // using the pre-click capture taken right before the button click fired!
+                // Flush any pending typed text BEFORE recording the new click
                 if !typing_buf.is_empty() || typing_is_password {
                     flush_typing(
                         &mut typing_buf,
                         &mut typing_last_key,
                         &mut typing_is_password,
                         &mut typing_focus,
+                        &mut latest_typing_shot,
+                        &mut typing_shot_dirty,
                         &mut last_click,
-                        pre_typing_capture,
+                        true,
                         &uia,
                         &event_tx,
                         &config,
@@ -602,6 +669,7 @@ fn run_capture_worker(
                         continue;
                     }
                 };
+                last_active_monitor = Some(cap.monitor);
 
                 let ui_info = uia.inspect_at(x, y, cap.monitor);
                 let nx = ((x - cap.monitor.left) as f32 / cap.monitor.width as f32).clamp(0.0, 1.0);
@@ -625,7 +693,8 @@ fn run_capture_worker(
                 }
 
                 let mut blur_rects = Vec::new();
-                if ui_info.is_password && config.auto_blur_passwords {
+                // Always auto-blur detected password fields
+                if ui_info.is_password {
                     if let Some(er) = ui_info.element_rect {
                         blur_rects.push(er);
                     }
@@ -646,11 +715,10 @@ fn run_capture_worker(
                     typed_text: None,
                     mask_typed_text: ui_info.is_password,
                     crop_mode: config.default_crop_mode,
-                    zoom_level: config.default_zoom_level,
+                    zoom_level: 1.55,
                     show_click_indicator: true,
-                    show_element_highlight: false,
                     blur_rects,
-                    duration_secs: config.default_step_duration,
+                    duration_secs: 4.0,
                     flagged_misclick: false,
                     check_note: String::new(),
                 };
@@ -667,6 +735,12 @@ fn run_capture_worker(
                 let _ = event_tx.send(RecorderEvent::NewStep(step));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if typing_shot_dirty && (!typing_buf.is_empty() || typing_is_password) {
+                    if let Ok(cap) = capture_foreground_monitor() {
+                        latest_typing_shot = Some((cap, Instant::now()));
+                        typing_shot_dirty = false;
+                    }
+                }
                 if let Some(last_t) = typing_last_key {
                     if last_t.elapsed() > Duration::from_millis(1800) {
                         flush_typing(
@@ -674,8 +748,10 @@ fn run_capture_worker(
                             &mut typing_last_key,
                             &mut typing_is_password,
                             &mut typing_focus,
+                            &mut latest_typing_shot,
+                            &mut typing_shot_dirty,
                             &mut last_click,
-                            None,
+                            false,
                             &uia,
                             &event_tx,
                             &config,
@@ -722,22 +798,29 @@ fn synth_input_rect_around_click(x: i32, y: i32, monitor: MonitorRect) -> Option
 #[cfg(windows)]
 fn run_windows_hook_loop(
     tid_out: Arc<AtomicU32>,
+    ready_tx: mpsc::SyncSender<()>,
     event_tx: mpsc::Sender<RecorderEvent>,
 ) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        GetMessageW, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx, MSG, PM_NOREMOVE,
+        WH_KEYBOARD_LL, WH_MOUSE_LL,
     };
 
     unsafe {
+        let mut msg = MSG::default();
+        // Force Win32 message queue creation BEFORE storing TID & signaling ready so PostThreadMessageW never races!
+        let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
+
         let tid = GetCurrentThreadId();
         tid_out.store(tid, Ordering::SeqCst);
 
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0);
         let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0);
+        let _ = ready_tx.try_send(());
 
         if mouse_hook.is_err() {
             let _ = event_tx.send(RecorderEvent::StatusMessage(
@@ -745,7 +828,6 @@ fn run_windows_hook_loop(
             ));
         }
 
-        let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {}
 
         if let Ok(h) = mouse_hook {
@@ -771,22 +853,12 @@ unsafe extern "system" fn low_level_mouse_proc(
         let msg = w_param.0 as u32;
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
             let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
-            // If the user was just typing and now clicks a Submit/Search button, capture the screen
-            // BEFORE the mouse click reaches the app so the typed text is frozen in the typing step!
-            let my_pid = HOOK_MY_PID.load(Ordering::Relaxed);
-            let pre_typing_capture = if window_pid_at(info.pt.x, info.pt.y) != my_pid
-                && HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst)
-            {
-                capture_foreground_monitor().ok()
-            } else {
-                None
-            };
+            // Zero GDI inside WH_MOUSE_LL (<0.05ms) so Windows never unhooks GuideSlide!
             let evt = RawHookEvent::MouseDown {
                 x: info.pt.x,
                 y: info.pt.y,
                 right_click: msg == WM_RBUTTONDOWN,
                 time: Instant::now(),
-                pre_typing_capture,
             };
             send_hook_event(evt);
         }
@@ -802,8 +874,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
     l_param: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, ToUnicode, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F1, VK_F12,
-        VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
+        GetAsyncKeyState, GetKeyState, ToUnicode, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
+        VK_ESCAPE, VK_F1, VK_F12, VK_MENU, VK_RETURN, VK_RMENU, VK_SHIFT, VK_TAB,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_SYSKEYDOWN,
@@ -817,22 +889,37 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
             let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+            let ralt = (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
             let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let caps_on = (GetKeyState(VK_CAPITAL.0 as i32) & 0x0001) != 0;
+            // On Dutch/European layouts, AltGr sets Ctrl+Alt (or Right-Alt) to type €, @, é, ë, {, }
+            let is_altgr = ralt || (ctrl && alt);
 
             if vk == VK_BACK.0 {
                 send_hook_event(RawHookEvent::KeyBackspace);
             } else if vk == VK_RETURN.0 || vk == VK_TAB.0 {
-                // Capture the exact screen BEFORE Enter/Tab reaches the target app (so typed text like
-                // 'hyves' or 'google.com' is cleanly captured before the form submits or browser navigates!)
-                let my_pid = HOOK_MY_PID.load(Ordering::Relaxed);
-                let pre_capture = if foreground_window_pid() != my_pid
-                    && HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst)
-                {
-                    capture_foreground_monitor().ok()
-                } else {
-                    None
-                };
-                send_hook_event(RawHookEvent::KeyCommit { pre_capture });
+                // Zero GDI inside WH_KEYBOARD_LL; worker uses fresh rolling pre-Enter capture!
+                send_hook_event(RawHookEvent::KeyCommit);
+            } else if is_altgr && !is_modifier_vk(vk) {
+                // First test whether AltGr produces a printable character (wFlags=0x4 preserves dead-key state!)
+                let mut kb_state = [0u8; 256];
+                kb_state[VK_CONTROL.0 as usize] = 0x80;
+                kb_state[VK_MENU.0 as usize] = 0x80;
+                if shift {
+                    kb_state[VK_SHIFT.0 as usize] = 0x80;
+                }
+                if caps_on {
+                    kb_state[VK_CAPITAL.0 as usize] = 0x01;
+                }
+                let mut out_buf = [0u16; 4];
+                let count = ToUnicode(info.vkCode, info.scanCode, Some(&kb_state), &mut out_buf, 0x4);
+                if count == 1 {
+                    if let Some(ch) = char::from_u32(out_buf[0] as u32) {
+                        if !ch.is_control() {
+                            send_hook_event(RawHookEvent::KeyChar(ch));
+                        }
+                    }
+                }
             } else if (ctrl || alt) && !is_modifier_vk(vk) {
                 if HOOK_CAPTURE_SHORTCUTS.load(Ordering::Relaxed) {
                     if let Some(key_name) = vk_to_shortcut_name(vk) {
@@ -860,14 +947,15 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 if shift {
                     kb_state[VK_SHIFT.0 as usize] = 0x80;
                 }
+                if caps_on {
+                    kb_state[VK_CAPITAL.0 as usize] = 0x01;
+                }
                 let mut out_buf = [0u16; 4];
-                let count = ToUnicode(info.vkCode, info.scanCode, Some(&kb_state), &mut out_buf, 0);
+                // wFlags = 0x4: never mutate Windows' global dead-key keyboard state!
+                let count = ToUnicode(info.vkCode, info.scanCode, Some(&kb_state), &mut out_buf, 0x4);
                 if count == 1 {
                     if let Some(ch) = char::from_u32(out_buf[0] as u32) {
                         if !ch.is_control() {
-                            if foreground_window_pid() != HOOK_MY_PID.load(Ordering::Relaxed) {
-                                HOOK_TYPING_ACTIVE.store(true, Ordering::SeqCst);
-                            }
                             send_hook_event(RawHookEvent::KeyChar(ch));
                         }
                     }

@@ -1,4 +1,4 @@
-name: Build & Release Standalone Windows EXE
+name: Build & Release Windows Installer & Standalone EXE
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to attach Guideslide.exe to (e.g. v0.3.0)"
+        description: "Release tag to attach installer & Guideslide.exe to (e.g. v0.5.8)"
         required: true
-        default: "v0.3.0"
+        default: "v0.5.8"
 
 permissions:
   contents: write
@@ -78,7 +78,7 @@ jobs:
             }
           }
 
-          # Verify standalone execution from empty folder (PDF, DOCX, PPTX, HTML; MP4 verified on desktop)
+          # Verify standalone execution from empty folder (PDF, DOCX, PPTX, HTML)
           $expDir = Join-Path $env:RUNNER_TEMP "standalone-exports"
           $proc = Start-Process -FilePath $standaloneExe -ArgumentList "--test-exports", $expDir, "--no-mp4" -Wait -PassThru
           if ($proc.ExitCode -ne 0) {
@@ -86,7 +86,7 @@ jobs:
           }
           Get-ChildItem $expDir | Select-Object Name, Length
 
-          # Copy final standalone EXE to workspace root for release upload
+          # Copy final standalone EXE to workspace root for installer & release upload
           Copy-Item $standaloneExe -Destination "Guideslide.exe"
           $info = Get-Item "Guideslide.exe"
           Write-Host "Standalone Guideslide.exe ready: $($info.Length) bytes"
@@ -105,7 +105,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if (-not [string]::IsNullOrWhiteSpace($env:AZURE_CODESIGN_ENDPOINT) -and -not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID)) {
-            Write-Host "Ondertekenen via Azure Trusted Signing..."
+            Write-Host "Ondertekenen Guideslide.exe via Azure Trusted Signing..."
             Install-Module -Name TrustedSigning -Force -Scope CurrentUser
             Invoke-TrustedSigning `
               -Endpoint $env:AZURE_CODESIGN_ENDPOINT `
@@ -115,25 +115,150 @@ jobs:
               -FileDigest SHA256 `
               -TimestampRfc3161 "http://timestamp.acs.microsoft.com" `
               -TimestampDigest SHA256
-            Write-Host "Guideslide.exe succesvol digitaal ondertekend via Azure Trusted Signing!"
           } elseif (-not [string]::IsNullOrWhiteSpace($env:PFX_B64)) {
-            Write-Host "Ondertekenen via PFX-certificaat..."
+            Write-Host "Ondertekenen Guideslide.exe via PFX-certificaat..."
             $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
-            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
-            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
-              Sort-Object FullName -Descending |
-              Select-Object -First 1
-            if (-not $signtool) { throw "signtool.exe niet gevonden in Windows SDK." }
-            & $signtool.FullName sign /f $pfxPath /p $env:PFX_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d "GuideSlide" "Guideslide.exe"
-            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
-            if ($LASTEXITCODE -ne 0) { throw "Authenticode signing mislukt." }
-            Write-Host "Guideslide.exe succesvol digitaal ondertekend!"
+            try {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
+              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+              if (-not $signtool) { throw "signtool.exe niet gevonden in Windows SDK." }
+              & $signtool.FullName sign /f $pfxPath /p $env:PFX_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d "GuideSlide" "Guideslide.exe"
+              if ($LASTEXITCODE -ne 0) { throw "Authenticode signing mislukt." }
+            } finally {
+              Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+            }
           } else {
-            Write-Host "Geen code-signing secrets geconfigureerd — Guideslide.exe wordt ongetekend geüpload."
+            Write-Host "Geen code-signing secrets geconfigureerd — Guideslide.exe wordt ongetekend verpakt."
           }
 
-      - name: Upload standalone Guideslide.exe to GitHub Release
+      - name: Build & verify Windows Installer (GuideSlide-Setup.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Extract package version cleanly from Cargo.toml
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $appVer = $Matches[1].Trim()
+          } else {
+            throw "Kon version niet lezen uit Cargo.toml"
+          }
+          Write-Host "Building Inno Setup installer for GuideSlide v$appVer..."
+
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            Write-Host "Inno Setup 6 niet vooraf aanwezig — installeren via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe niet gevonden!" }
+
+          $exeAbs = (Resolve-Path "Guideslide.exe").Path
+          & $iscc "/DMyAppVersion=$appVer" "/DAppExePath=$exeAbs" "installer\GuideSlide.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilatie mislukt met exit code $LASTEXITCODE" }
+
+          $setupBuilt = "target\installer\GuideSlide-Setup-$appVer.exe"
+          if (-not (Test-Path $setupBuilt)) { throw "Installer niet gevonden: $setupBuilt" }
+          Copy-Item $setupBuilt -Destination "GuideSlide-Setup-$appVer.exe"
+          Add-Content -Path $env:GITHUB_ENV -Value "INSTALLER_FILE=GuideSlide-Setup-$appVer.exe" -Encoding utf8
+
+          # End-to-end automated test of install + clean uninstall (BOTH keep-manuals & delete-manuals paths!)
+          $testInstallDir = Join-Path $env:RUNNER_TEMP "gs-install-test"
+          $localAppDataGs = Join-Path $env:LOCALAPPDATA "Guideslide"
+          $roamingAppDataGs = Join-Path $env:APPDATA "Guideslide"
+          $docsDir = [Environment]::GetFolderPath("MyDocuments")
+          $manualsDir = Join-Path $docsDir "Guideslide-Projecten"
+          $sampleManual = Join-Path $manualsDir "test_handleiding\project.json"
+
+          # 1. Silent install into dedicated folder
+          Write-Host "Testing silent install to $testInstallDir..."
+          $p1 = Start-Process -FilePath $setupBuilt -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$testInstallDir`"" -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "Silent install failed: $($p1.ExitCode)" }
+          if (-not (Test-Path (Join-Path $testInstallDir "Guideslide.exe"))) { throw "Installed Guideslide.exe missing!" }
+          if (-not (Test-Path (Join-Path $testInstallDir "unins000.exe"))) { throw "Uninstaller unins000.exe missing!" }
+
+          # Seed simulated leftover app data + saved manual
+          New-Item -ItemType Directory -Path (Join-Path $localAppDataGs "Guideslide\data\local-ai\models") -Force | Out-Null
+          Set-Content -Path (Join-Path $localAppDataGs "Guideslide\data\local-ai\models\dummy.gguf") -Value "test"
+          New-Item -ItemType Directory -Path (Join-Path $roamingAppDataGs "Guideslide\config") -Force | Out-Null
+          Set-Content -Path (Join-Path $roamingAppDataGs "Guideslide\config\settings.json") -Value "{}"
+          New-Item -ItemType Directory -Path (Split-Path $sampleManual) -Force | Out-Null
+          Set-Content -Path $sampleManual -Value '{"title":"Test"}'
+
+          # 2. Silent uninstall (default safe choice = KEEP manuals, CLEAN all app leftovers!)
+          Write-Host "Testing uninstall (keep manuals + clean all app leftovers)..."
+          $unins = Join-Path $testInstallDir "unins000.exe"
+          $p2 = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          Start-Sleep -Seconds 2
+          if ($p2.ExitCode -ne 0) { throw "Silent uninstall (keep) failed: $($p2.ExitCode)" }
+          if (Test-Path (Join-Path $testInstallDir "Guideslide.exe")) { throw "Guideslide.exe was NOT removed on uninstall!" }
+          if (Test-Path $localAppDataGs) { throw "Leftover %LOCALAPPDATA%\Guideslide was NOT removed!" }
+          if (Test-Path $roamingAppDataGs) { throw "Leftover %APPDATA%\Guideslide was NOT removed!" }
+          if (-not (Test-Path $sampleManual)) { throw "Saved manual was unexpectedly deleted on safe default uninstall!" }
+          Write-Host "CHECK 1 PASSED: App + LocalAppData + AppData fully cleaned, saved manual safely preserved!"
+
+          # 3. Re-install & test uninstall with /PURGEMANUALS (delete manuals choice!)
+          Write-Host "Testing uninstall (/PURGEMANUALS = delete manuals too)..."
+          $p3 = Start-Process -FilePath $setupBuilt -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$testInstallDir`"" -Wait -PassThru
+          if ($p3.ExitCode -ne 0) { throw "Re-install failed: $($p3.ExitCode)" }
+          $p4 = Start-Process -FilePath (Join-Path $testInstallDir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PURGEMANUALS" -Wait -PassThru
+          Start-Sleep -Seconds 2
+          if ($p4.ExitCode -ne 0) { throw "Silent uninstall (purge) failed: $($p4.ExitCode)" }
+          if (Test-Path $manualsDir) { throw "Manuals folder was NOT removed when purge was selected!" }
+          Write-Host "CHECK 2 PASSED: Saved manuals folder also cleanly deleted when requested!"
+
+      - name: Sign Installer EXE (optional Windows Authenticode)
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_CODESIGN_ENDPOINT: ${{ secrets.AZURE_CODESIGN_ENDPOINT }}
+          AZURE_CODESIGN_ACCOUNT: ${{ secrets.AZURE_CODESIGN_ACCOUNT }}
+          AZURE_CODESIGN_PROFILE: ${{ secrets.AZURE_CODESIGN_PROFILE }}
+          PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          PFX_PASS: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $inst = $env:INSTALLER_FILE
+          if (-not [string]::IsNullOrWhiteSpace($env:AZURE_CODESIGN_ENDPOINT) -and -not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID)) {
+            Invoke-TrustedSigning `
+              -Endpoint $env:AZURE_CODESIGN_ENDPOINT `
+              -CodeSigningAccountName $env:AZURE_CODESIGN_ACCOUNT `
+              -CertificateProfileName $env:AZURE_CODESIGN_PROFILE `
+              -Files @($inst) `
+              -FileDigest SHA256 `
+              -TimestampRfc3161 "http://timestamp.acs.microsoft.com" `
+              -TimestampDigest SHA256
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:PFX_B64)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            try {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
+              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+              if (-not $signtool) { throw "signtool.exe niet gevonden in Windows SDK." }
+              & $signtool.FullName sign /f $pfxPath /p $env:PFX_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d "GuideSlide Installatie" $inst
+              if ($LASTEXITCODE -ne 0) { throw "Authenticode signing van installer mislukt." }
+            } finally {
+              Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Host "Geen code-signing secrets geconfigureerd — $inst wordt ongetekend geüpload."
+          }
+
+      - name: Upload Installer & standalone Guideslide.exe to GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -144,17 +269,17 @@ jobs:
           } else {
             "${{ github.ref_name }}"
           }
-          Write-Host "Publishing standalone Guideslide.exe to release tag: $tag"
+          $inst = $env:INSTALLER_FILE
+          Write-Host "Publishing $inst and Guideslide.exe to release tag: $tag"
 
-          # Create release if it does not exist yet
           $exists = $true
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) { $exists = $false }
 
           if (-not $exists) {
-            gh release create $tag "Guideslide.exe" `
+            gh release create $tag $inst "Guideslide.exe" `
               --title "Guideslide $tag" `
-              --notes "Zelfstandige Windows x64 release van Guideslide ($tag). Download **Guideslide.exe** en dubbelklik om direct te starten — geen ZIP of losse DLL's nodig."
+              --notes "Windows x64 release van Guideslide ($tag). Download **$inst** voor een nette installatie en schone de-installatie (met keuze om je handleidingen te bewaren of te verwijderen), of **Guideslide.exe** om direct zonder installatie te starten."
           } else {
-            gh release upload $tag "Guideslide.exe" --clobber
+            gh release upload $tag $inst "Guideslide.exe" --clobber
           }

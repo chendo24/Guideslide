@@ -33,9 +33,52 @@ fn main() {
         return;
     }
 
+    #[cfg(windows)]
+    let _running_mutex = acquire_app_running_mutex();
+
     if let Err(e) = ui::webview::run_app() {
-        eprintln!("Guideslide kon niet starten: {e}");
+        eprintln!("GuideSlide kon niet starten: {e}");
+        show_startup_error(&e);
     }
+}
+
+#[cfg(windows)]
+fn show_startup_error(msg: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let text = HSTRING::from(format!(
+        "GuideSlide kon niet starten:\n\n{msg}\n\nControleer of Microsoft Edge WebView2 op je computer staat en probeer opnieuw."
+    ));
+    let caption = HSTRING::from("GuideSlide");
+    unsafe {
+        let _ = MessageBoxW(None, &text, &caption, MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_startup_error(_msg: &str) {}
+
+#[cfg(windows)]
+struct AppRunningMutex(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for AppRunningMutex {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Holds a named Windows mutex while the GUI app is open so the GuideSlide installer
+/// and uninstaller detect running instances and close them cleanly before modifying files.
+#[cfg(windows)]
+fn acquire_app_running_mutex() -> Option<AppRunningMutex> {
+    use windows::core::w;
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe { CreateMutexW(None, false, w!("GuideSlideAppRunningMutex")).ok().map(AppRunningMutex) }
 }
 
 fn run_export_selftest(out_dir: &std::path::Path, skip_mp4: bool) -> Result<(), String> {
@@ -82,6 +125,7 @@ fn run_export_selftest(out_dir: &std::path::Path, skip_mp4: bool) -> Result<(), 
             &project_dir,
             &mp4_path,
             model::Mp4Quality::FullHd1080p,
+            Some(2.0),
             |p, msg| {
                 if (p * 100.0) as u32 % 25 == 0 {
                     println!("MP4 {:.0}%: {}", p * 100.0, msg);

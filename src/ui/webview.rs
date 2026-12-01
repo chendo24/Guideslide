@@ -5,12 +5,13 @@ use crate::export::{docx, html, mp4, pdf, pptx};
 use crate::library::{self, LibraryEntry};
 use crate::model::{
     AppSettings, BuiltInModelPreset, CropMode, Mp4Quality, NormRect, Project, Step, StepKind,
+    VideoPace,
 };
 use crate::render::apply_privacy_blur;
 use crate::sample;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
-use image::{imageops, ImageEncoder, RgbaImage};
+use image::{ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -71,6 +72,12 @@ impl SharedState {
         self.redo_stack.clear();
     }
 
+    fn clear_caches_and_history(&mut self) {
+        self.raw_cache.clear();
+        self.encoded_shot_cache.clear();
+        self.clear_history();
+    }
+
     fn undo(&mut self) -> bool {
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(self.project.clone());
@@ -107,10 +114,14 @@ enum UserEvent {
     },
     BgAiPolishDone(AiPolishResult),
     BgAiVisionDone {
+        project_id: String,
         step_id: String,
         result: AiStepVisionResult,
     },
-    BgAiInstallDone(String),
+    BgAiInstallDone {
+        preset: BuiltInModelPreset,
+        message: String,
+    },
     BgAiCancelled(String),
     BgError(String),
 }
@@ -171,16 +182,16 @@ pub fn run_app() -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let (init_w, init_h) = parse_cli_window_size().unwrap_or((1380.0, 860.0));
+    let (req_w, req_h) = parse_cli_window_size().unwrap_or((1380.0, 860.0));
     let window = WindowBuilder::new()
         .with_title("GuideSlide — Handleiding Studio")
         .with_window_icon(load_window_icon())
-        .with_inner_size(LogicalSize::new(init_w, init_h))
+        .with_inner_size(LogicalSize::new(req_w, req_h))
         .with_min_inner_size(LogicalSize::new(660.0, 480.0))
         .build(&event_loop)
         .map_err(|e| format!("Kon venster niet openen: {e}"))?;
 
-    center_window_on_monitor(&window, init_w, init_h);
+    let (init_w, init_h) = clamp_and_center_window(&window, req_w, req_h);
 
     let proto_shared = Arc::clone(&shared);
     let ipc_proxy = proxy.clone();
@@ -223,7 +234,12 @@ pub fn run_app() -> Result<(), String> {
                 ..
             } => {
                 if let Some(rec) = recorder.take() {
-                    rec.stop();
+                    let drained = rec.stop();
+                    if let Ok(mut st) = shared.lock() {
+                        for evt in drained {
+                            let _ = apply_recorder_event_locked(&mut st, evt);
+                        }
+                    }
                 }
                 if let Ok(mut st) = shared.lock() {
                     let dir = st.project_dir.clone();
@@ -282,77 +298,134 @@ pub fn run_app() -> Result<(), String> {
                 }
                 UserEvent::BgAiPolishDone(res) => {
                     let summary = format_polish_summary(&res);
-                    if let Ok(mut st) = shared.lock() {
-                        st.record_undo();
-                        apply_ai_polish(&mut st.project, res);
-                        let dir = st.project_dir.clone();
-                        let _ = st.project.save_to_dir(&dir);
-                    }
-                    push_snapshot(&shared, &webview, recorder.as_ref());
-                    push_js(
-                        &webview,
-                        "toast",
-                        json!({
-                            "kind": "success",
-                            "title": "Handleiding verbeterd!",
-                            "message": summary
-                        }),
-                    );
-                }
-                UserEvent::BgAiVisionDone { step_id, result } => {
-                    if let Ok(mut st) = shared.lock() {
-                        st.record_undo();
-                        if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
-                            s.title = result.title;
-                            s.description = result.description;
-                            if !result.tip.trim().is_empty() {
-                                s.tip = result.tip;
-                            }
-                            if let Some(lbl) = result.detected_label.filter(|l| !l.trim().is_empty()) {
-                                s.ui_info.name = lbl;
-                            }
-                            if let Some(rect) = result.detected_rect {
-                                s.ui_info.element_rect = Some(rect);
-                            }
+                    let applied = if let Ok(mut st) = shared.lock() {
+                        if res.project_id.is_empty() || st.project.id == res.project_id {
+                            st.record_undo();
+                            apply_ai_polish(&mut st.project, res);
+                            let dir = st.project_dir.clone();
+                            let _ = st.project.save_to_dir(&dir);
+                            true
+                        } else {
+                            false
                         }
-                        let dir = st.project_dir.clone();
-                        let _ = st.project.save_to_dir(&dir);
+                    } else {
+                        false
+                    };
+                    if applied {
+                        push_snapshot(&shared, &webview, recorder.as_ref());
+                        push_js(
+                            &webview,
+                            "toast",
+                            json!({
+                                "kind": "success",
+                                "title": "Handleiding verbeterd!",
+                                "message": summary,
+                                "clear_progress": true
+                            }),
+                        );
+                    } else {
+                        push_js(
+                            &webview,
+                            "toast",
+                            json!({
+                                "kind": "info",
+                                "title": "Schrijfhulp afgerond",
+                                "message": "Je was intussen overgestapt naar een andere handleiding; er is niets overschreven.",
+                                "clear_progress": true
+                            }),
+                        );
                     }
-                    push_snapshot(&shared, &webview, recorder.as_ref());
-                    push_js(
-                        &webview,
-                        "toast",
-                        json!({
-                            "kind": "success",
-                            "title": "Knoptekst herkend",
-                            "message": "Titel en uitleg zijn automatisch ingevuld op basis van het scherm."
-                        }),
-                    );
                 }
-                UserEvent::BgAiInstallDone(msg) => {
+                UserEvent::BgAiVisionDone {
+                    project_id,
+                    step_id,
+                    result,
+                } => {
+                    let applied = if let Ok(mut st) = shared.lock() {
+                        if st.project.id == project_id
+                            && st.project.steps.iter().any(|s| s.id == step_id)
+                        {
+                            st.record_undo();
+                            if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
+                                s.title = result.title;
+                                s.description = result.description;
+                                if !result.tip.trim().is_empty() {
+                                    s.tip = result.tip;
+                                }
+                                if let Some(lbl) =
+                                    result.detected_label.filter(|l| !l.trim().is_empty())
+                                {
+                                    s.ui_info.name = lbl;
+                                }
+                                if let Some(rect) = result.detected_rect {
+                                    s.ui_info.element_rect = Some(rect);
+                                }
+                            }
+                            let dir = st.project_dir.clone();
+                            let _ = st.project.save_to_dir(&dir);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if applied {
+                        push_snapshot(&shared, &webview, recorder.as_ref());
+                        push_js(
+                            &webview,
+                            "toast",
+                            json!({
+                                "kind": "success",
+                                "title": "Knoptekst herkend",
+                                "message": "Titel en uitleg zijn automatisch ingevuld op basis van het scherm.",
+                                "clear_progress": true
+                            }),
+                        );
+                    } else {
+                        push_js(
+                            &webview,
+                            "toast",
+                            json!({
+                                "kind": "info",
+                                "title": "Stap gewijzigd",
+                                "message": "De oorspronkelijke stap is intussen verwijderd of gewisseld.",
+                                "clear_progress": true
+                            }),
+                        );
+                    }
+                }
+                UserEvent::BgAiInstallDone { preset, message } => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.settings.ai.builtin_preset = preset;
+                        let _ = st.settings.save();
+                    }
                     push_snapshot(&shared, &webview, recorder.as_ref());
                     push_js(
                         &webview,
                         "ai_install_done",
-                        json!({ "message": msg }),
+                        json!({ "message": message }),
                     );
                 }
                 UserEvent::BgAiCancelled(msg) => {
+                    push_snapshot(&shared, &webview, recorder.as_ref());
                     push_js(
                         &webview,
                         "toast",
                         json!({
                             "kind": "info",
                             "title": "Geannuleerd",
-                            "message": msg
+                            "message": msg,
+                            "clear_progress": true
                         }),
                     );
                 }
                 UserEvent::BgError(err) => {
+                    push_snapshot(&shared, &webview, recorder.as_ref());
                     push_js(
                         &webview,
                         "error",
-                        json!({ "message": err }),
+                        json!({ "message": err, "clear_progress": true }),
                     );
                 }
             },
@@ -471,10 +544,11 @@ fn handle_protocol(
                     }
 
                     if is_thumb {
-                        let thumb = imageops::resize(&img, 240, 135, imageops::FilterType::Triangle);
-                        let rgb = image::DynamicImage::ImageRgba8(thumb).to_rgb8();
+                        let rgb = image::DynamicImage::ImageRgba8(img)
+                            .thumbnail(280, 200)
+                            .to_rgb8();
                         let mut out = Vec::new();
-                        let mut enc = JpegEncoder::new_with_quality(&mut out, 78);
+                        let mut enc = JpegEncoder::new_with_quality(&mut out, 80);
                         enc.encode_image(&rgb).ok()?;
                         (out, "image/jpeg")
                     } else {
@@ -545,9 +619,8 @@ fn handle_protocol(
             let decoded = url_decode_simple(dir_name);
             let bytes_opt = (|| -> Option<Vec<u8>> {
                 let cover_path = library::find_cover_image_path(&decoded)?;
-                let img = image::open(cover_path).ok()?.to_rgba8();
-                let thumb = imageops::resize(&img, 480, 270, imageops::FilterType::Triangle);
-                let rgb = image::DynamicImage::ImageRgba8(thumb).to_rgb8();
+                let img = image::open(cover_path).ok()?;
+                let rgb = img.thumbnail(560, 380).to_rgb8();
                 let mut out = Vec::new();
                 let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
                 enc.encode_image(&rgb).ok()?;
@@ -593,26 +666,14 @@ fn handle_ipc(
                     match target {
                         "library" => push_js(webview, "switch_view", json!({ "view": "library" })),
                         "document" => push_js(webview, "switch_view", json!({ "view": "editor", "mode": "document" })),
-                        "options" => push_js(webview, "switch_view", json!({ "view": "editor", "drawer": "options" })),
                         "ai-menu" => push_js(webview, "switch_view", json!({ "view": "editor", "popover": "ai" })),
                         "select" => push_js(webview, "switch_view", json!({ "view": "editor", "open_select": "inspKind" })),
                         "typing" => push_js(webview, "switch_view", json!({ "view": "editor", "step_index": 1 })),
                         "progress" => push_js(webview, "progress", json!({ "task": "ai_polish", "progress": 0.48, "text": "Stap 2 van 4 verbeteren…", "cancellable": true })),
                         "export" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "export" })),
-                        "export-toast" => {
-                            push_js(webview, "switch_view", json!({ "view": "editor", "modal": "export" }));
-                            push_js(
-                                webview,
-                                "toast",
-                                json!({
-                                    "kind": "success",
-                                    "title": "Huisstijl geïmporteerd",
-                                    "message": "Uit 'Sjabloon handleidingen.docx': Word-briefpapier (koptekst, voettekst & stijlen) gekoppeld, accentkleur en bedrijfslogo overgenomen."
-                                }),
-                            );
-                        }
-                        "settings" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings" })),
+                        "settings" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "branding" })),
                         "settings-ai" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "ai" })),
+                        "settings-rec" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "recording" })),
                         "dark" => push_js(webview, "force_theme", json!({ "dark": true })),
                         "recording" => {
                             enter_floating_bar_mode(window, pre_record_size, pre_record_maximized);
@@ -643,16 +704,12 @@ fn handle_ipc(
                     if let Ok((proj, dir)) = library::create_new_guide("Nieuwe opname", branding) {
                         st.project = proj;
                         st.project_dir = dir;
-                        st.raw_cache.clear();
-                        st.clear_history();
+                        st.clear_caches_and_history();
                     }
                 }
                 RecorderConfig {
                     project_dir: st.project_dir.clone(),
                     default_crop_mode: st.settings.default_crop_mode,
-                    default_zoom_level: st.settings.default_zoom_level,
-                    default_step_duration: st.settings.default_step_duration,
-                    auto_blur_passwords: st.settings.auto_blur_passwords,
                     capture_shortcuts: st.settings.capture_shortcuts,
                 }
             };
@@ -697,13 +754,18 @@ fn handle_ipc(
             }
         }
         "stop_recording" => {
-            if let Some(rec) = recorder.take() {
-                rec.stop();
-            }
+            let drained = if let Some(rec) = recorder.take() {
+                rec.stop()
+            } else {
+                Vec::new()
+            };
             exit_floating_bar_mode(window, *pre_record_size, *pre_record_maximized);
 
             let count = {
                 let Ok(mut st) = shared.lock() else { return };
+                for evt in drained {
+                    let _ = apply_recorder_event_locked(&mut st, evt);
+                }
                 let dir = st.project_dir.clone();
                 let _ = st.project.save_to_dir(&dir);
                 st.project.steps.len()
@@ -805,9 +867,6 @@ fn handle_ipc(
                     }
                     if let Some(v) = msg.payload["show_click_indicator"].as_bool() {
                         step.show_click_indicator = v;
-                    }
-                    if let Some(v) = msg.payload["show_element_highlight"].as_bool() {
-                        step.show_element_highlight = v;
                     }
                     if let Some(v) = msg.payload["mask_typed_text"].as_bool() {
                         step.mask_typed_text = v;
@@ -932,6 +991,7 @@ fn handle_ipc(
                 st.record_undo();
                 st.project.steps.clear();
                 st.raw_cache.clear();
+                st.encoded_shot_cache.clear();
                 let dir = st.project_dir.clone();
                 let _ = st.project.save_to_dir(&dir);
             }
@@ -983,8 +1043,7 @@ fn handle_ipc(
                     Ok((proj, dir)) => {
                         st.project = proj;
                         st.project_dir = dir;
-                        st.raw_cache.clear();
-                        st.clear_history();
+                        st.clear_caches_and_history();
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -1006,8 +1065,7 @@ fn handle_ipc(
                     if let Ok(mut st) = shared.lock() {
                         st.project = proj;
                         st.project_dir = dir;
-                        st.raw_cache.clear();
-                        st.clear_history();
+                        st.clear_caches_and_history();
                     }
                     push_snapshot(shared, webview, recorder.as_ref());
                     push_js(webview, "switch_view", json!({ "view": "editor" }));
@@ -1022,8 +1080,7 @@ fn handle_ipc(
                     if let Ok(mut st) = shared.lock() {
                         st.project = proj;
                         st.project_dir = dir;
-                        st.raw_cache.clear();
-                        st.clear_history();
+                        st.clear_caches_and_history();
                     }
                     push_snapshot(shared, webview, recorder.as_ref());
                     push_js(
@@ -1053,8 +1110,7 @@ fn handle_ipc(
                                 if let Ok((p, d)) = library::load_guide_by_dir_name(&next.dir_name) {
                                     st.project = p;
                                     st.project_dir = d;
-                                    st.raw_cache.clear();
-                                    st.clear_history();
+                                    st.clear_caches_and_history();
                                 }
                             } else {
                                 let branding = st.settings.branding.clone();
@@ -1063,8 +1119,7 @@ fn handle_ipc(
                                 {
                                     st.project = p;
                                     st.project_dir = d;
-                                    st.raw_cache.clear();
-                                    st.clear_history();
+                                    st.clear_caches_and_history();
                                 }
                             }
                         }
@@ -1087,8 +1142,7 @@ fn handle_ipc(
                     Ok(p) => {
                         st.project = p;
                         st.project_dir = demo_dir;
-                        st.raw_cache.clear();
-                        st.clear_history();
+                        st.clear_caches_and_history();
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -1108,8 +1162,8 @@ fn handle_ipc(
             }
         }
         "open_project_file" => {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("Guideslide Project", &["json"])
+            if let Some(p) = parented_dialog(window)
+                .add_filter("GuideSlide Handleiding", &["json"])
                 .pick_file()
             {
                 match Project::load_from_file(&p) {
@@ -1117,7 +1171,7 @@ fn handle_ipc(
                         if let Ok(mut st) = shared.lock() {
                             st.project = proj;
                             st.project_dir = dir;
-                            st.raw_cache.clear();
+                            st.clear_caches_and_history();
                         }
                         push_snapshot(shared, webview, recorder.as_ref());
                         push_js(webview, "switch_view", json!({ "view": "editor" }));
@@ -1141,27 +1195,99 @@ fn handle_ipc(
         }
         // --- AI Actions ---
         "smart_offline_polish" => {
-            let mut summary =
-                "Titels, inleiding en foto-controle zijn bijgewerkt. Met Ctrl+Z kun je dit ongedaan maken."
-                    .to_string();
-            if let Ok(mut st) = shared.lock() {
-                st.record_undo();
-                let dir = st.project_dir.clone();
-                let res = ai::smart_offline_polish(&st.project, &dir);
-                summary = format_polish_summary(&res);
-                apply_ai_polish(&mut st.project, res);
-                let _ = st.project.save_to_dir(&dir);
+            if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp is al bezig. Klik op Annuleren om eerst te stoppen." }),
+                );
+                return;
             }
-            push_snapshot(shared, webview, recorder.as_ref());
-            push_js(
-                webview,
-                "toast",
-                json!({
-                    "kind": "success",
-                    "title": "Teksten en foto's gecontroleerd",
-                    "message": summary
-                }),
-            );
+            let (proj, pdir) = {
+                let Ok(st) = shared.lock() else {
+                    AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                    return;
+                };
+                (st.project.clone(), st.project_dir.clone())
+            };
+            if proj.steps.is_empty() {
+                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                push_js(
+                    webview,
+                    "error",
+                    json!({ "message": "Voeg eerst een paar stappen toe voordat je de foto's laat controleren." }),
+                );
+                return;
+            }
+            ai::reset_cancel_flag();
+            let p = proxy.clone();
+            let _ = p.send_event(UserEvent::BgProgress {
+                task: "ai_polish".to_string(),
+                progress: 0.05,
+                text: "Foto's bekijken en controleren…".to_string(),
+            });
+            thread::spawn(move || {
+                let p_prog = p.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ai::smart_offline_polish_with_progress(&proj, &pdir, move |frac, text| {
+                        let _ = p_prog.send_event(UserEvent::BgProgress {
+                            task: "ai_polish".to_string(),
+                            progress: frac,
+                            text,
+                        });
+                    })
+                }));
+                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                match outcome {
+                    Ok(Ok(res)) => {
+                        let _ = p.send_event(UserEvent::BgAiPolishDone(res));
+                    }
+                    Ok(Err(e)) if e == ai::CANCELLED_ERR => {
+                        let _ = p.send_event(UserEvent::BgAiCancelled(
+                            "De controle is gestopt. Je originele teksten zijn ongewijzigd gebleven.".to_string(),
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        let _ = p.send_event(UserEvent::BgError(e));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError(
+                            "Er ging iets onverwachts mis tijdens het controleren van de foto's.".to_string(),
+                        ));
+                    }
+                }
+            });
+        }
+        "delete_builtin_ai" => {
+            if AI_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({ "kind": "info", "title": "Even geduld", "message": "Stop eerst de lopende schrijfhulp-taak voordat je een taalbestand verwijdert." }),
+                );
+                return;
+            }
+            let Some(preset) = msg.payload["preset"]
+                .as_str()
+                .and_then(|s| serde_json::from_value::<BuiltInModelPreset>(json!(s)).ok())
+            else {
+                return;
+            };
+            match ai::delete_builtin_ai(preset) {
+                Ok(()) => {
+                    push_snapshot(shared, webview, recorder.as_ref());
+                    push_js(
+                        webview,
+                        "toast",
+                        json!({
+                            "kind": "info",
+                            "title": "Taalbestand verwijderd",
+                            "message": format!("'{}' is verwijderd om schijfruimte vrij te maken.", preset.label())
+                        }),
+                    );
+                }
+                Err(e) => push_js(webview, "error", json!({ "message": e })),
+            }
         }
         "install_builtin_ai" => {
             if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
@@ -1182,11 +1308,7 @@ fn handle_ipc(
                         .unwrap_or(BuiltInModelPreset::Qwen15B)
                 });
 
-            if let Ok(mut st) = shared.lock() {
-                st.settings.ai.builtin_preset = preset;
-                let _ = st.settings.save();
-            }
-
+            ai::reset_cancel_flag();
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "ai_install".to_string(),
@@ -1207,9 +1329,10 @@ fn handle_ipc(
                 AI_TASK_RUNNING.store(false, Ordering::SeqCst);
                 match outcome {
                     Ok(Ok(())) => {
-                        let _ = p.send_event(UserEvent::BgAiInstallDone(
-                            "De schrijfhulp is klaar voor gebruik!".to_string(),
-                        ));
+                        let _ = p.send_event(UserEvent::BgAiInstallDone {
+                            preset,
+                            message: "De schrijfhulp is klaar voor gebruik!".to_string(),
+                        });
                     }
                     Ok(Err(e)) if e == ai::CANCELLED_ERR => {
                         let _ = p.send_event(UserEvent::BgAiCancelled(
@@ -1256,6 +1379,7 @@ fn handle_ipc(
                 );
                 return;
             }
+            ai::reset_cancel_flag();
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "ai_polish".to_string(),
@@ -1288,7 +1412,7 @@ fn handle_ipc(
                     }
                     Err(_) => {
                         let _ = p.send_event(UserEvent::BgError(
-                            "De schrijfhulp liep onverwacht vast. Probeer 'Teksten direct netjes maken' of start de app opnieuw.".to_string(),
+                            "De schrijfhulp liep onverwacht vast. Probeer 'Foto's controleren & snel netjes maken' of kies een snellere schrijfhulp.".to_string(),
                         ));
                     }
                 }
@@ -1296,12 +1420,12 @@ fn handle_ipc(
         }
         "vision_step" => {
             let Some(step_id) = msg.payload["id"].as_str() else { return };
-            let (step, pdir) = {
+            let (project_id, step, pdir) = {
                 let Ok(st) = shared.lock() else { return };
                 let Some(s) = st.project.steps.iter().find(|s| s.id == step_id).cloned() else {
                     return;
                 };
-                (s, st.project_dir.clone())
+                (st.project.id.clone(), s, st.project_dir.clone())
             };
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
@@ -1310,40 +1434,49 @@ fn handle_ipc(
                 text: "Tekst op de knop wordt herkend…".to_string(),
             });
             let sid = step.id.clone();
-            thread::spawn(move || match ai::analyze_step_vision(&step, &pdir) {
-                Ok(result) => {
-                    let _ = p.send_event(UserEvent::BgAiVisionDone {
-                        step_id: sid,
-                        result,
-                    });
-                }
-                Err(e) => {
-                    let _ = p.send_event(UserEvent::BgError(e));
+            thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ai::analyze_step_vision(&step, &pdir)
+                }));
+                match outcome {
+                    Ok(Ok(result)) => {
+                        let _ = p.send_event(UserEvent::BgAiVisionDone {
+                            project_id,
+                            step_id: sid,
+                            result,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let _ = p.send_event(UserEvent::BgError(e));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError(
+                            "Kon de tekst op deze afbeelding niet uitlezen.".to_string(),
+                        ));
+                    }
                 }
             });
         }
         "import_brand" => {
             let target = msg.payload["target"].as_str().unwrap_or("all");
             let dialog = match target {
-                "word" => rfd::FileDialog::new()
+                "word" => parented_dialog(window)
                     .set_title("Kies een Word-sjabloon (.dotx, .dotm, .docx)")
                     .add_filter(
                         "Word-sjabloon of document (.dotx, .dotm, .docx, .docm)",
                         &["dotx", "dotm", "docx", "docm"],
                     ),
-                "pptx" => rfd::FileDialog::new()
+                "pptx" => parented_dialog(window)
                     .set_title("Kies een PowerPoint-sjabloon (.potx, .potm, .pptx)")
                     .add_filter(
                         "PowerPoint-sjabloon of presentatie (.potx, .potm, .pptx, .pptm)",
                         &["potx", "potm", "pptx", "pptm"],
                     ),
-                "general" => rfd::FileDialog::new()
-                    .set_title("Kies een logo, PDF of Office-thema (.png, .jpg, .pdf, .thmx)")
-                    .add_filter(
-                        "Logo, PDF of Office-thema (.png, .jpg, .pdf, .thmx)",
-                        &["png", "jpg", "jpeg", "pdf", "thmx"],
-                    ),
-                _ => rfd::FileDialog::new()
+                "logo" | "general" => parented_dialog(window)
+                    .set_title("Kies een bedrijfslogo (.png, .jpg) of thema (.thmx, .pdf)")
+                    .add_filter("Bedrijfslogo (.png, .jpg)", &["png", "jpg", "jpeg"])
+                    .add_filter("Office-thema of PDF (.thmx, .pdf)", &["thmx", "pdf"]),
+                _ => parented_dialog(window)
                     .set_title("Kies een huisstijl of sjabloon")
                     .add_filter(
                         "Alle huisstijlen & sjablonen (.dotx, .potx, .docx, .pptx, .thmx, .pdf, logo)",
@@ -1351,10 +1484,7 @@ fn handle_ipc(
                             "dotx", "dotm", "docx", "docm", "potx", "potm", "pptx", "pptm", "thmx",
                             "pdf", "png", "jpg", "jpeg",
                         ],
-                    )
-                    .add_filter("Word-sjabloon (.dotx, .dotm, .docx)", &["dotx", "dotm", "docx", "docm"])
-                    .add_filter("PowerPoint-sjabloon (.potx, .potm, .pptx)", &["potx", "potm", "pptx", "pptm"])
-                    .add_filter("Office-thema, PDF of logo (.thmx, .pdf, .png, .jpg)", &["thmx", "pdf", "png", "jpg", "jpeg"]),
+                    ),
             };
             let Some(path) = dialog.pick_file() else {
                 return;
@@ -1380,7 +1510,7 @@ fn handle_ipc(
                         "toast",
                         json!({
                             "kind": "success",
-                            "title": "Huisstijl geïmporteerd!",
+                            "title": "Huisstijl bijgewerkt",
                             "message": info.summary
                         }),
                     );
@@ -1408,13 +1538,13 @@ fn handle_ipc(
                     "PowerPoint-sjabloon verwijderd",
                     "PowerPoint-exports gebruiken nu weer het standaard thema.",
                 ),
-                "general" => (
-                    "Logo & thema verwijderd",
-                    "PDF-, video- en webexports gebruiken weer de standaard opmaak.",
+                "logo" | "general" => (
+                    "Bedrijfslogo verwijderd",
+                    "Je voorblad en exports gebruiken nu geen logo meer.",
                 ),
                 _ => (
-                    "Huisstijl verwijderd",
-                    "Alle ingestelde sjablonen en logo's zijn verwijderd.",
+                    "Huisstijl hersteld",
+                    "Alle sjablonen, het logo en de accentkleur staan weer op standaard.",
                 ),
             };
             push_snapshot(shared, webview, recorder.as_ref());
@@ -1428,23 +1558,20 @@ fn handle_ipc(
                 }),
             );
         }
+        // --- Exports ---
         "export_docx" => {
-            let (mut proj, pdir, jq) = {
+            let (mut proj, pdir) = {
                 let Ok(st) = shared.lock() else { return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
-                let q = msg.payload["image_quality"]
-                    .as_u64()
-                    .map(|v| v as u8)
-                    .unwrap_or(st.settings.export_image_quality);
-                (pr, st.project_dir.clone(), q)
+                (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
                 push_js(webview, "error", json!({ "message": "Geen stappen om te exporteren." }));
                 return;
             }
             let def_name = format!("{}.docx", library::slugify(&proj.title));
-            let Some(path) = rfd::FileDialog::new()
+            let Some(path) = parented_dialog(window)
                 .add_filter("Word Document", &["docx"])
                 .set_file_name(&def_name)
                 .save_file()
@@ -1463,36 +1590,39 @@ fn handle_ipc(
                 },
             });
             proj.updated_at = chrono::Local::now();
-            thread::spawn(move || match docx::export_docx(&proj, &pdir, &path, jq) {
-                Ok(()) => {
-                    let _ = p.send_event(UserEvent::BgExportDone {
-                        label: "Word document (.docx)".to_string(),
-                        path,
-                    });
-                }
-                Err(e) => {
-                    let _ = p.send_event(UserEvent::BgError(format!("Word export mislukt: {e}")));
+            thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    docx::export_docx(&proj, &pdir, &path, 92)
+                }));
+                match outcome {
+                    Ok(Ok(())) => {
+                        let _ = p.send_event(UserEvent::BgExportDone {
+                            label: "Word document (.docx)".to_string(),
+                            path,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let _ = p.send_event(UserEvent::BgError(format!("Word export mislukt: {e}")));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError("Word export liep onverwacht vast.".to_string()));
+                    }
                 }
             });
         }
-        // --- Exports ---
         "export_pdf" => {
-            let (mut proj, pdir, jq) = {
+            let (mut proj, pdir) = {
                 let Ok(st) = shared.lock() else { return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
-                let q = msg.payload["image_quality"]
-                    .as_u64()
-                    .map(|v| v as u8)
-                    .unwrap_or(st.settings.export_image_quality);
-                (pr, st.project_dir.clone(), q)
+                (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
                 push_js(webview, "error", json!({ "message": "Geen stappen om te exporteren." }));
                 return;
             }
             let def_name = format!("{}.pdf", library::slugify(&proj.title));
-            let Some(path) = rfd::FileDialog::new()
+            let Some(path) = parented_dialog(window)
                 .add_filter("PDF Handleiding", &["pdf"])
                 .set_file_name(&def_name)
                 .save_file()
@@ -1506,15 +1636,23 @@ fn handle_ipc(
                 text: "PDF handleiding opbouwen...".to_string(),
             });
             proj.updated_at = chrono::Local::now();
-            thread::spawn(move || match pdf::export_pdf(&proj, &pdir, &path, jq) {
-                Ok(()) => {
-                    let _ = p.send_event(UserEvent::BgExportDone {
-                        label: "PDF handleiding".to_string(),
-                        path,
-                    });
-                }
-                Err(e) => {
-                    let _ = p.send_event(UserEvent::BgError(format!("PDF export mislukt: {e}")));
+            thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pdf::export_pdf(&proj, &pdir, &path, 92)
+                }));
+                match outcome {
+                    Ok(Ok(())) => {
+                        let _ = p.send_event(UserEvent::BgExportDone {
+                            label: "PDF handleiding".to_string(),
+                            path,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let _ = p.send_event(UserEvent::BgError(format!("PDF export mislukt: {e}")));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError("PDF export liep onverwacht vast.".to_string()));
+                    }
                 }
             });
         }
@@ -1530,7 +1668,7 @@ fn handle_ipc(
                 return;
             }
             let def_name = format!("{}.pptx", library::slugify(&proj.title));
-            let Some(path) = rfd::FileDialog::new()
+            let Some(path) = parented_dialog(window)
                 .add_filter("PowerPoint Presentatie", &["pptx"])
                 .set_file_name(&def_name)
                 .save_file()
@@ -1543,37 +1681,50 @@ fn handle_ipc(
                 progress: 0.35,
                 text: "Bewerkbare PowerPoint (.pptx) genereren...".to_string(),
             });
-            thread::spawn(move || match pptx::export_pptx(&proj, &pdir, &path) {
-                Ok(()) => {
-                    let _ = p.send_event(UserEvent::BgExportDone {
-                        label: "PowerPoint presentatie".to_string(),
-                        path,
-                    });
-                }
-                Err(e) => {
-                    let _ = p.send_event(UserEvent::BgError(format!("PowerPoint export mislukt: {e}")));
+            thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pptx::export_pptx(&proj, &pdir, &path)
+                }));
+                match outcome {
+                    Ok(Ok(())) => {
+                        let _ = p.send_event(UserEvent::BgExportDone {
+                            label: "PowerPoint presentatie".to_string(),
+                            path,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let _ = p.send_event(UserEvent::BgError(format!("PowerPoint export mislukt: {e}")));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError("PowerPoint export liep onverwacht vast.".to_string()));
+                    }
                 }
             });
         }
         "export_mp4" => {
-            let (proj, pdir, quality) = {
+            let (proj, pdir, quality, pace) = {
                 let Ok(mut st) = shared.lock() else { return };
                 let q = msg.payload["quality"]
                     .as_str()
                     .and_then(|s| serde_json::from_value::<Mp4Quality>(json!(s)).ok())
                     .unwrap_or(st.settings.mp4_quality);
+                let pace = msg.payload["video_pace"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_value::<VideoPace>(json!(s)).ok())
+                    .unwrap_or(st.settings.video_pace);
                 st.settings.mp4_quality = q;
+                st.settings.video_pace = pace;
                 let _ = st.settings.save();
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
-                (pr, st.project_dir.clone(), q)
+                (pr, st.project_dir.clone(), q, pace)
             };
             if proj.steps.is_empty() {
                 push_js(webview, "error", json!({ "message": "Geen stappen om te exporteren." }));
                 return;
             }
             let def_name = format!("{}.mp4", library::slugify(&proj.title));
-            let Some(path) = rfd::FileDialog::new()
+            let Some(path) = parented_dialog(window)
                 .add_filter("MP4 Video", &["mp4"])
                 .set_file_name(&def_name)
                 .save_file()
@@ -1583,42 +1734,51 @@ fn handle_ipc(
             let p = proxy.clone();
             thread::spawn(move || {
                 let p_prog = p.clone();
-                match mp4::export_mp4(&proj, &pdir, &path, quality, move |frac, text| {
-                    let _ = p_prog.send_event(UserEvent::BgProgress {
-                        task: "export".to_string(),
-                        progress: frac,
-                        text,
-                    });
-                }) {
-                    Ok(()) => {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    mp4::export_mp4(
+                        &proj,
+                        &pdir,
+                        &path,
+                        quality,
+                        Some(pace.seconds_per_step()),
+                        move |frac, text| {
+                            let _ = p_prog.send_event(UserEvent::BgProgress {
+                                task: "export".to_string(),
+                                progress: frac,
+                                text,
+                            });
+                        },
+                    )
+                }));
+                match outcome {
+                    Ok(Ok(())) => {
                         let _ = p.send_event(UserEvent::BgExportDone {
                             label: "MP4 Video".to_string(),
                             path,
                         });
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         let _ = p.send_event(UserEvent::BgError(format!("MP4 export mislukt: {e}")));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError("MP4 export liep onverwacht vast.".to_string()));
                     }
                 }
             });
         }
         "export_html" => {
-            let (proj, pdir, jq) = {
+            let (proj, pdir) = {
                 let Ok(st) = shared.lock() else { return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
-                let q = msg.payload["image_quality"]
-                    .as_u64()
-                    .map(|v| v as u8)
-                    .unwrap_or(st.settings.export_image_quality);
-                (pr, st.project_dir.clone(), q)
+                (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
                 push_js(webview, "error", json!({ "message": "Geen stappen om te exporteren." }));
                 return;
             }
             let def_name = format!("{}_interactief.html", library::slugify(&proj.title));
-            let Some(path) = rfd::FileDialog::new()
+            let Some(path) = parented_dialog(window)
                 .add_filter("Interactieve HTML Handleiding", &["html"])
                 .set_file_name(&def_name)
                 .save_file()
@@ -1629,17 +1789,25 @@ fn handle_ipc(
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "export".to_string(),
                 progress: 0.4,
-                text: "Interactieve Click-Through HTML genereren...".to_string(),
+                text: "Interactieve webpagina (.html) genereren...".to_string(),
             });
-            thread::spawn(move || match html::export_interactive_html(&proj, &pdir, &path, jq) {
-                Ok(()) => {
-                    let _ = p.send_event(UserEvent::BgExportDone {
-                        label: "Interactieve Click-Through HTML".to_string(),
-                        path,
-                    });
-                }
-                Err(e) => {
-                    let _ = p.send_event(UserEvent::BgError(format!("HTML export mislukt: {e}")));
+            thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    html::export_interactive_html(&proj, &pdir, &path, 92)
+                }));
+                match outcome {
+                    Ok(Ok(())) => {
+                        let _ = p.send_event(UserEvent::BgExportDone {
+                            label: "Webpagina (.html)".to_string(),
+                            path,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let _ = p.send_event(UserEvent::BgError(format!("HTML export mislukt: {e}")));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError("HTML export liep onverwacht vast.".to_string()));
+                    }
                 }
             });
         }
@@ -1652,97 +1820,123 @@ fn handle_ipc(
     }
 }
 
+fn parented_dialog(window: &Window) -> rfd::FileDialog {
+    rfd::FileDialog::new().set_parent(window)
+}
+
+fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Result<Option<String>, String> {
+    let mut last_label = None;
+    match evt {
+        RecorderEvent::NewStep(step) => {
+            last_label = Some(step.title.clone());
+            st.project.steps.push(step);
+            let dir = st.project_dir.clone();
+            let _ = st.project.save_to_dir(&dir);
+        }
+        RecorderEvent::UpgradeLastToDoubleClick {
+            step_id,
+            title,
+            description,
+        } => {
+            if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
+                s.kind = StepKind::DoubleClick;
+                s.title = title.clone();
+                s.description = description;
+                last_label = Some(title);
+                let dir = st.project_dir.clone();
+                let _ = st.project.save_to_dir(&dir);
+            }
+        }
+        RecorderEvent::UpgradeLastToTypedText {
+            step_id,
+            typed_text,
+            mask_typed,
+            title,
+            description,
+            screenshot_file,
+            image_width,
+            image_height,
+            ui_info,
+            click_pos,
+        } => {
+            let pdir = st.project_dir.clone();
+            let mut invalidated_old_shot = None;
+            if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
+                s.kind = StepKind::TypeText;
+                s.typed_text = typed_text;
+                s.mask_typed_text = mask_typed;
+                s.title = title.clone();
+                s.description = description;
+                s.ui_info = ui_info;
+                if let Some(cp) = click_pos {
+                    s.click_pos = Some(cp);
+                }
+                // Hide click bullseye on typing steps so nothing covers the typed text
+                s.show_click_indicator = false;
+
+                // Replace the pre-typing empty-field screenshot with the fresh pre-Enter/post-typing shot
+                if let Some(new_rel) = screenshot_file {
+                    if let Some(old_rel) = s.screenshot_file.as_ref() {
+                        if old_rel != &new_rel {
+                            let old_abs = pdir.join(old_rel);
+                            let _ = std::fs::remove_file(&old_abs);
+                            invalidated_old_shot = Some(old_abs);
+                        }
+                    }
+                    s.screenshot_file = Some(new_rel);
+                    if let Some(iw) = image_width {
+                        s.image_width = iw;
+                    }
+                    if let Some(ih) = image_height {
+                        s.image_height = ih;
+                    }
+                }
+
+                // Always auto-blur password fields for privacy safety
+                if mask_typed {
+                    if let Some(er) = s.ui_info.element_rect {
+                        if !s.blur_rects.contains(&er) {
+                            s.blur_rects.push(er);
+                        }
+                    }
+                }
+                last_label = Some(title);
+            }
+            if let Some(old_abs) = invalidated_old_shot {
+                st.raw_cache.remove(&old_abs);
+                st.encoded_shot_cache.clear();
+            }
+            let dir = st.project_dir.clone();
+            let _ = st.project.save_to_dir(&dir);
+        }
+        RecorderEvent::StatusMessage(m) => {
+            return Err(m);
+        }
+    }
+    Ok(last_label)
+}
+
 fn handle_recorder_event(
     evt: RecorderEvent,
     shared: &Arc<Mutex<SharedState>>,
     webview: &wry::WebView,
     recorder: Option<&RecorderSession>,
 ) {
-    let mut last_label = None;
-    if let Ok(mut st) = shared.lock() {
-        match evt {
-            RecorderEvent::NewStep(step) => {
-                last_label = Some(step.title.clone());
-                st.project.steps.push(step);
-                let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
-            }
-            RecorderEvent::UpgradeLastToDoubleClick {
-                step_id,
-                title,
-                description,
-            } => {
-                if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
-                    s.kind = StepKind::DoubleClick;
-                    s.title = title.clone();
-                    s.description = description;
-                    last_label = Some(title);
-                }
-            }
-            RecorderEvent::UpgradeLastToTypedText {
-                step_id,
-                typed_text,
-                mask_typed,
-                title,
-                description,
-                screenshot_file,
-                image_width,
-                image_height,
-                ui_info,
-                click_pos,
-            } => {
-                let auto_blur = st.settings.auto_blur_passwords;
-                let pdir = st.project_dir.clone();
-                if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
-                    s.kind = StepKind::TypeText;
-                    s.typed_text = typed_text;
-                    s.mask_typed_text = mask_typed;
-                    s.title = title.clone();
-                    s.description = description;
-                    s.ui_info = ui_info;
-                    if let Some(cp) = click_pos {
-                        s.click_pos = Some(cp);
-                    }
-                    // Hide click bullseye & highlight box on typing steps so nothing covers the typed text
-                    s.show_click_indicator = false;
-                    s.show_element_highlight = false;
-
-                    // Replace the pre-typing empty-field screenshot with the fresh pre-Enter/post-typing shot
-                    if let Some(new_rel) = screenshot_file {
-                        if let Some(old_rel) = s.screenshot_file.as_ref() {
-                            if old_rel != &new_rel {
-                                let _ = std::fs::remove_file(pdir.join(old_rel));
-                            }
-                        }
-                        s.screenshot_file = Some(new_rel);
-                        if let Some(iw) = image_width {
-                            s.image_width = iw;
-                        }
-                        if let Some(ih) = image_height {
-                            s.image_height = ih;
-                        }
-                    }
-
-                    if mask_typed && auto_blur {
-                        if let Some(er) = s.ui_info.element_rect {
-                            if !s.blur_rects.contains(&er) {
-                                s.blur_rects.push(er);
-                            }
-                        }
-                    }
-                    last_label = Some(title);
-                }
-            }
-            RecorderEvent::StatusMessage(m) => {
-                drop(st);
-                push_js(webview, "error", json!({ "message": m }));
-                return;
+    let outcome = if let Ok(mut st) = shared.lock() {
+        apply_recorder_event_locked(&mut st, evt)
+    } else {
+        Ok(None)
+    };
+    match outcome {
+        Ok(last_label) => {
+            push_snapshot(shared, webview, recorder);
+            if let Some(lbl) = last_label {
+                push_js(webview, "recorded_step", json!({ "label": lbl }));
             }
         }
-    }
-    push_snapshot(shared, webview, recorder);
-    if let Some(lbl) = last_label {
-        push_js(webview, "recorded_step", json!({ "label": lbl }));
+        Err(m) => {
+            push_js(webview, "error", json!({ "message": m }));
+        }
     }
 }
 
@@ -1829,7 +2023,12 @@ fn apply_ai_polish(project: &mut Project, res: AiPolishResult) {
         project.introduction = intro;
     }
     for ps in res.steps {
-        if let Some(step) = project.steps.get_mut(ps.index) {
+        let target = if !ps.step_id.is_empty() {
+            project.steps.iter_mut().find(|s| s.id == ps.step_id)
+        } else {
+            project.steps.get_mut(ps.index)
+        };
+        if let Some(step) = target {
             if !ps.title.trim().is_empty() {
                 step.title = ps.title;
             }
@@ -1868,6 +2067,14 @@ fn format_polish_summary(res: &AiPolishResult) -> String {
             "1 aandachtspunt gevonden".to_string()
         } else {
             format!("{} aandachtspunten gevonden", res.warnings_found)
+        };
+        parts.push(lbl);
+    }
+    if res.timed_out_steps > 0 {
+        let lbl = if res.timed_out_steps == 1 {
+            "1 stap snel aangevuld".to_string()
+        } else {
+            format!("{} stappen snel aangevuld", res.timed_out_steps)
         };
         parts.push(lbl);
     }
@@ -1998,6 +2205,24 @@ fn exit_floating_bar_mode(
     if pre_record_maximized {
         window.set_maximized(true);
     }
+}
+
+fn clamp_and_center_window(window: &Window, req_w: f64, req_h: f64) -> (f64, f64) {
+    let (w, h) = if let Some(mon) = window.current_monitor().or_else(|| window.primary_monitor()) {
+        let scale = mon.scale_factor().max(0.5);
+        let mon_w = mon.size().width as f64 / scale;
+        let mon_h = mon.size().height as f64 / scale;
+        let cw = req_w.min((mon_w * 0.90).max(660.0));
+        let ch = req_h.min((mon_h * 0.88).max(480.0));
+        if (cw - req_w).abs() > 1.0 || (ch - req_h).abs() > 1.0 {
+            window.set_inner_size(LogicalSize::new(cw, ch));
+        }
+        (cw, ch)
+    } else {
+        (req_w, req_h)
+    };
+    center_window_on_monitor(window, w, h);
+    (w, h)
 }
 
 fn center_window_on_monitor(window: &Window, w: f64, h: f64) {

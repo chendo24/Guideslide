@@ -257,7 +257,8 @@ pub fn export_pdf(
                 c.restore_state();
             }
 
-            // Company & Date pill text
+            // Company & Date pill text (leave room for logo if present)
+            let header_text_w = PAGE_W - MARGIN * 2.0 - if logo_data.is_some() { 144.0 } else { 0.0 };
             let date_str = project.updated_at.format("%d-%m-%Y").to_string();
             let top_meta = format!(
                 "HANDLEIDING  •  {}  •  {} STAPPEN  •  {}",
@@ -265,15 +266,28 @@ pub fn export_pdf(
                 project.steps.len(),
                 date_str
             );
-            draw_pdf_text(&mut c, b"F2", 8.5, MARGIN, PAGE_H - 34.0, (0.58, 0.64, 0.72), &top_meta);
+            let max_meta_chars = ((header_text_w / (8.5 * 0.56)).floor() as usize).max(24);
+            draw_pdf_text(
+                &mut c,
+                b"F2",
+                8.5,
+                MARGIN,
+                PAGE_H - 34.0,
+                (0.58, 0.64, 0.72),
+                &truncate_pdf(&top_meta, max_meta_chars),
+            );
 
-            // Title (wrapped if long)
-            let title_lines = wrap_pdf_lines(&project.title, 20.0, PAGE_W - MARGIN * 2.0, true);
+            // Title (wrapped if long, ellipsized if >2 lines)
+            let title_lines = take_wrapped_with_ellipsis(
+                wrap_pdf_lines(&project.title, 20.0, header_text_w, true),
+                2,
+            );
             let mut ty = PAGE_H - 64.0;
-            for line in title_lines.iter().take(2) {
+            for line in &title_lines {
                 draw_pdf_text(&mut c, b"F2", 20.0, MARGIN, ty, (1.0, 1.0, 1.0), line);
                 ty -= 24.0;
             }
+            let max_sub_chars = ((header_text_w / (11.0 * 0.51)).floor() as usize).max(24);
             draw_pdf_text(
                 &mut c,
                 b"F1",
@@ -281,18 +295,21 @@ pub fn export_pdf(
                 MARGIN,
                 banner_y + 18.0,
                 (0.80, 0.84, 0.88),
-                &project.subtitle,
+                &truncate_pdf(project.subtitle.trim(), max_sub_chars),
             );
 
             cursor_y = banner_y - 22.0;
 
             // Introduction box
             if !project.introduction.trim().is_empty() {
-                let intro_lines = wrap_pdf_lines(
-                    project.introduction.trim(),
-                    10.0,
-                    PAGE_W - MARGIN * 2.0 - 24.0,
-                    false,
+                let intro_lines = take_wrapped_with_ellipsis(
+                    wrap_pdf_lines(
+                        project.introduction.trim(),
+                        10.0,
+                        PAGE_W - MARGIN * 2.0 - 24.0,
+                        false,
+                    ),
+                    4,
                 );
                 let box_h = (intro_lines.len() as f32 * 14.0 + 22.0).min(86.0);
                 let box_y = cursor_y - box_h;
@@ -305,7 +322,7 @@ pub fn export_pdf(
                 c.fill_nonzero();
 
                 let mut iy = cursor_y - 18.0;
-                for line in intro_lines.iter().take(4) {
+                for line in &intro_lines {
                     draw_pdf_text(&mut c, b"F1", 10.0, MARGIN + 14.0, iy, (0.20, 0.25, 0.33), line);
                     iy -= 14.0;
                 }
@@ -353,7 +370,7 @@ pub fn export_pdf(
                 &format!("STAP {}", step.step_num),
             );
 
-            // Step title
+            // Step title (constrained so it never collides with right-aligned action/app tag)
             draw_pdf_text(
                 &mut c,
                 b"F2",
@@ -361,7 +378,7 @@ pub fn export_pdf(
                 badge_x + 60.0,
                 badge_y + 5.5,
                 (0.06, 0.09, 0.16),
-                &truncate_pdf(&step.title, 62),
+                &truncate_pdf(&step.title, 38),
             );
 
             // Action + App tag right-aligned
@@ -374,16 +391,19 @@ pub fn export_pdf(
                 &mut c,
                 b"F1",
                 8.5,
-                MARGIN + content_w - 145.0,
+                MARGIN + content_w - 148.0,
                 badge_y + 6.5,
                 (0.42, 0.48, 0.56),
-                &truncate_pdf(&tag, 28),
+                &truncate_pdf(&tag, 26),
             );
 
-            // Description lines
-            let desc_lines = wrap_pdf_lines(&step.description, 10.0, content_w - 24.0, false);
+            // Description lines (max 3 lines with ellipsis if clipped)
+            let desc_lines = take_wrapped_with_ellipsis(
+                wrap_pdf_lines(&step.description, 10.0, content_w - 24.0, false),
+                3,
+            );
             let mut y_after_text = badge_y - 14.0;
-            for line in desc_lines.iter().take(3) {
+            for line in &desc_lines {
                 draw_pdf_text(&mut c, b"F1", 10.0, MARGIN + 12.0, y_after_text, (0.20, 0.25, 0.33), line);
                 y_after_text -= 13.5;
             }
@@ -503,6 +523,18 @@ fn wrap_pdf_lines(text: &str, font_size: f32, max_width_pt: f32, bold: bool) -> 
         lines.push(String::new());
     }
     lines
+}
+
+fn take_wrapped_with_ellipsis(lines: Vec<String>, max_lines: usize) -> Vec<String> {
+    if lines.len() <= max_lines || max_lines == 0 {
+        return lines;
+    }
+    let mut out: Vec<String> = lines.into_iter().take(max_lines).collect();
+    if let Some(last) = out.last_mut() {
+        let trimmed = last.trim_end_matches(|c: char| c.is_whitespace() || c == '…' || c == '.');
+        *last = format!("{trimmed}…");
+    }
+    out
 }
 
 fn truncate_pdf(s: &str, max_chars: usize) -> String {

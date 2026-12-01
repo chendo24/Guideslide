@@ -118,6 +118,7 @@ pub fn clear_brand_target(branding: &mut BrandingConfig, target: &str) {
             branding.pptx_source_name = None;
             branding.template_source_name = None;
             branding.font_name = "Segoe UI".to_string();
+            branding.accent_color = BrandingConfig::default().accent_color;
         }
     }
 
@@ -186,7 +187,13 @@ fn import_from_docx(
     }
 
     // 2. Extract company logo ONLY from Word headers/footers (never random screenshots from document body!)
-    if branding.logo_path.is_none() {
+    // Allow updating if no custom user logo is set OR if existing logo was auto-extracted from a prior template.
+    let can_replace_logo = branding.logo_path.is_none()
+        || branding
+            .logo_source_name
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Logo uit "));
+    if can_replace_logo {
         if let Some(logo_bytes) = extract_header_or_master_logo(&mut archive, true) {
             if let Ok(img) = image::load_from_memory(&logo_bytes) {
                 let logo_dest = assets_dir.join("logo.png");
@@ -266,7 +273,12 @@ fn import_from_pptx(
         }
     }
 
-    if branding.logo_path.is_none() {
+    let can_replace_logo = branding.logo_path.is_none()
+        || branding
+            .logo_source_name
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Logo uit "));
+    if can_replace_logo {
         if let Some(logo_bytes) = extract_header_or_master_logo(&mut archive, false) {
             if let Ok(img) = image::load_from_memory(&logo_bytes) {
                 let logo_dest = assets_dir.join("logo.png");
@@ -342,7 +354,6 @@ fn import_from_thmx(
     if let Some(ref f) = found_font {
         branding.font_name = f.clone();
     }
-    branding.logo_source_name = Some(source_name.to_string());
     branding.template_source_name = Some(source_name.to_string());
 
     let mut parts = Vec::new();
@@ -395,7 +406,9 @@ fn import_from_pdf(
     if let Some(c) = found_color {
         branding.accent_color = c;
     }
-    branding.logo_source_name = Some(source_name.to_string());
+    if found_logo {
+        branding.logo_source_name = Some(format!("Logo uit {source_name}"));
+    }
     branding.template_source_name = Some(source_name.to_string());
 
     let mut parts = Vec::new();

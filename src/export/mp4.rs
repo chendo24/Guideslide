@@ -13,17 +13,18 @@ pub fn export_mp4(
     project_dir: &Path,
     output_path: &Path,
     quality: Mp4Quality,
+    pace_secs: Option<f32>,
     mut on_progress: impl FnMut(f32, String),
 ) -> Result<(), String> {
     #[cfg(not(windows))]
     {
-        let _ = (project, project_dir, output_path, quality, &mut on_progress);
+        let _ = (project, project_dir, output_path, quality, pace_secs, &mut on_progress);
         return Err("MP4 export via Media Foundation wordt alleen op Windows ondersteund.".to_string());
     }
 
     #[cfg(windows)]
     {
-        export_mp4_windows(project, project_dir, output_path, quality, &mut on_progress)
+        export_mp4_windows(project, project_dir, output_path, quality, pace_secs, &mut on_progress)
     }
 }
 
@@ -33,6 +34,7 @@ fn export_mp4_windows(
     project_dir: &Path,
     output_path: &Path,
     quality: Mp4Quality,
+    pace_secs: Option<f32>,
     on_progress: &mut impl FnMut(f32, String),
 ) -> Result<(), String> {
     use windows::core::HSTRING;
@@ -65,7 +67,10 @@ fn export_mp4_windows(
     let step_frame_counts: Vec<usize> = project
         .steps
         .iter()
-        .map(|s| ((s.duration_secs.clamp(1.5, 15.0)) * fps as f32).round() as usize)
+        .map(|s| {
+            let secs = pace_secs.unwrap_or(s.duration_secs).clamp(1.5, 15.0);
+            (secs * fps as f32).round() as usize
+        })
         .collect();
     let total_frames = intro_frames + step_frame_counts.iter().sum::<usize>() + outro_frames;
 
@@ -324,6 +329,25 @@ fn render_intro_card(
         Rgba([255, 255, 255, 255]),
     );
 
+    // Optional imported company logo top-right on intro card
+    if let Some(ref lp) = project.branding.logo_path {
+        if let Ok(dyn_logo) = image::open(lp) {
+            let rgba = dyn_logo.to_rgba8();
+            let max_w = 240.0 * sc;
+            let max_h = 84.0 * sc;
+            let aspect = rgba.width() as f32 / rgba.height().max(1) as f32;
+            let (dw, dh) = if max_h * aspect <= max_w {
+                ((max_h * aspect).round() as u32, max_h.round() as u32)
+            } else {
+                (max_w.round() as u32, (max_w / aspect).round() as u32)
+            };
+            let resized = imageops::resize(&rgba, dw.max(1), dh.max(1), imageops::FilterType::CatmullRom);
+            let lx = (video_w as i64 - resized.width() as i64 - s_i32(84.0, sc) as i64).max(0);
+            let ly = (s_i32(118.0, sc) as i64).max(0);
+            imageops::overlay(&mut img, &resized, lx, ly);
+        }
+    }
+
     draw_wrapped_text_rgba(
         &mut img,
         fonts,
@@ -425,17 +449,33 @@ fn render_outro_card(
         project.steps.len(),
         project.title
     );
+    let max_sub_w = (video_w as f32 - 180.0 * sc).max(240.0 * sc);
     let sw = measure_text_width(fonts, false, 22.0 * sc, &sub);
-    draw_text_rgba(
-        &mut img,
-        fonts,
-        false,
-        22.0 * sc,
-        ((video_w as f32 - sw) * 0.5).max(80.0 * sc) as i32,
-        s_i32(405.0, sc),
-        &sub,
-        Rgba([203, 213, 225, 255]),
-    );
+    if sw <= max_sub_w {
+        draw_text_rgba(
+            &mut img,
+            fonts,
+            false,
+            22.0 * sc,
+            ((video_w as f32 - sw) * 0.5) as i32,
+            s_i32(405.0, sc),
+            &sub,
+            Rgba([203, 213, 225, 255]),
+        );
+    } else {
+        draw_wrapped_text_rgba(
+            &mut img,
+            fonts,
+            false,
+            22.0 * sc,
+            s_i32(90.0, sc),
+            s_i32(400.0, sc),
+            max_sub_w,
+            2,
+            &sub,
+            Rgba([203, 213, 225, 255]),
+        );
+    }
 
     let footer = format!("Gemaakt met {}", project.branding.company_name);
     let fw = measure_text_width(fonts, false, 18.0 * sc, &footer);
@@ -524,6 +564,10 @@ fn render_step_video_frame(
         Rgba([255, 255, 255, 255]),
     );
 
+    let counter = format!("Stap {step_num} / {total_steps}");
+    let cw_txt = measure_text_width(fonts, true, 16.0 * sc, &counter);
+    let max_title_w = (video_w as f32 - cw_txt - 160.0 * sc).max(200.0 * sc);
+    let fitted_title = fit_text_width(fonts, true, 25.0 * sc, &step.title, max_title_w);
     draw_text_rgba(
         &mut canvas,
         fonts,
@@ -531,12 +575,10 @@ fn render_step_video_frame(
         25.0 * sc,
         s_i32(106.0, sc),
         bar_y + s_i32(18.0, sc),
-        &step.title,
+        &fitted_title,
         Rgba([255, 255, 255, 255]),
     );
 
-    let counter = format!("Stap {step_num} / {total_steps}");
-    let cw_txt = measure_text_width(fonts, true, 16.0 * sc, &counter);
     draw_text_rgba(
         &mut canvas,
         fonts,
@@ -582,18 +624,26 @@ fn build_zoomed_stage(
     stage_h: u32,
     filter: imageops::FilterType,
 ) -> (RgbaImage, Option<(f32, f32)>, Option<crate::model::NormRect>, i64, i64) {
-    let orig_w = src.width();
-    let orig_h = src.height();
+    let orig_w = src.width().max(1);
+    let orig_h = src.height().max(1);
     let target_crop = compute_crop_box(step, orig_w, orig_h);
 
-    let cx = (target_crop.x as f32 * ease).round() as u32;
-    let cy = (target_crop.y as f32 * ease).round() as u32;
+    let cx = (target_crop.x as f32 * ease)
+        .round()
+        .clamp(0.0, orig_w.saturating_sub(1) as f32) as u32;
+    let cy = (target_crop.y as f32 * ease)
+        .round()
+        .clamp(0.0, orig_h.saturating_sub(1) as f32) as u32;
+    let max_cw = orig_w.saturating_sub(cx).max(1) as f32;
+    let max_ch = orig_h.saturating_sub(cy).max(1) as f32;
+    let min_cw = 120.0_f32.min(max_cw);
+    let min_ch = 90.0_f32.min(max_ch);
     let cw = (orig_w as f32 + (target_crop.w as f32 - orig_w as f32) * ease)
         .round()
-        .clamp(120.0, (orig_w - cx) as f32) as u32;
+        .clamp(min_cw, max_cw) as u32;
     let ch = (orig_h as f32 + (target_crop.h as f32 - orig_h as f32) * ease)
         .round()
-        .clamp(90.0, (orig_h - cy) as f32) as u32;
+        .clamp(min_ch, max_ch) as u32;
 
     let cur_crop = crate::render::CropBox {
         x: cx,
@@ -626,6 +676,30 @@ fn build_zoomed_stage(
     (resized, mapped_click, mapped_elem, ox, oy)
 }
 
+fn fit_text_width(fonts: &FontSet, bold: bool, size: f32, text: &str, max_w: f32) -> String {
+    if measure_text_width(fonts, bold, size, text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        if measure_text_width(fonts, bold, size, &cand) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    let trimmed = out.trim_end().to_string();
+    out = trimmed;
+    out.push('…');
+    out
+}
+
 fn ease_out_cubic(t: f32) -> f32 {
     let inv = 1.0 - t.clamp(0.0, 1.0);
     1.0 - inv * inv * inv
@@ -643,4 +717,24 @@ fn apply_fade(img: &RgbaImage, factor: f32) -> RgbaImage {
         px[2] = (px[2] as f32 * f) as u8;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CropMode, StepKind};
+
+    #[test]
+    fn build_zoomed_stage_handles_tiny_screenshots() {
+        let tiny = RgbaImage::from_pixel(64, 48, Rgba([20, 30, 40, 255]));
+        let mut step = Step::new_manual("Klein scherm", "Uitleg");
+        step.kind = StepKind::LeftClick;
+        step.crop_mode = CropMode::SmartZoom;
+        step.click_pos = Some((0.95, 0.95));
+        step.zoom_level = 2.0;
+
+        let (img, _, _, _, _) =
+            build_zoomed_stage(&tiny, &step, 1.0, 1280, 588, imageops::FilterType::Triangle);
+        assert!(img.width() >= 1 && img.height() >= 1);
+    }
 }

@@ -1,4 +1,4 @@
-use crate::model::{BrandingConfig, CropMode, IndicatorStyle, NormRect, Step};
+use crate::model::{BrandingConfig, CropMode, NormRect, Step};
 use fontdue::{Font, FontSettings};
 use image::{imageops, Rgba, RgbaImage};
 use std::fs;
@@ -253,44 +253,24 @@ pub fn draw_step_annotations(
     let [ar, ag, ab] = branding.accent_color;
     let _ = mapped_elem;
 
-    // Click indicator + step number badge
+    // Click indicator + step number badge (unified signature click circle everywhere!)
     if step.show_click_indicator {
         if let Some((cx_n, cy_n)) = mapped_click {
             let cx = cx_n * w;
             let cy = cy_n * h;
 
-            match branding.indicator_style {
-                IndicatorStyle::CircleAndBadge | IndicatorStyle::HighlightBox => {
-                    // Expanding soft ripple ring
-                    let ripple_r = (22.0 + 26.0 * ripple_phase) * scale;
-                    let ripple_alpha = ((1.0 - ripple_phase * 0.55) * 120.0).clamp(25.0, 140.0) as u8;
-                    draw_ring_aa(img, cx, cy, ripple_r, 3.0 * scale, Rgba([ar, ag, ab, ripple_alpha]));
+            // Expanding soft ripple ring
+            let ripple_r = (22.0 + 26.0 * ripple_phase) * scale;
+            let ripple_alpha = ((1.0 - ripple_phase * 0.55) * 120.0).clamp(25.0, 140.0) as u8;
+            draw_ring_aa(img, cx, cy, ripple_r, 3.0 * scale, Rgba([ar, ag, ab, ripple_alpha]));
 
-                    // Translucent inner spotlight
-                    draw_filled_circle_aa(img, cx, cy, 22.0 * scale, Rgba([ar, ag, ab, 65]));
-                    // Crisp white outer ring + accent ring
-                    draw_ring_aa(img, cx, cy, 22.0 * scale, 5.0 * scale, Rgba([255, 255, 255, 240]));
-                    draw_ring_aa(img, cx, cy, 20.0 * scale, 3.2 * scale, Rgba([ar, ag, ab, 255]));
-                    // Center dot
-                    draw_filled_circle_aa(img, cx, cy, 5.0 * scale, Rgba([ar, ag, ab, 255]));
-                }
-                IndicatorStyle::TargetRing => {
-                    let outer = (28.0 + 10.0 * ripple_phase) * scale;
-                    draw_ring_aa(img, cx, cy, outer, 3.0 * scale, Rgba([ar, ag, ab, 180]));
-                    draw_ring_aa(img, cx, cy, 15.0 * scale, 3.5 * scale, Rgba([255, 255, 255, 245]));
-                    draw_ring_aa(img, cx, cy, 14.0 * scale, 2.5 * scale, Rgba([ar, ag, ab, 255]));
-                    // Crosshair ticks
-                    let len = (10.0 * scale) as i32;
-                    let off = (18.0 * scale) as i32;
-                    let thick = (2.5 * scale).max(2.0) as i32;
-                    let icx = cx.round() as i32;
-                    let icy = cy.round() as i32;
-                    draw_filled_rect(img, icx - off - len, icy - thick / 2, len, thick, Rgba([ar, ag, ab, 240]));
-                    draw_filled_rect(img, icx + off, icy - thick / 2, len, thick, Rgba([ar, ag, ab, 240]));
-                    draw_filled_rect(img, icx - thick / 2, icy - off - len, thick, len, Rgba([ar, ag, ab, 240]));
-                    draw_filled_rect(img, icx - thick / 2, icy + off, thick, len, Rgba([ar, ag, ab, 240]));
-                }
-            }
+            // Translucent inner spotlight
+            draw_filled_circle_aa(img, cx, cy, 22.0 * scale, Rgba([ar, ag, ab, 65]));
+            // Crisp white outer ring + accent ring
+            draw_ring_aa(img, cx, cy, 22.0 * scale, 5.0 * scale, Rgba([255, 255, 255, 240]));
+            draw_ring_aa(img, cx, cy, 20.0 * scale, 3.2 * scale, Rgba([ar, ag, ab, 255]));
+            // Center dot
+            draw_filled_circle_aa(img, cx, cy, 5.0 * scale, Rgba([ar, ag, ab, 255]));
 
             if branding.show_step_numbers && step_number > 0 {
                 let badge_r = 16.0 * scale;

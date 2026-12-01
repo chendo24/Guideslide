@@ -217,6 +217,12 @@ fn export_into_word_template(
         );
     } else if let Some(pos) = doc_rels_xml.rfind("</Relationships>") {
         doc_rels_xml.insert_str(pos, &extra_rels);
+    } else if let Some(start) = doc_rels_xml.find("<Relationships") {
+        // Handle self-closing empty <Relationships xmlns="..."/> cleanly!
+        if let Some(rel_end) = doc_rels_xml[start..].find("/>") {
+            let cut = start + rel_end;
+            doc_rels_xml.replace_range(cut..cut + 2, &format!(">\n{extra_rels}</Relationships>"));
+        }
     }
     write_zip_str(&mut out_zip, "word/_rels/document.xml.rels", &doc_rels_xml, opts)?;
 
@@ -231,24 +237,41 @@ fn export_into_word_template(
     Ok(())
 }
 
-/// Removes individual self-closing XML elements (e.g. `<Relationship .../>` or `<Override .../>`)
-/// whose text contains `needle`, safely handling minified single-line Microsoft Word XML files.
+/// Removes individual XML elements (e.g. `<Relationship .../>` or `<Override .../>`)
+/// whose text contains `needle`, strictly bounded to each single tag (never eats intervening tags!).
 fn strip_self_closing_tags_containing(xml: &str, tag_prefix: &str, needle: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     while let Some(start) = rest.find(tag_prefix) {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
-        if let Some(end_self) = after.find("/>") {
-            let tag = &after[..end_self + 2];
-            if !tag.contains(needle) {
-                out.push_str(tag);
-            }
-            rest = &after[end_self + 2..];
-        } else {
+        let Some(gt) = after.find('>') else {
             out.push_str(after);
             rest = "";
             break;
+        };
+        let is_self_closing = gt > 0 && after.as_bytes()[gt - 1] == b'/';
+        if is_self_closing {
+            let tag = &after[..gt + 1];
+            if !tag.contains(needle) {
+                out.push_str(tag);
+            }
+            rest = &after[gt + 1..];
+        } else {
+            // Non-self-closing tag: advance past this opening tag cleanly without eating following tags
+            let tag_name = tag_prefix.trim_start_matches('<');
+            let close_pat = format!("</{tag_name}>");
+            if let Some(close_pos) = after[gt + 1..].find(&close_pat) {
+                let full_end = gt + 1 + close_pos + close_pat.len();
+                let elem = &after[..full_end];
+                if !elem.contains(needle) {
+                    out.push_str(elem);
+                }
+                rest = &after[full_end..];
+            } else {
+                out.push_str(&after[..gt + 1]);
+                rest = &after[gt + 1..];
+            }
         }
     }
     out.push_str(rest);
@@ -348,10 +371,15 @@ fn export_standalone_docx(
                         r#"  <Relationship Id="rIdGsLogo" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/company_logo.png"/>"#,
                     );
                     doc_rels.push('\n');
-                    // Scale logo neatly to max height 0.55 in (~502920 EMU)
-                    let target_h = 460_000i64;
+                    // Scale logo proportionally within max height 460k EMU & max width 2.1M EMU (never squashes wide logos!)
+                    let max_h = 460_000.0f64;
+                    let max_w = 2_100_000.0f64;
                     let aspect = lw as f64 / lh.max(1) as f64;
-                    let target_w = ((target_h as f64) * aspect).round().min(2_100_000.0) as i64;
+                    let (target_w, target_h) = if max_h * aspect <= max_w {
+                        ((max_h * aspect).round() as i64, max_h as i64)
+                    } else {
+                        (max_w as i64, (max_w / aspect).round().max(10_000.0) as i64)
+                    };
                     logo_info = Some(("rIdGsLogo".to_string(), target_w, target_h));
                 }
             }
@@ -528,11 +556,16 @@ fn build_guide_body_xml(
             tag = xml_escape(&meta_tag),
         ));
 
-        // Description
+        // Description (only emit <w:keepNext/> when followed by a screenshot or tip on this same step!)
         if !s.description.trim().is_empty() {
+            let keep_next = if rid_opt.is_some() || !s.tip.trim().is_empty() {
+                "<w:keepNext/>"
+            } else {
+                ""
+            };
             body.push_str(&format!(
                 r#"<w:p>
-  <w:pPr><w:keepNext/><w:spacing w:before="60" w:after="120" w:line="276" w:lineRule="auto"/></w:pPr>
+  <w:pPr>{keep_next}<w:spacing w:before="60" w:after="120" w:line="276" w:lineRule="auto"/></w:pPr>
   <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="1E293B"/><w:sz w:val="21"/></w:rPr>{desc}</w:r>
 </w:p>
 "#,

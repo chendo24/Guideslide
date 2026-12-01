@@ -114,24 +114,6 @@ impl CropMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum IndicatorStyle {
-    CircleAndBadge,
-    HighlightBox,
-    TargetRing,
-}
-
-#[allow(dead_code)]
-impl IndicatorStyle {
-    pub fn label_nl(&self) -> &'static str {
-        match self {
-            IndicatorStyle::CircleAndBadge => "Cirkel + nummer",
-            IndicatorStyle::HighlightBox => "Kader + nummer",
-            IndicatorStyle::TargetRing => "Doelwit-ring",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Step {
     pub id: String,
@@ -152,28 +134,31 @@ pub struct Step {
     /// Detected UI Automation metadata
     pub ui_info: UiElementInfo,
 
-    /// Typed text or shortcut string (if applicable)
+    /// Typed text or shortcut string (internal capture/AI context)
     pub typed_text: Option<String>,
     pub mask_typed_text: bool,
 
     /// Visual styling & privacy
     pub crop_mode: CropMode,
-    /// Zoom factor for SmartZoom (1.0 = full screen, 2.5 = close-up)
+    /// Zoom factor for SmartZoom (1.0 = full screen, 3.0 = close-up)
     pub zoom_level: f32,
     pub show_click_indicator: bool,
-    pub show_element_highlight: bool,
     pub blur_rects: Vec<NormRect>,
 
-    /// Duration in seconds for MP4 export
+    /// Duration in seconds for MP4 export (overridden cleanly by Export video tempo)
+    #[serde(default = "default_step_duration")]
     pub duration_secs: f32,
 
-    /// Whether AI flagged this as a possible accidental click or visual check warning
+    /// Whether AI/photo check flagged this step for review
     pub flagged_misclick: bool,
 
     /// Human-readable Dutch explanation from automatic screenshot checking
-    /// (e.g. unchanged screen, blank click, missing typed text, or unblurred sensitive info).
     #[serde(default)]
     pub check_note: String,
+}
+
+fn default_step_duration() -> f32 {
+    4.0
 }
 
 impl Step {
@@ -193,9 +178,8 @@ impl Step {
             typed_text: None,
             mask_typed_text: false,
             crop_mode: CropMode::FullScreen,
-            zoom_level: 1.6,
+            zoom_level: 1.55,
             show_click_indicator: false,
-            show_element_highlight: false,
             blur_rects: Vec::new(),
             duration_secs: 4.0,
             flagged_misclick: false,
@@ -362,10 +346,8 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
 pub struct BrandingConfig {
     pub accent_color: [u8; 3],
     pub company_name: String,
-    pub author_name: String,
-    pub indicator_style: IndicatorStyle,
+    #[serde(default = "default_show_step_numbers")]
     pub show_step_numbers: bool,
-    pub language: String,
     #[serde(default = "default_font_name")]
     pub font_name: String,
     #[serde(default)]
@@ -384,6 +366,10 @@ pub struct BrandingConfig {
     pub template_source_name: Option<String>,
 }
 
+fn default_show_step_numbers() -> bool {
+    true
+}
+
 fn default_font_name() -> String {
     "Segoe UI".to_string()
 }
@@ -391,12 +377,9 @@ fn default_font_name() -> String {
 impl Default for BrandingConfig {
     fn default() -> Self {
         Self {
-            accent_color: [37, 99, 235], // Modern vibrant royal blue
-            company_name: "Guideslide".to_string(),
-            author_name: String::new(),
-            indicator_style: IndicatorStyle::CircleAndBadge,
+            accent_color: [43, 89, 240], // Matches first Craft blue swatch (#2b59f0)
+            company_name: "GuideSlide".to_string(),
             show_step_numbers: true,
-            language: "Nederlands".to_string(),
             font_name: "Segoe UI".to_string(),
             logo_path: None,
             logo_source_name: None,
@@ -421,16 +404,17 @@ impl BuiltInModelPreset {
     pub fn label(&self) -> &'static str {
         match self {
             BuiltInModelPreset::Qwen05B => "Snel & licht (~400 MB)",
-            BuiltInModelPreset::Qwen15B => "Aanbevolen · Mooi Nederlands (~1 GB)",
-            BuiltInModelPreset::Qwen3B => "Extra slim & grondig (~1,9 GB)",
+            BuiltInModelPreset::Qwen15B => "Aanbevolen · Mooi Nederlands (~1,1 GB)",
+            BuiltInModelPreset::Qwen3B => "Extra slim & grondig (~2,0 GB)",
         }
     }
 
     pub fn filename(&self) -> &'static str {
         match self {
             BuiltInModelPreset::Qwen05B => "qwen2.5-0.5b-instruct-q4_0.gguf",
-            BuiltInModelPreset::Qwen15B => "qwen2.5-1.5b-instruct-q4_0.gguf",
-            BuiltInModelPreset::Qwen3B => "qwen2.5-3b-instruct-q4_0.gguf",
+            // Q4_K_M unlocks Candle 0.11 repack_x86 AVX2/AVX-VNNI/AVX-512-VNNI tiled kernels (4-10x faster!)
+            BuiltInModelPreset::Qwen15B => "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            BuiltInModelPreset::Qwen3B => "qwen2.5-3b-instruct-q4_k_m.gguf",
         }
     }
 
@@ -440,10 +424,10 @@ impl BuiltInModelPreset {
                 "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf"
             }
             BuiltInModelPreset::Qwen15B => {
-                "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_0.gguf"
+                "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"
             }
             BuiltInModelPreset::Qwen3B => {
-                "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_0.gguf"
+                "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf"
             }
         }
     }
@@ -462,7 +446,7 @@ fn default_builtin_preset() -> BuiltInModelPreset {
 }
 
 fn default_ai_tone() -> String {
-    "Helder, vriendelijk en stap-voor-stap Nederlands".to_string()
+    "Vriendelijk (je/jij)".to_string()
 }
 
 impl Default for AiConfig {
@@ -477,8 +461,8 @@ impl Default for AiConfig {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Mp4Quality {
     Standard720p,
+    #[serde(alias = "Ultra1080p60")]
     FullHd1080p,
-    Ultra1080p60,
     Qhd1440p,
 }
 
@@ -487,24 +471,19 @@ impl Mp4Quality {
         match self {
             Mp4Quality::Standard720p => (1280, 720),
             Mp4Quality::FullHd1080p => (1920, 1080),
-            Mp4Quality::Ultra1080p60 => (1920, 1080),
             Mp4Quality::Qhd1440p => (2560, 1440),
         }
     }
 
     pub fn fps(&self) -> u32 {
-        match self {
-            Mp4Quality::Ultra1080p60 => 60,
-            _ => 30,
-        }
+        30
     }
 
     pub fn bitrate(&self) -> u32 {
         match self {
             Mp4Quality::Standard720p => 4_500_000,
             Mp4Quality::FullHd1080p => 10_000_000,
-            Mp4Quality::Ultra1080p60 => 16_000_000,
-            Mp4Quality::Qhd1440p => 20_000_000,
+            Mp4Quality::Qhd1440p => 18_000_000,
         }
     }
 
@@ -513,12 +492,29 @@ impl Mp4Quality {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum VideoPace {
+    Fast,
+    Normal,
+    Calm,
+}
+
+impl VideoPace {
+    pub fn seconds_per_step(&self) -> f32 {
+        match self {
+            VideoPace::Fast => 3.0,
+            VideoPace::Normal => 4.0,
+            VideoPace::Calm => 6.0,
+        }
+    }
+}
+
 fn default_mp4_quality() -> Mp4Quality {
     Mp4Quality::FullHd1080p
 }
 
-fn default_jpeg_quality() -> u8 {
-    92
+fn default_video_pace() -> VideoPace {
+    VideoPace::Normal
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,17 +522,19 @@ pub struct AppSettings {
     pub branding: BrandingConfig,
     pub ai: AiConfig,
     pub default_crop_mode: CropMode,
-    pub default_zoom_level: f32,
-    pub default_step_duration: f32,
-    pub auto_blur_passwords: bool,
+    #[serde(default = "default_capture_shortcuts")]
     pub capture_shortcuts: bool,
     pub dark_mode: bool,
     #[serde(default)]
     pub ui_theme_v3: bool,
     #[serde(default = "default_mp4_quality")]
     pub mp4_quality: Mp4Quality,
-    #[serde(default = "default_jpeg_quality")]
-    pub export_image_quality: u8,
+    #[serde(default = "default_video_pace")]
+    pub video_pace: VideoPace,
+}
+
+fn default_capture_shortcuts() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -545,14 +543,11 @@ impl Default for AppSettings {
             branding: BrandingConfig::default(),
             ai: AiConfig::default(),
             default_crop_mode: CropMode::SmartZoom,
-            default_zoom_level: 1.55,
-            default_step_duration: 4.0,
-            auto_blur_passwords: true,
             capture_shortcuts: true,
-            dark_mode: false, // Craft warm light-mode first!
+            dark_mode: false,
             ui_theme_v3: true,
             mp4_quality: Mp4Quality::FullHd1080p,
-            export_image_quality: 92,
+            video_pace: VideoPace::Normal,
         }
     }
 }

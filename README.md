@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# GuideSlide (v0.5.7)
+# GuideSlide (v0.5.8)
 
 **Eenvoudige, 100% lokale Windows-app om snel duidelijke handleidingen te maken.**
 
@@ -39,7 +39,8 @@ Klik op **Nieuwe opname**, voer je gewone stappen uit in elk Windows-programma e
 
 ## Direct gebruiken (Windows x64 Release)
 
-Download **`Guideslide.exe`** onder **Releases** en dubbelklik om direct te starten — alles zit ingebouwd in één los bestand (geen `.zip` en geen losse `.dll`-bestanden nodig).
+- **Aanbevolen — Installatieprogramma (`GuideSlide-Setup-0.5.8.exe`)**: Installeert GuideSlide netjes in één map (standaard `%LOCALAPPDATA%\Programs\GuideSlide`, zonder beheerdersrechten), maakt snelkoppelingen aan en voegt GuideSlide toe aan **Windows Instellingen → Apps**. Bij het verwijderen ruimt GuideSlide automatisch alle overige bestanden op (instellingen, WebView2-cache, huisstijl-sjablonen en gedownloade AI-modellen) en geeft je de duidelijke keuze om je opgeslagen handleidingen in `Documenten\Guideslide-Projecten\` te **bewaren** of **ook te verwijderen**.
+- **Portable (`Guideslide.exe`)**: Wil je niets installeren? Download dan de losse `Guideslide.exe` en dubbelklik om direct te starten — geen `.zip` en geen losse `.dll`-bestanden nodig.
 
 > Vereist Windows 10/11 (x64) met Microsoft Edge WebView2 Runtime (standaard aanwezig op Windows 11 en up-to-date Windows 10). Het optionele lokale AI-model (~398 MB) download je desgewenst met één klik vanuit de app zelf.
 
