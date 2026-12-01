@@ -274,7 +274,7 @@ pub fn analyze_project_screenshots(
             if step.kind != StepKind::ManualNote {
                 analysis.should_flag = true;
                 analysis.check_warning =
-                    "Deze stap heeft geen schermafbeelding — voeg een foto toe of verwijder de stap."
+                    "Deze dia heeft geen schermafbeelding — voeg een foto toe of verwijder de dia."
                         .to_string();
             }
             prev_thumb = None;
@@ -286,7 +286,7 @@ pub fn analyze_project_screenshots(
         let Ok(dyn_img) = image::open(&shot_path) else {
             analysis.should_flag = true;
             analysis.check_warning =
-                "De schermafbeelding van deze stap kon niet worden geopend.".to_string();
+                "De schermafbeelding van deze dia kon niet worden geopend.".to_string();
             prev_thumb = None;
             prev_img = None;
             results.push(analysis);
@@ -298,7 +298,7 @@ pub fn analyze_project_screenshots(
             analysis.looks_blank_screen = true;
             analysis.should_flag = true;
             analysis.check_warning =
-                "Deze foto is ongeldig of te klein — maak deze stap eventueel opnieuw.".to_string();
+                "Deze foto is ongeldig of te klein — maak deze dia eventueel opnieuw.".to_string();
             prev_thumb = None;
             prev_img = None;
             results.push(analysis);
@@ -402,17 +402,17 @@ pub fn analyze_project_screenshots(
         if analysis.looks_blank_screen {
             analysis.should_flag = true;
             analysis.check_warning =
-                "Deze foto lijkt leeg of volledig donker — maak de stap eventueel opnieuw of verwijder hem."
+                "Deze foto lijkt leeg of volledig donker — maak de dia eventueel opnieuw of verwijder hem."
                     .to_string();
         } else if analysis.same_as_previous_screen {
             analysis.should_flag = true;
             analysis.check_warning =
-                "Het scherm op deze foto lijkt niet veranderd sinds de vorige stap — controleer of deze stap nodig is."
+                "Het scherm op deze foto lijkt niet veranderd sinds de vorige dia — controleer of deze dia nodig is."
                     .to_string();
         } else if analysis.click_on_empty_space {
             analysis.should_flag = true;
             analysis.check_warning =
-                "Het klikpunt lijkt op een leeg deel van het scherm te staan — verplaats het klikpunt naar de knop of verwijder deze stap."
+                "Het klikpunt lijkt op een leeg deel van het scherm te staan — verplaats het klikpunt naar de knop of verwijder deze dia."
                     .to_string();
         } else if analysis.typed_text_visible == Some(false) {
             analysis.should_flag = true;

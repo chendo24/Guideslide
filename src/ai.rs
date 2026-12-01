@@ -468,7 +468,7 @@ pub fn smart_offline_polish_with_progress(
     mut on_progress: impl FnMut(f32, String),
 ) -> Result<AiPolishResult, String> {
     if project.steps.is_empty() {
-        return Err("Voeg eerst minstens één stap toe.".to_string());
+        return Err("Voeg eerst minstens één dia toe.".to_string());
     }
     on_progress(0.05, "Foto's bekijken en controleren…".to_string());
     let analyses = local_ocr::analyze_project_screenshots(
@@ -734,7 +734,7 @@ pub fn polish_project_with_ai_with_progress(
 ) -> Result<AiPolishResult, String> {
     if project.steps.is_empty() {
         return Err(
-            "Voeg eerst minstens één stap toe voordat je de teksten laat verbeteren.".to_string(),
+            "Voeg eerst minstens één dia toe voordat je de teksten laat verbeteren.".to_string(),
         );
     }
 
@@ -799,7 +799,7 @@ pub fn polish_project_with_ai_with_progress(
 
         let frac_start = 0.20 + 0.66 * (i as f32 / total_steps as f32);
         let frac_span = 0.66 / total_steps as f32;
-        let label_msg = format!("Tekst van stap {} van {} herschrijven…", i + 1, total_steps);
+        let label_msg = format!("Tekst van dia {} van {} herschrijven…", i + 1, total_steps);
         on_progress(frac_start, label_msg.clone());
 
         let an = &analyses[i];
@@ -1531,10 +1531,10 @@ pub fn analyze_step_vision(
     project_dir: &Path,
 ) -> Result<AiStepVisionResult, String> {
     let Some(path) = Project::resolve_screenshot_path(project_dir, step) else {
-        return Err("Deze stap heeft geen afbeelding.".to_string());
+        return Err("Deze dia heeft geen afbeelding.".to_string());
     };
     let raw_img = image::open(&path)
-        .map_err(|_| "Kon de afbeelding van deze stap niet openen.".to_string())?
+        .map_err(|_| "Kon de afbeelding van deze dia niet openen.".to_string())?
         .to_rgba8();
 
     let ocr = local_ocr::recognize_clicked_button_local(&raw_img, step)?;

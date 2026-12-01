@@ -755,7 +755,7 @@ fn handle_ipc(
                         "ai-menu" => push_js(webview, "switch_view", json!({ "view": "editor", "popover": "ai" })),
                         "select" => push_js(webview, "switch_view", json!({ "view": "editor", "open_select": "inspKind" })),
                         "typing" => push_js(webview, "switch_view", json!({ "view": "editor", "step_index": 1 })),
-                        "progress" => push_js(webview, "progress", json!({ "task": "ai_polish", "progress": 0.48, "text": "Tekst van stap 2 van 4 herschrijven…", "cancellable": true })),
+                        "progress" => push_js(webview, "progress", json!({ "task": "ai_polish", "progress": 0.48, "text": "Tekst van dia 2 van 4 herschrijven…", "cancellable": true })),
                         "export" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "export" })),
                         "settings" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "branding" })),
                         "settings-ai" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "ai" })),
@@ -880,7 +880,10 @@ fn handle_ipc(
                 json!({
                     "kind": "success",
                     "title": "Opname opgeslagen in Bibliotheek",
-                    "message": format!("{count} stappen vastgelegd — klaar om te bewerken of exporteren!")
+                    "message": format!(
+                        "{count} {} vastgelegd — klaar om te bewerken of exporteren!",
+                        if count == 1 { "dia" } else { "dia's" }
+                    )
                 }),
             );
         }
@@ -1062,7 +1065,7 @@ fn handle_ipc(
                 let Ok(mut st) = shared.lock() else { return };
                 st.record_undo();
                 let step = Step::new_manual(
-                    "Tussenstap / Uitleg",
+                    "Notitie / Uitleg",
                     "Voeg hier extra uitleg toe voor de gebruiker.",
                 );
                 let id = step.id.clone();
@@ -1144,8 +1147,8 @@ fn handle_ipc(
                 "toast",
                 json!({
                     "kind": "info",
-                    "title": "Alle stappen gewist",
-                    "message": "Met Ctrl+Z kun je de stappen direct weer terughalen."
+                    "title": "Alle dia's gewist",
+                    "message": "Met Ctrl+Z kun je de dia's direct weer terughalen."
                 }),
             );
         }
@@ -1443,7 +1446,7 @@ fn handle_ipc(
                 push_js(
                     webview,
                     "error",
-                    json!({ "message": "Voeg eerst een paar stappen toe voordat je de foto's laat controleren." }),
+                    json!({ "message": "Voeg eerst een paar dia's toe voordat je de foto's laat controleren." }),
                 );
                 return;
             }
@@ -1611,7 +1614,7 @@ fn handle_ipc(
                 push_js(
                     webview,
                     "error",
-                    json!({ "message": "Voeg eerst een paar stappen toe voordat je de teksten laat verbeteren." }),
+                    json!({ "message": "Voeg eerst een paar dia's toe voordat je de teksten laat verbeteren." }),
                 );
                 return;
             }
@@ -1897,7 +1900,7 @@ fn handle_ipc(
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
-                push_js(webview, "error", json!({ "message": "Geen stappen om te exporteren." }));
+                push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
                 return;
             }
             let def_name = format!("{}.docx", library::slugify(&proj.title));
@@ -1948,7 +1951,7 @@ fn handle_ipc(
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
-                push_js(webview, "error", json!({ "message": "Geen stappen om te exporteren." }));
+                push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
                 return;
             }
             let def_name = format!("{}.pdf", library::slugify(&proj.title));
@@ -1994,7 +1997,7 @@ fn handle_ipc(
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
-                push_js(webview, "error", json!({ "message": "Geen stappen om te exporteren." }));
+                push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
                 return;
             }
             let def_name = format!("{}.pptx", library::slugify(&proj.title));
@@ -2050,7 +2053,7 @@ fn handle_ipc(
                 (pr, st.project_dir.clone(), q, pace)
             };
             if proj.steps.is_empty() {
-                push_js(webview, "error", json!({ "message": "Geen stappen om te exporteren." }));
+                push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
                 return;
             }
             let def_name = format!("{}.mp4", library::slugify(&proj.title));
@@ -2104,7 +2107,7 @@ fn handle_ipc(
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
-                push_js(webview, "error", json!({ "message": "Geen stappen om te exporteren." }));
+                push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
                 return;
             }
             let def_name = format!("{}_interactief.html", library::slugify(&proj.title));
@@ -2434,13 +2437,14 @@ fn format_polish_toast(res: &AiPolishResult, stats: &PolishApplyStats) -> (&'sta
     }
 
     let mut parts: Vec<String> = Vec::new();
+    let total_noun = if stats.total_steps == 1 { "dia" } else { "dia's" };
     if res.used_llm {
         let verb = if stats.steps_changed == 1 {
-            format!("1 van {} stappen herschreven", stats.total_steps)
+            format!("1 van {} {} herschreven", stats.total_steps, total_noun)
         } else if stats.steps_changed > 0 {
             format!(
-                "{} van {} stappen herschreven",
-                stats.steps_changed, stats.total_steps
+                "{} van {} {} herschreven",
+                stats.steps_changed, stats.total_steps, total_noun
             )
         } else {
             "Voorblad en inleiding herschreven".to_string()
@@ -2455,8 +2459,8 @@ fn format_polish_toast(res: &AiPolishResult, stats: &PolishApplyStats) -> (&'sta
         }
     } else if stats.steps_changed > 0 {
         parts.push(format!(
-            "{} van {} stappen opgeschoond",
-            stats.steps_changed, stats.total_steps
+            "{} van {} {} opgeschoond",
+            stats.steps_changed, stats.total_steps, total_noun
         ));
     } else {
         parts.push("Voorblad en inleiding bijgewerkt".to_string());
@@ -2480,9 +2484,9 @@ fn format_polish_toast(res: &AiPolishResult, stats: &PolishApplyStats) -> (&'sta
     }
     if res.timed_out_steps > 0 {
         let lbl = if res.timed_out_steps == 1 {
-            "1 stap snel aangevuld".to_string()
+            "1 dia snel aangevuld".to_string()
         } else {
-            format!("{} stappen snel aangevuld", res.timed_out_steps)
+            format!("{} dia's snel aangevuld", res.timed_out_steps)
         };
         parts.push(lbl);
     }

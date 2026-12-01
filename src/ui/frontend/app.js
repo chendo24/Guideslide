@@ -18,7 +18,7 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.5.10',
+  appVersion: '0.5.11',
   installModeLabel: '',
   latestUpdate: null,
   updateChecking: false,
@@ -302,7 +302,7 @@ window.__gs_receive = function (msg) {
       if (!prevRecording && state.recording) {
         state.lastRecordedLabel = '';
         const recLastEl = document.getElementById('recLast');
-        if (recLastEl) recLastEl.textContent = 'Klik op het scherm om stappen vast te leggen';
+        if (recLastEl) recLastEl.textContent = "Klik op het scherm om dia's vast te leggen";
       }
 
       // If Settings modal is currently open, preserve user's unsaved draft fields while
@@ -602,7 +602,7 @@ function syncAiMenuState() {
 
 function renderRecorderPill() {
   const count = state.project?.steps?.length || 0;
-  document.getElementById('recCounter').textContent = `${count} ${count === 1 ? 'stap' : 'stappen'}`;
+  document.getElementById('recCounter').textContent = `${count} ${count === 1 ? 'dia' : "dia's"}`;
   document.getElementById('recDot').classList.toggle('paused', state.paused);
   document.getElementById('recLabel').textContent = state.paused ? 'Pauze' : 'Opname';
   document.getElementById('iconPause').toggleAttribute('hidden', Boolean(state.paused));
@@ -669,7 +669,7 @@ function renderLibrary() {
     card.innerHTML = `
       <div class="guide-cover">
         ${coverHtml}
-        <span class="guide-step-pill">${item.step_count} ${item.step_count === 1 ? 'stap' : 'stappen'}</span>
+        <span class="guide-step-pill">${item.step_count} ${item.step_count === 1 ? 'dia' : "dia's"}</span>
         <div class="guide-hover-actions">
           <button type="button" class="guide-float-btn" data-dup title="Dupliceren" aria-label="Dupliceren">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -729,7 +729,7 @@ function renderEditor() {
   const steps = state.project.steps || [];
 
   document.getElementById('sidebarGuideTitle').textContent = state.project.title || 'Naamloze handleiding';
-  document.getElementById('sidebarGuideMeta').textContent = `Voorblad · ${steps.length} ${steps.length === 1 ? 'stap' : 'stappen'}`;
+  document.getElementById('sidebarGuideMeta').textContent = `Voorblad · ${steps.length} ${steps.length === 1 ? 'dia' : "dia's"}`;
   document.getElementById('btnSelectOverview').classList.toggle(
     'active',
     state.view === 'editor' && state.editorMode === 'step' && state.editingOverview
@@ -768,7 +768,7 @@ function renderOutlineList(steps) {
 
   if (steps.length === 0) {
     state.outlineSignature = '';
-    listEl.innerHTML = `<div class="muted-text" style="padding:18px 8px;text-align:center;font-size:12px">Nog geen stappen.<br>Start een <strong>Nieuwe opname</strong> of voeg een notitie toe.</div>`;
+    listEl.innerHTML = `<div class="muted-text" style="padding:18px 8px;text-align:center;font-size:12px">Nog geen dia's.<br>Start een <strong>Nieuwe opname</strong> of voeg een notitie toe.</div>`;
     return;
   }
 
@@ -821,7 +821,7 @@ function renderOutlineList(steps) {
       </div>
     `;
 
-    item.querySelector('.outline-title').textContent = step.title || `Stap ${idx + 1}`;
+    item.querySelector('.outline-title').textContent = step.title || `Dia ${idx + 1}`;
 
     item.addEventListener('click', () => {
       flushAllPendingSaves();
@@ -978,7 +978,7 @@ function renderFocusStage(steps) {
     setValSafe('ovSubInput', state.project.subtitle || '');
     setValSafe('ovIntroInput', state.project.introduction || '');
     document.getElementById('ovPreviewFooter').textContent =
-      `${steps.length} ${steps.length === 1 ? 'stap' : 'stappen'} · Klaar voor Word, PDF, PowerPoint, Video & Web`;
+      `${steps.length} ${steps.length === 1 ? 'dia' : "dia's"} · Klaar voor Word, PDF, PowerPoint, Video & Web`;
     document.getElementById('btnJumpFirstStep').hidden = steps.length === 0;
     refreshFallbackTextareas(ovSheet);
     return;
@@ -997,7 +997,7 @@ function renderFocusStage(steps) {
   const { step, idx } = sel;
 
   // Step Sheet Header
-  document.getElementById('sheetStepBadge').textContent = `Stap ${idx + 1}`;
+  document.getElementById('sheetStepBadge').textContent = `Dia ${idx + 1}`;
   document.getElementById('inspKind').value = step.kind;
   const appName = step.ui_info?.app_name || '';
   const appCrumb = document.getElementById('sheetAppCrumb');
@@ -1237,7 +1237,7 @@ function renderDocumentView(steps) {
     <div class="sheet-hairline"></div>
     <textarea class="inline-field cover-intro-field" rows="2" placeholder="Schrijf een korte inleiding voor de lezer…" data-doc-meta="introduction"></textarea>
     <div class="cover-meta-foot">
-      <span>${steps.length} ${steps.length === 1 ? 'stap' : 'stappen'} · Klik op een afbeelding om het klikpunt of vervaging aan te passen</span>
+      <span>${steps.length} ${steps.length === 1 ? 'dia' : "dia's"} · Klik op een afbeelding om het klikpunt of vervaging aan te passen</span>
     </div>
   `;
   const docTitleEl = cover.querySelector('[data-doc-meta="title"]');
@@ -1297,7 +1297,7 @@ function renderDocumentView(steps) {
       }
 
       shotHtml = `
-        <div class="doc-step-shot" data-edit-step="${step.id}" style="aspect-ratio:${cropAspect}" title="Klik om in Stap-modus te bewerken">
+        <div class="doc-step-shot" data-edit-step="${step.id}" style="aspect-ratio:${cropAspect}" title="Klik om in Dia-modus te bewerken">
           <img src="${stepShotUrl(step, false)}" alt="" loading="lazy" style="${imgStyle}">
           ${markerHtml}
           <span class="doc-step-shot-hover">Klik om afbeelding te bewerken</span>
@@ -1315,14 +1315,14 @@ function renderDocumentView(steps) {
     card.innerHTML = `
       <div class="doc-step-head">
         <div class="doc-step-meta">
-          <span class="step-pill-num">Stap ${idx + 1}</span>
+          <span class="step-pill-num">Dia ${idx + 1}</span>
           <span class="doc-kind-pill">${escapeHtml(kindLabel)}</span>
           ${appName ? `<span class="step-app-crumb">${appName}</span>` : ''}
         </div>
-        <button type="button" class="text-link" data-focus-step="${step.id}">Bewerk stap →</button>
+        <button type="button" class="text-link" data-focus-step="${step.id}">Bewerk dia →</button>
       </div>
       <div class="sheet-prose">
-        <textarea class="inline-field step-title-field" rows="1" placeholder="Titel van deze stap…" data-doc-title></textarea>
+        <textarea class="inline-field step-title-field" rows="1" placeholder="Titel van deze dia…" data-doc-title></textarea>
         <textarea class="inline-field step-desc-field" rows="1" placeholder="Uitleg toevoegen…" data-doc-desc></textarea>
       </div>
       ${shotHtml}
@@ -1347,7 +1347,7 @@ function renderDocumentView(steps) {
       autoResizeFallback(titleField);
       step.title = titleField.value;
       const outlineTitle = document.querySelector(`.outline-step[data-id="${step.id}"] .outline-title`);
-      if (outlineTitle) outlineTitle.textContent = step.title || `Stap ${idx + 1}`;
+      if (outlineTitle) outlineTitle.textContent = step.title || `Dia ${idx + 1}`;
       setSaveChipState(false);
       saveStepTextDebounced(step);
     });
@@ -1378,7 +1378,7 @@ function renderDocumentView(steps) {
   const foot = document.createElement('div');
   foot.className = 'doc-footer-bar';
   foot.innerHTML = `
-    <button type="button" class="btn btn-surface" data-doc-add-note>+ Tussenstap (notitie)</button>
+    <button type="button" class="btn btn-surface" data-doc-add-note>+ Notitie-dia</button>
     <button type="button" class="btn btn-surface" data-doc-continue-rec>
       <span class="rec-mini-dot"></span>
       <span>Verder opnemen</span>
@@ -2141,7 +2141,7 @@ function wireEvents() {
     if (!sel) return;
     sel.step.title = e.target.value;
     const outlineTitle = document.querySelector(`.outline-step[data-id="${sel.step.id}"] .outline-title`);
-    if (outlineTitle) outlineTitle.textContent = sel.step.title || `Stap ${sel.idx + 1}`;
+    if (outlineTitle) outlineTitle.textContent = sel.step.title || `Dia ${sel.idx + 1}`;
     setSaveChipState(false);
     saveStepTextDebounced(sel.step);
   });
