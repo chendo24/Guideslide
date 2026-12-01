@@ -1,4 +1,4 @@
-; GuideSlide Windows Installer & Clean Uninstaller (Inno Setup 6)
+﻿; GuideSlide Windows Installer & Clean Uninstaller (Inno Setup 6)
 ; - Installs cleanly into a single user-selectable folder (default: %LOCALAPPDATA%\Programs\GuideSlide)
 ; - Registers in Windows Instellingen -> Apps for 1-click uninstall
 ; - Automatically removes ALL leftover data on uninstall (AI models, WebView2 cache, brand templates, settings)
@@ -207,6 +207,7 @@ var
   LocalDataDir, RoamingDataDir, TempRoot, TempWvDir, ManualsDir: String;
   ManualCount: Integer;
   CountLine, BodyText: String;
+  ButtonLabels: TArrayOfString;
   Choice: Integer;
 begin
   if CurUninstallStep = usPostUninstall then
@@ -260,15 +261,20 @@ begin
           CountLine + #13#10 +
           ManualsDir;
 
+        SetArrayLength(ButtonLabels, 2);
+        ButtonLabels[0] :=
+          'Handleidingen &bewaren (aanbevolen)' + #13#10 +
+          'Je gemaakte handleidingen blijven veilig staan in je map Documenten.';
+        ButtonLabels[1] :=
+          'Ook alle handleidingen &verwijderen' + #13#10 +
+          'Verwijdert de volledige map Guideslide-Projecten definitief van deze computer.';
+
         Choice := SuppressibleTaskDialogMsgBox(
           'Wil je je gemaakte handleidingen bewaren of ook verwijderen?',
           BodyText,
           mbConfirmation,
           MB_YESNO,
-          [
-            'Handleidingen &bewaren (aanbevolen)' + #13#10 + 'Je gemaakte handleidingen blijven veilig staan in je map Documenten.',
-            'Ook alle handleidingen &verwijderen' + #13#10 + 'Verwijdert de volledige map Guideslide-Projecten definitief van deze computer.'
-          ],
+          ButtonLabels,
           0,
           IDYES
         );
