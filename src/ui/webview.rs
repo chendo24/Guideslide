@@ -1742,16 +1742,20 @@ fn enter_floating_bar_mode(
     window.set_outer_position(PhysicalPosition::new(x, y));
 
     // Synchronously enforce exact compact top-center rect via Win32 SetWindowPos so Windows
-    // immediately shrinks the HWND and notifies WebView2 even after decorations/maximize changes.
+    // immediately shrinks the HWND and notifies WebView2 even after decorations/maximize changes,
+    // and exclude the floating bar from all screen captures (WDA_EXCLUDEFROMCAPTURE) so the bar
+    // stays 100% visible to the user while every screenshot cleanly shows what is behind it!
     #[cfg(windows)]
     {
         use tao::platform::windows::WindowExtWindows;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
+            SetWindowDisplayAffinity, SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED,
+            SWP_SHOWWINDOW, WDA_EXCLUDEFROMCAPTURE,
         };
         let hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
         unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -1770,6 +1774,16 @@ fn exit_floating_bar_mode(
     pre_record_size: LogicalSize<f64>,
     pre_record_maximized: bool,
 ) {
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_NONE};
+        let hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
+        unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        }
+    }
     window.set_always_on_top(false);
     window.set_decorations(true);
     window.set_min_inner_size(Some(LogicalSize::new(660.0, 480.0)));

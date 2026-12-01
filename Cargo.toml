@@ -1,6 +1,6 @@
 [package]
 name = "guideslide"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 description = "Eenvoudige, 100% lokale Windows-app om snel stap-voor-stap handleidingen te maken en te exporteren naar Word, PDF, PowerPoint, video en webpagina."
 
