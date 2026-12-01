@@ -519,8 +519,8 @@
     </div>
   </aside>
 
-  <!-- FLOATING PROGRESS PILL -->
-  <div id="progressPill" class="progress-pill" hidden>
+  <!-- FLOATING PROGRESS PILL (Top-Layer popover="manual" so it is never blurred behind modals) -->
+  <div id="progressPill" class="progress-pill" popover="manual" role="status" aria-live="polite">
     <div class="spinner"></div>
     <div class="progress-pill-body">
       <div class="progress-pill-text" id="progressText">Bezig…</div>
@@ -532,8 +532,8 @@
     <button type="button" class="btn btn-surface btn-xs progress-cancel-btn" id="btnCancelProgress" hidden>Annuleren</button>
   </div>
 
-  <!-- TOASTS -->
-  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+  <!-- TOASTS (Top-Layer popover="manual" region so notifications always render crisp above open modals) -->
+  <div id="toastStack" class="toast-stack" popover="manual" role="region" aria-label="Meldingen" aria-live="polite"></div>
 
   <!-- EXPORT MODAL -->
   <dialog id="exportDialog" closedby="any" aria-labelledby="exportDialogTitle">
@@ -588,6 +588,7 @@
             </div>
             <button type="button" class="btn btn-surface" id="btnExportImportBrand">Huisstijl kiezen…</button>
           </div>
+          <div class="brand-active-badge" id="exportBrandBadge" hidden></div>
         </div>
 
         <div class="export-grid">

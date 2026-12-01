@@ -1186,25 +1186,42 @@ function syncExportDialogValues() {
   const b = state.settings.branding || {};
   const statusEl = document.getElementById('exportTemplateStatus');
   const docxDesc = document.getElementById('docxCardDesc');
+  const expBadge = document.getElementById('exportBrandBadge');
   if (b.docx_template_path && b.template_source_name) {
     statusEl.textContent = `Eigen Word-briefpapier actief: ${b.template_source_name}`;
     docxDesc.textContent = `Plaatst je handleiding direct in '${b.template_source_name}' met behoud van kop- en voettekst.`;
+    if (expBadge) {
+      expBadge.hidden = false;
+      expBadge.textContent = `Huisstijl actief uit '${b.template_source_name}' — kop- en voettekst, kleur${b.logo_path ? ' en logo' : ''} worden automatisch meegenomen.`;
+    }
   } else if (b.template_source_name) {
     statusEl.textContent = `Huisstijl actief uit: ${b.template_source_name}`;
     docxDesc.textContent = 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en jouw eigen huisstijl.';
+    if (expBadge) {
+      expBadge.hidden = false;
+      expBadge.textContent = `Huisstijl actief uit '${b.template_source_name}' — kleur${b.logo_path ? ' en logo' : ''} zijn overgenomen.`;
+    }
   } else {
     statusEl.textContent = 'Standaard opmaak';
     docxDesc.textContent = 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en optioneel jouw eigen briefpapier.';
+    if (expBadge) expBadge.hidden = true;
   }
 }
 
 /* ============================================================================
-   PROGRESS, TOASTS & CONFIRMATION
+   PROGRESS, TOASTS & CONFIRMATION (Top-Layer popover="manual" above any modal)
    ============================================================================ */
+function promoteTopLayer(el) {
+  if (!el || typeof el.showPopover !== 'function') return;
+  try {
+    if (el.matches(':popover-open')) el.hidePopover();
+    el.showPopover();
+  } catch (_) {}
+}
+
 function showProgress(frac, text, cancellable = false) {
   const pill = document.getElementById('progressPill');
-  const wasHidden = pill.hidden;
-  pill.hidden = false;
+  const wasOpen = pill.matches(':popover-open');
   document.getElementById('progressText').textContent = text || 'Bezig…';
   const pct = Math.round(Math.min(1, Math.max(0.03, frac || 0.1)) * 100);
   document.getElementById('progressBarFill').style.width = `${pct}%`;
@@ -1213,20 +1230,27 @@ function showProgress(frac, text, cancellable = false) {
   const cancelBtn = document.getElementById('btnCancelProgress');
   if (cancelBtn) {
     cancelBtn.hidden = !cancellable;
-    if (wasHidden) {
+    if (!wasOpen) {
       cancelBtn.disabled = false;
       cancelBtn.textContent = 'Annuleren';
     }
   }
+  if (!wasOpen) {
+    promoteTopLayer(pill);
+  }
 }
 
 function hideProgress() {
-  document.getElementById('progressPill').hidden = true;
+  const pill = document.getElementById('progressPill');
+  hidePopoverSafe('progressPill');
   const cancelBtn = document.getElementById('btnCancelProgress');
   if (cancelBtn) {
     cancelBtn.disabled = false;
     cancelBtn.textContent = 'Annuleren';
     cancelBtn.hidden = true;
+  }
+  if (pill && typeof pill.hidePopover !== 'function') {
+    pill.hidden = true;
   }
 }
 
@@ -1235,11 +1259,30 @@ function showToast(kind, title, message, actions = []) {
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.innerHTML = `
-    <div class="toast-title"></div>
+    <div class="toast-head">
+      <div class="toast-title"></div>
+      <button type="button" class="toast-close" aria-label="Melding sluiten">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
     <div class="toast-msg"></div>
   `;
   el.querySelector('.toast-title').textContent = title;
   el.querySelector('.toast-msg').textContent = message;
+
+  const dismiss = () => {
+    const hadFocus = el.contains(document.activeElement);
+    const nextFocus = el.nextElementSibling?.querySelector('.toast-close')
+      || el.previousElementSibling?.querySelector('.toast-close');
+    el.remove();
+    if (stack.children.length === 0) {
+      hidePopoverSafe('toastStack');
+    } else if (hadFocus && nextFocus) {
+      nextFocus.focus();
+    }
+  };
+
+  el.querySelector('.toast-close').addEventListener('click', dismiss);
 
   if (actions.length) {
     const row = document.createElement('div');
@@ -1256,7 +1299,31 @@ function showToast(kind, title, message, actions = []) {
   }
 
   stack.appendChild(el);
-  setTimeout(() => el.remove(), actions.length ? 9000 : 4800);
+  // Promote toast stack to top of the Top Layer so it renders crisp above any open <dialog>!
+  promoteTopLayer(stack);
+
+  if (typeof document.ariaNotify === 'function') {
+    const announcement = `${title}. ${message}${actions.length ? ' Acties beschikbaar.' : ''}`;
+    try { document.ariaNotify(announcement); } catch (_) {}
+  }
+
+  const duration = actions.length ? 9000 : 5500;
+  let timerId = null;
+  const scheduleDismiss = () => {
+    clearTimeout(timerId);
+    timerId = setTimeout(() => {
+      if (el.matches(':hover') || el.contains(document.activeElement)) {
+        scheduleDismiss();
+      } else {
+        dismiss();
+      }
+    }, duration);
+  };
+  el.addEventListener('mouseenter', () => clearTimeout(timerId));
+  el.addEventListener('mouseleave', scheduleDismiss);
+  el.addEventListener('focusin', () => clearTimeout(timerId));
+  el.addEventListener('focusout', scheduleDismiss);
+  scheduleDismiss();
 }
 
 function openConfirm(title, message, okText, onConfirm) {

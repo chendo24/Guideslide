@@ -541,6 +541,18 @@ fn handle_ipc(
                         "ai-menu" => push_js(webview, "switch_view", json!({ "view": "editor", "popover": "ai" })),
                         "progress" => push_js(webview, "progress", json!({ "task": "ai_polish", "progress": 0.48, "text": "Stap 2 van 4 verbeteren…", "cancellable": true })),
                         "export" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "export" })),
+                        "export-toast" => {
+                            push_js(webview, "switch_view", json!({ "view": "editor", "modal": "export" }));
+                            push_js(
+                                webview,
+                                "toast",
+                                json!({
+                                    "kind": "success",
+                                    "title": "Huisstijl geïmporteerd",
+                                    "message": "Uit 'Sjabloon handleidingen.docx': Word-briefpapier (koptekst, voettekst & stijlen) gekoppeld, accentkleur en bedrijfslogo overgenomen."
+                                }),
+                            );
+                        }
                         "settings" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings" })),
                         "settings-ai" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "ai" })),
                         "dark" => push_js(webview, "force_theme", json!({ "dark": true })),
