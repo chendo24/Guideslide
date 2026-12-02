@@ -8,7 +8,6 @@ use std::path::Path;
 
 /// Exports an animated H.264 MP4 walkthrough video natively using
 /// Windows Media Foundation (`IMFSinkWriter`) at the user's chosen resolution, fps & bitrate.
-/// On macOS, the SwiftUI app uses `render_mp4_frames` directly with Apple's hardware `AVAssetWriter`.
 pub fn export_mp4(
     project: &Project,
     project_dir: &Path,
@@ -20,7 +19,7 @@ pub fn export_mp4(
     #[cfg(not(windows))]
     {
         let _ = (project, project_dir, output_path, quality, pace_secs, &mut on_progress);
-        return Err("Gebruik op macOS de ingebouwde AVFoundation H.264-encoder.".to_string());
+        return Err("MP4-export vereist Windows Media Foundation.".to_string());
     }
 
     #[cfg(windows)]
@@ -29,8 +28,7 @@ pub fn export_mp4(
     }
 }
 
-/// Cross-platform high-speed MP4 frame generator shared by BOTH Windows Media Foundation
-/// and macOS Apple Silicon `AVAssetWriter`!
+/// High-speed MP4 frame generator feeding Windows Media Foundation (`IMFSinkWriter`):
 /// - Parallel screenshot decoding & privacy blur via `std::thread::scope`
 /// - Pre-rendered static lower-third bar per step (1× instead of 120× per step)
 /// - Zero redundant zoom resampling on uncropped steps

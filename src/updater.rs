@@ -40,6 +40,7 @@ pub fn is_cancelled() -> bool {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum InstallMode {
+    MsixStore,
     Installed,
     Portable,
 }
@@ -47,10 +48,27 @@ pub enum InstallMode {
 impl InstallMode {
     pub fn label_nl(self) -> &'static str {
         match self {
+            InstallMode::MsixStore => "Microsoft Store (MSIX)",
             InstallMode::Installed => "Geïnstalleerde app",
             InstallMode::Portable => "Losse draagbare versie",
         }
     }
+}
+
+/// Returns `true` when GuideSlide is running inside a Windows MSIX / Microsoft Store package.
+/// Uses the official Win32 `GetCurrentPackageFullName` API.
+#[cfg(windows)]
+pub fn is_running_as_msix() -> bool {
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+    let mut len: u32 = 0;
+    let err = unsafe { GetCurrentPackageFullName(&mut len, windows::core::PWSTR::null()) };
+    err == ERROR_INSUFFICIENT_BUFFER && len > 0
+}
+
+#[cfg(not(windows))]
+pub fn is_running_as_msix() -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,8 +93,6 @@ pub struct UpdateManifest {
     pub release_url: String,
     pub installer: Option<UpdateAsset>,
     pub portable: Option<UpdateAsset>,
-    #[serde(default)]
-    pub macos_arm64: Option<UpdateAsset>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,24 +117,20 @@ pub struct PreparedUpdate {
     pub uses_installer: bool,
 }
 
-/// Detects whether this GuideSlide executable was installed via Inno Setup (next to `unins000.exe`)
-/// or is running as a standalone portable `.exe`.
+/// Detects whether GuideSlide is running from the Microsoft Store (MSIX),
+/// via Inno Setup (`unins000.exe`), or as a standalone portable `.exe`.
 pub fn detect_install_mode() -> InstallMode {
-    #[cfg(target_os = "macos")]
-    {
-        return InstallMode::Installed;
+    if is_running_as_msix() {
+        return InstallMode::MsixStore;
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                if dir.join("unins000.exe").exists() {
-                    return InstallMode::Installed;
-                }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("unins000.exe").exists() {
+                return InstallMode::Installed;
             }
         }
-        InstallMode::Portable
     }
+    InstallMode::Portable
 }
 
 /// Staging folder inside `%LOCALAPPDATA%\Guideslide\Guideslide\data\updates`
@@ -131,6 +143,9 @@ pub fn updates_dir() -> PathBuf {
 
 /// Removes leftover downloaded update installers and any prior portable `.old` backup on startup.
 pub fn cleanup_old_update_files() {
+    if is_running_as_msix() {
+        return;
+    }
     let dir = updates_dir();
     if dir.exists() {
         if let Ok(entries) = fs::read_dir(&dir) {
@@ -258,12 +273,24 @@ pub fn evaluate_manifest(
         return Err("Het update-overzicht bevat een ongeldig versienummer.".to_string());
     }
 
-    let update_available = is_newer_version(current_version, &latest_clean);
-    #[cfg(target_os = "macos")]
-    let (chosen_asset, uses_installer) = (manifest.macos_arm64, true);
+    if install_mode == InstallMode::MsixStore {
+        return Ok(UpdateCheckResult {
+            current_version: current_version.to_string(),
+            latest_version: current_version.to_string(),
+            update_available: false,
+            install_mode,
+            install_mode_label: install_mode.label_nl().to_string(),
+            notes: String::new(),
+            published_at: String::new(),
+            release_url: format!("https://github.com/{RELEASES_REPO}/releases/latest"),
+            download_asset: None,
+            uses_installer: false,
+        });
+    }
 
-    #[cfg(not(target_os = "macos"))]
+    let update_available = is_newer_version(current_version, &latest_clean);
     let (chosen_asset, uses_installer) = match install_mode {
+        InstallMode::MsixStore => (None, false),
         InstallMode::Installed => {
             if let Some(inst) = manifest.installer {
                 (Some(inst), true)
@@ -393,6 +420,9 @@ pub fn download_and_verify_update_with_prefix(
     allowed_prefix: &str,
     on_progress: &mut dyn FnMut(f32, String),
 ) -> Result<PreparedUpdate, String> {
+    if is_running_as_msix() || info.install_mode == InstallMode::MsixStore {
+        return Err("Updates worden automatisch beheerd via de Microsoft Store.".to_string());
+    }
     let asset = info
         .download_asset
         .as_ref()
@@ -409,9 +439,6 @@ pub fn download_and_verify_update_with_prefix(
     fs::create_dir_all(&dir)
         .map_err(|_| "Kon de tijdelijke updatemap niet aanmaken.".to_string())?;
 
-    #[cfg(target_os = "macos")]
-    let fallback_name = format!("GuideSlide-{}-macOS-arm64.dmg", info.latest_version);
-    #[cfg(not(target_os = "macos"))]
     let fallback_name = if info.uses_installer {
         format!("GuideSlide-Setup-{}.exe", info.latest_version)
     } else {
@@ -567,6 +594,9 @@ pub fn download_and_verify_update_with_prefix(
 
 /// Launches the verified update so GuideSlide can exit cleanly and restart on the new version.
 pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), String> {
+    if is_running_as_msix() {
+        return Err("Updates worden automatisch beheerd via de Microsoft Store.".to_string());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -622,19 +652,10 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), String> {
             Ok(())
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        // Open the SHA-256 verified DMG directly in Finder so the user can drag GuideSlide.app to Applications
-        std::process::Command::new("open")
-            .arg(&prepared.file_path)
-            .spawn()
-            .map_err(|_| format!("Kon het updatebestand voor v{} niet openen.", prepared.version))?;
-        Ok(())
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     {
         let _ = prepared;
-        Err("Automatisch bijwerken wordt alleen op Windows en macOS ondersteund.".to_string())
+        Err("Automatisch bijwerken wordt alleen op Windows ondersteund.".to_string())
     }
 }
 
@@ -735,35 +756,40 @@ mod tests {
     fn manifest_evaluation_selects_installer_or_portable_cleanly() {
         let valid_sha = "a".repeat(64);
         let manifest = UpdateManifest {
-            version: "0.6.0".to_string(),
-            tag: "v0.6.0".to_string(),
-            published_at: "2026-12-01T21:00:00Z".to_string(),
+            version: "0.7.0".to_string(),
+            tag: "v0.7.0".to_string(),
+            published_at: "2026-12-02T14:00:00Z".to_string(),
             notes: "Nieuwe functies".to_string(),
-            release_url: "https://github.com/chendo24/Guideslide/releases/tag/v0.6.0"
+            release_url: "https://github.com/chendo24/Guideslide/releases/tag/v0.7.0"
                 .to_string(),
             installer: Some(UpdateAsset {
-                name: "GuideSlide-Setup-0.6.0.exe".to_string(),
-                url: format!("{ALLOWED_DOWNLOAD_PREFIX}v0.6.0/GuideSlide-Setup-0.6.0.exe"),
+                name: "GuideSlide-Setup-0.7.0.exe".to_string(),
+                url: format!("{ALLOWED_DOWNLOAD_PREFIX}v0.7.0/GuideSlide-Setup-0.7.0.exe"),
                 sha256: valid_sha.clone(),
                 size: 4_000_000,
             }),
             portable: Some(UpdateAsset {
                 name: "Guideslide.exe".to_string(),
-                url: format!("{ALLOWED_DOWNLOAD_PREFIX}v0.6.0/Guideslide.exe"),
-                sha256: valid_sha.clone(),
-                size: 7_500_000,
-            }),
-            macos_arm64: Some(UpdateAsset {
-                name: "GuideSlide-0.6.0-macOS-arm64.dmg".to_string(),
-                url: format!("{ALLOWED_DOWNLOAD_PREFIX}v0.6.0/GuideSlide-0.6.0-macOS-arm64.dmg"),
+                url: format!("{ALLOWED_DOWNLOAD_PREFIX}v0.7.0/Guideslide.exe"),
                 sha256: valid_sha,
-                size: 18_000_000,
+                size: 7_500_000,
             }),
         };
 
+        let msix = evaluate_manifest(
+            manifest.clone(),
+            "0.6.2",
+            InstallMode::MsixStore,
+            false,
+            ALLOWED_DOWNLOAD_PREFIX,
+        )
+        .unwrap();
+        assert!(!msix.update_available);
+        assert!(msix.download_asset.is_none());
+
         let installed = evaluate_manifest(
             manifest.clone(),
-            "0.5.9",
+            "0.6.2",
             InstallMode::Installed,
             true,
             ALLOWED_DOWNLOAD_PREFIX,
@@ -771,47 +797,30 @@ mod tests {
         .unwrap();
         assert!(installed.update_available);
         assert!(installed.uses_installer);
-        #[cfg(target_os = "macos")]
         assert_eq!(
             installed.download_asset.as_ref().unwrap().name,
-            "GuideSlide-0.6.0-macOS-arm64.dmg"
-        );
-        #[cfg(not(target_os = "macos"))]
-        assert_eq!(
-            installed.download_asset.as_ref().unwrap().name,
-            "GuideSlide-Setup-0.6.0.exe"
+            "GuideSlide-Setup-0.7.0.exe"
         );
 
         let portable_rw = evaluate_manifest(
             manifest.clone(),
-            "0.5.9",
+            "0.6.2",
             InstallMode::Portable,
             true,
             ALLOWED_DOWNLOAD_PREFIX,
         )
         .unwrap();
         assert!(portable_rw.update_available);
-        #[cfg(target_os = "macos")]
-        {
-            assert!(portable_rw.uses_installer);
-            assert_eq!(
-                portable_rw.download_asset.as_ref().unwrap().name,
-                "GuideSlide-0.6.0-macOS-arm64.dmg"
-            );
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert!(!portable_rw.uses_installer);
-            assert_eq!(
-                portable_rw.download_asset.as_ref().unwrap().name,
-                "Guideslide.exe"
-            );
-        }
+        assert!(!portable_rw.uses_installer);
+        assert_eq!(
+            portable_rw.download_asset.as_ref().unwrap().name,
+            "Guideslide.exe"
+        );
 
         // Read-only portable dir safely falls back to the installer
         let portable_ro = evaluate_manifest(
             manifest,
-            "0.5.9",
+            "0.6.2",
             InstallMode::Portable,
             false,
             ALLOWED_DOWNLOAD_PREFIX,

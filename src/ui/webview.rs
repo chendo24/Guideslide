@@ -180,6 +180,7 @@ struct FullAppSnapshot {
     can_redo: bool,
     app_version: String,
     install_mode_label: String,
+    is_msix: bool,
     latest_update: Option<UpdateCheckResult>,
     effective_language: String,
     detected_system_language: String,
@@ -941,10 +942,11 @@ fn handle_ipc(
                     }
                 }
             }
-            let auto_check = shared
-                .lock()
-                .map(|s| s.settings.auto_check_updates)
-                .unwrap_or(true);
+            let auto_check = !updater::is_running_as_msix()
+                && shared
+                    .lock()
+                    .map(|s| s.settings.auto_check_updates)
+                    .unwrap_or(true);
             if !has_preview_arg && auto_check && !STARTUP_UPDATE_CHECKED.swap(true, Ordering::SeqCst)
             {
                 let p = proxy.clone();
@@ -2191,8 +2193,20 @@ fn handle_ipc(
                 }
             });
         }
-        // --- OTA Updates ---
+        // --- OTA Updates (disabled in Microsoft Store MSIX builds per Store Policy 10.2.5) ---
         "check_updates" => {
+            if updater::is_running_as_msix() {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({
+                        "kind": "info",
+                        "title": "Microsoft Store",
+                        "message": "Updates worden automatisch beheerd via de Microsoft Store."
+                    }),
+                );
+                return;
+            }
             push_js(
                 webview,
                 "update_status",
@@ -2208,6 +2222,18 @@ fn handle_ipc(
             });
         }
         "install_update" => {
+            if updater::is_running_as_msix() {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({
+                        "kind": "info",
+                        "title": "Microsoft Store",
+                        "message": "Updates worden automatisch beheerd via de Microsoft Store."
+                    }),
+                );
+                return;
+            }
             if recorder.is_some() {
                 push_js(
                     webview,
@@ -3141,6 +3167,7 @@ fn push_snapshot(
         can_redo,
         app_version: updater::CURRENT_VERSION.to_string(),
         install_mode_label: updater::detect_install_mode().label_nl().to_string(),
+        is_msix: updater::is_running_as_msix(),
         latest_update,
         effective_language,
         detected_system_language,

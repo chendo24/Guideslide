@@ -18,8 +18,9 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.6.0',
+  appVersion: '0.7.0',
   installModeLabel: '',
+  isMsix: false,
   latestUpdate: null,
   updateChecking: false,
   updateError: null,
@@ -334,6 +335,7 @@ window.__gs_receive = function (msg) {
       state.canRedo = Boolean(data.can_redo);
       if (data.app_version) state.appVersion = data.app_version;
       if (data.install_mode_label) state.installModeLabel = data.install_mode_label;
+      state.isMsix = Boolean(data.is_msix);
       if (data.latest_update !== undefined) state.latestUpdate = data.latest_update;
       if (data.effective_language) state.effectiveLanguage = data.effective_language;
       if (data.detected_system_language) state.detectedSystemLanguage = data.detected_system_language;
@@ -1964,6 +1966,22 @@ function syncUpdatesTab() {
 
   verEl.textContent = `GuideSlide v${state.appVersion}`;
   if (modeEl) modeEl.textContent = state.installModeLabel || 'Windows-app';
+
+  const autoCheckRow = document.getElementById('setAutoCheckUpdates')?.closest('.toggle-row');
+  if (state.isMsix) {
+    badgeEl.classList.add('ready');
+    badgeEl.textContent = 'Automatisch via Microsoft Store ✓';
+    if (textEl) {
+      textEl.textContent = 'GuideSlide is geïnstalleerd via de Microsoft Store. Nieuwe versies worden automatisch en veilig door Microsoft bijgewerkt.';
+    }
+    if (installBtn) installBtn.hidden = true;
+    if (checkBtn) checkBtn.hidden = true;
+    if (notesDet) notesDet.hidden = true;
+    if (autoCheckRow) autoCheckRow.hidden = true;
+    return;
+  }
+  if (checkBtn) checkBtn.hidden = false;
+  if (autoCheckRow) autoCheckRow.hidden = false;
 
   if (state.updateChecking) {
     badgeEl.classList.remove('ready');

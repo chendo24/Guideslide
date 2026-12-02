@@ -20,27 +20,6 @@ impl FontSet {
     }
 
     pub fn load() -> Self {
-        #[cfg(target_os = "macos")]
-        let (reg_paths, bold_paths, fb_paths): (&[&str], &[&str], &[&str]) = (
-            &[
-                "/System/Library/Fonts/Supplemental/Arial.ttf",
-                "/System/Library/Fonts/SFNS.ttf",
-                "/System/Library/Fonts/Helvetica.ttc",
-                "/System/Library/Fonts/HelveticaNeue.ttc",
-            ],
-            &[
-                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-                "/System/Library/Fonts/SFNS.ttf",
-                "/System/Library/Fonts/Helvetica.ttc",
-            ],
-            &[
-                "/System/Library/Fonts/Apple Symbols.ttf",
-                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-                "/System/Library/Fonts/Supplemental/Arial.ttf",
-            ],
-        );
-
-        #[cfg(not(target_os = "macos"))]
         let (reg_paths, bold_paths, fb_paths): (&[&str], &[&str], &[&str]) = (
             &[
                 r"C:\Windows\Fonts\segoeui.ttf",

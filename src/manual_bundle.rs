@@ -68,7 +68,7 @@ fn safe_image_ext<'a>(path: &Path) -> &'a str {
 }
 
 fn validate_screenshot_entry_path(rel: &str) -> Result<String, String> {
-    // Normalize any legacy Windows path separator for seamless Windows <-> macOS interchange
+    // Normalize path separators for clean portable ZIP archive keys
     let normalized = rel.trim().replace('\\', "/");
     let trimmed = normalized.as_str();
     if !trimmed.starts_with("screenshots/")
@@ -499,14 +499,14 @@ mod tests {
     }
 
     #[test]
-    fn imports_cross_platform_windows_and_macos_screenshot_paths_cleanly() {
+    fn imports_backslash_and_forward_slash_screenshot_paths_cleanly() {
         let base = std::env::temp_dir().join(format!(
-            "guideslide-manual-xplat-{}",
+            "guideslide-manual-paths-{}",
             uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&base).unwrap();
 
-        let bundle = base.join("CrossPlatform.guideslide");
+        let bundle = base.join("PortablePaths.guideslide");
         {
             let f = File::create(&bundle).unwrap();
             let mut z = ZipWriter::new(f);
@@ -515,17 +515,17 @@ mod tests {
                 app: BUNDLE_APP_ID.to_string(),
                 kind: BUNDLE_KIND.to_string(),
                 format_version: 1,
-                exported_by_version: "0.6.0".to_string(),
+                exported_by_version: "0.7.0".to_string(),
                 exported_at: "2026-12-02T00:00:00Z".to_string(),
             };
             z.start_file("manifest.json", opts).unwrap();
             z.write_all(serde_json::to_string(&m).unwrap().as_bytes())
                 .unwrap();
 
-            let mut proj = Project::new("Mac <-> Windows Handleiding", BrandingConfig::default());
-            let mut s1 = Step::new_manual("Vanaf Windows", "Pad met backslashes.");
+            let mut proj = Project::new("Pad-normalisatie Handleiding", BrandingConfig::default());
+            let mut s1 = Step::new_manual("Backslash pad", "Pad met backslashes.");
             s1.screenshot_file = Some(r"screenshots\dia_001.png".to_string());
-            let mut s2 = Step::new_manual("Vanaf macOS", "Pad met forward slashes.");
+            let mut s2 = Step::new_manual("Forward-slash pad", "Pad met forward slashes.");
             s2.screenshot_file = Some("screenshots/dia_002.png".to_string());
             proj.steps = vec![s1, s2];
 
@@ -533,9 +533,9 @@ mod tests {
             z.write_all(serde_json::to_string(&proj).unwrap().as_bytes())
                 .unwrap();
             z.start_file("screenshots/dia_001.png", opts).unwrap();
-            z.write_all(b"\x89PNG-WIN").unwrap();
+            z.write_all(b"\x89PNG-ONE").unwrap();
             z.start_file("screenshots/dia_002.png", opts).unwrap();
-            z.write_all(b"\x89PNG-MAC").unwrap();
+            z.write_all(b"\x89PNG-TWO").unwrap();
             z.finish().unwrap();
         }
 
@@ -553,8 +553,8 @@ mod tests {
         );
         let p1 = Project::resolve_screenshot_path(&new_dir, &imported.steps[0]).unwrap();
         let p2 = Project::resolve_screenshot_path(&new_dir, &imported.steps[1]).unwrap();
-        assert_eq!(fs::read(p1).unwrap(), b"\x89PNG-WIN");
-        assert_eq!(fs::read(p2).unwrap(), b"\x89PNG-MAC");
+        assert_eq!(fs::read(p1).unwrap(), b"\x89PNG-ONE");
+        assert_eq!(fs::read(p2).unwrap(), b"\x89PNG-TWO");
 
         let _ = fs::remove_dir_all(&base);
     }

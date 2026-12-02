@@ -1,4 +1,4 @@
-name: Build & Release GuideSlide (Windows x64 + macOS Apple Silicon)
+name: Build & Release GuideSlide (Windows x64 MSIX + Installer + Portable)
 
 on:
   push:
@@ -7,16 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to publish (e.g. v0.6.0)"
+        description: "Release tag to publish (e.g. v0.7.0)"
         required: true
-        default: "v0.6.0"
+        default: "v0.7.0"
 
 permissions:
   contents: write
 
 jobs:
   build-windows:
-    name: Build Windows x64 (Installer + Portable)
+    name: Build Windows x64 (MSIX + Installer + Portable)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -88,6 +88,20 @@ jobs:
           $info = Get-Item "Guideslide.exe"
           Write-Host "Standalone Guideslide.exe ready: $($info.Length) bytes"
 
+      - name: Build Microsoft Store MSIX Package (GuideSlide-x64.msix)
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          & ".\msix\build-msix.ps1" -ExePath ".\Guideslide.exe" -OutDir "."
+          $msix = Get-ChildItem -Filter "GuideSlide-*-x64.msix" | Select-Object -First 1
+          if (-not $msix) { throw "MSIX package not found after build!" }
+          Write-Host "Microsoft Store MSIX ready: $($msix.Name) ($($msix.Length) bytes)"
+          Add-Content -Path $env:GITHUB_ENV -Value "MSIX_FILE=$($msix.Name)" -Encoding utf8
+
       - name: Sign Guideslide.exe (optional Windows Authenticode)
         shell: pwsh
         env:
@@ -126,7 +140,7 @@ jobs:
               Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
             }
           } else {
-            Write-Host "Geen code-signing secrets geconfigureerd — Guideslide.exe wordt ongetekend verpakt."
+            Write-Host "Geen externe code-signing secrets geconfigureerd — Microsoft Store tekent de MSIX automatisch bij upload."
           }
 
       - name: Build & verify Windows Installer (GuideSlide-Setup.exe)
@@ -167,7 +181,6 @@ jobs:
           # Automated silent install + clean uninstall verification (keep & purge)
           $testInstallDir = Join-Path $env:RUNNER_TEMP "gs-install-test"
           $localAppDataGs = Join-Path $env:LOCALAPPDATA "Guideslide"
-          $roamingAppDataGs = Join-Path $env:APPDATA "Guideslide"
           $docsDir = [Environment]::GetFolderPath("MyDocuments")
           $manualsDir = Join-Path $docsDir "Guideslide-Projecten"
           $sampleManual = Join-Path $manualsDir "test_handleiding\project.json"
@@ -240,42 +253,13 @@ jobs:
         with:
           name: windows-release-assets
           path: |
-            Guideslide.exe
+            GuideSlide-*-x64.msix
             GuideSlide-Setup-*.exe
-
-  build-macos:
-    name: Build macOS Apple Silicon (M-series ARM64 DMG)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust Apple Silicon toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-
-      - name: Cache Cargo registry & build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run Rust core unit tests on Apple Silicon
-        run: cargo test --lib --target aarch64-apple-darwin
-
-      - name: Build Rust core (Metal GPU) + Native SwiftUI App + DMG
-        run: |
-          chmod +x macos/scripts/package_dmg.sh
-          ./macos/scripts/package_dmg.sh
-          ls -lh target/macos-dist/
-
-      - name: Upload macOS ARM64 DMG Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-release-assets
-          path: target/macos-dist/GuideSlide-*-macOS-arm64.dmg
+            Guideslide.exe
 
   publish-release:
     name: Publish Open-Source GitHub Release & OTA Manifest
-    needs: [build-windows, build-macos]
+    needs: [build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -287,13 +271,7 @@ jobs:
           name: windows-release-assets
           path: release-dist
 
-      - name: Download macOS Apple Silicon artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: macos-release-assets
-          path: release-dist
-
-      - name: Generate SHA256SUMS.txt and Open-Source OTA latest.json
+      - name: Generate SHA256SUMS.txt and OTA latest.json
         shell: bash
         run: |
           set -euo pipefail
@@ -309,26 +287,32 @@ jobs:
           PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
           cd release-dist
+          MSIX_FILE="$(ls GuideSlide-*-x64.msix | head -n1)"
           INST_FILE="$(ls GuideSlide-Setup-*.exe | head -n1)"
           PORT_FILE="Guideslide.exe"
-          MAC_FILE="$(ls GuideSlide-*-macOS-arm64.dmg | head -n1)"
 
+          MSIX_SHA="$(sha256sum "$MSIX_FILE" | awk '{print $1}')"
+          MSIX_SIZE="$(stat -c%s "$MSIX_FILE")"
           INST_SHA="$(sha256sum "$INST_FILE" | awk '{print $1}')"
           INST_SIZE="$(stat -c%s "$INST_FILE")"
           PORT_SHA="$(sha256sum "$PORT_FILE" | awk '{print $1}')"
           PORT_SIZE="$(stat -c%s "$PORT_FILE")"
-          MAC_SHA="$(sha256sum "$MAC_FILE" | awk '{print $1}')"
-          MAC_SIZE="$(stat -c%s "$MAC_FILE")"
 
-          sha256sum "$INST_FILE" "$PORT_FILE" "$MAC_FILE" > SHA256SUMS.txt
+          sha256sum "$MSIX_FILE" "$INST_FILE" "$PORT_FILE" > SHA256SUMS.txt
 
           cat > latest.json <<EOF
           {
             "version": "${VER}",
             "tag": "${TAG}",
             "published_at": "${PUBLISHED_AT}",
-            "notes": "GuideSlide ${TAG} voor Windows en macOS: strak nieuw Apple-app-icoon zonder witte rand, grotere en stabielere UI zonder verspringende knoppen, meer iconen, 1-klik toestemming vernieuwen op macOS en expliciet toestemmingsscherm op Windows.",
+            "notes": "GuideSlide ${TAG} voor Windows 10/11: volledig ingericht op Microsoft Store (MSIX) met automatische Store-updates, expliciet toestemmingsscherm bij opname en vernieuwd app-icoon.",
             "release_url": "https://github.com/${REPO}/releases/tag/${TAG}",
+            "msix": {
+              "name": "${MSIX_FILE}",
+              "url": "${BASE_URL}/${MSIX_FILE}",
+              "sha256": "${MSIX_SHA}",
+              "size": ${MSIX_SIZE}
+            },
             "installer": {
               "name": "${INST_FILE}",
               "url": "${BASE_URL}/${INST_FILE}",
@@ -340,12 +324,6 @@ jobs:
               "url": "${BASE_URL}/${PORT_FILE}",
               "sha256": "${PORT_SHA}",
               "size": ${PORT_SIZE}
-            },
-            "macos_arm64": {
-              "name": "${MAC_FILE}",
-              "url": "${BASE_URL}/${MAC_FILE}",
-              "sha256": "${MAC_SHA}",
-              "size": ${MAC_SIZE}
             }
           }
           EOF
@@ -353,8 +331,8 @@ jobs:
           cat SHA256SUMS.txt
           cat latest.json
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "MSIX_FILE=${MSIX_FILE}" >> "$GITHUB_ENV"
           echo "INST_FILE=${INST_FILE}" >> "$GITHUB_ENV"
-          echo "MAC_FILE=${MAC_FILE}" >> "$GITHUB_ENV"
 
       - name: Publish Release to Open-Source chendo24/Guideslide
         env:
@@ -365,30 +343,25 @@ jobs:
           cd release-dist
 
           NOTES=$(cat <<EOF
-          ## GuideSlide ${TAG} — Open-Source (Windows x64 & macOS Apple Silicon)
+          ## GuideSlide ${TAG} — Windows 10/11 (Microsoft Store MSIX & Standalone)
 
           ### Downloads
-          - **Windows (aanbevolen):** \`${INST_FILE}\` — nette installatie, \`.guideslide\` & \`.gsconfig\` koppeling en schone de-installatie
-          - **Windows (portable):** \`Guideslide.exe\` — direct starten zonder installatie
-          - **macOS Apple Silicon (M1/M2/M3/M4):** \`${MAC_FILE}\` — native SwiftUI + Rust app met Metal GPU AI, ScreenCaptureKit, Apple Vision OCR & hardware H.264-video
+          - **Microsoft Store MSIX-pakket:** \`${MSIX_FILE}\` — klaar voor Microsoft Partner Center / Microsoft Store (automatisch digitaal ondertekend door Microsoft, zonder SmartScreen-melding)
+          - **Windows Installer:** \`${INST_FILE}\` — nette installatie met \`.guideslide\` & \`.gsconfig\` koppeling en schone de-installatie
+          - **Windows Portable:** \`Guideslide.exe\` — losse single-file executable zonder installatie
 
           ### Nieuw in ${TAG}
-          - **Nieuw Apple-HIG app-icoon (macOS & Windows)**: Exact 824×824 squircle op 1024×1024 transparant canvas zonder witte rand, in precies dezelfde Dock-grootte als andere macOS-apps.
-          - **Volledig stabiele, grotere en icoonrijkere UI**: Geen verticaal afgebroken teksten (`Sjabloon:`) meer, geen verspringende knoppen of balken bij het klikken, strakke ☀/🌙 icoon-schakelaar naast Instellingen op zowel Mac als Windows, en goed leesbare macOS-knoppen.
-          - **1-klik toestemming vernieuwen op macOS**: Knop *Vernieuw toestemming & herstart* om verlopen macOS-toestemmingen na een update met één klik op te frissen.
-          - **Expliciet toestemmingsscherm op Windows**: Vraagt eerst netjes om toestemming vóórdat scherm- of klikopname start, met optionele keuze om typen/toetsenbord uit te schakelen voor alleen klik-opnames.
-
-          ### Cross-platform & OTA
-          - \`.guideslide\` handleidingen en \`.gsconfig\` sjablonen zijn 100% uitwisselbaar tussen Windows en macOS.
-          - Automatische OTA-updates draaien rechtstreeks vanuit deze open-source repository met SHA-256 verificatie (\`latest.json\` & \`SHA256SUMS.txt\`).
+          - **Volledige Microsoft Store (MSIX)-ondersteuning**: Inclusief officieel \`AppxManifest.xml\`, 20 schaal- en taakbalk-iconen (\`resources.pri\`), \`.guideslide\`/\`.gsconfig\`-bestandskoppelingen en automatische Store-detectie (Microsoft Store Policy 10.2.5 compliant).
+          - **Expliciet toestemmingsscherm op Windows**: Vraagt altijd eerst om toestemming vóór scherm- of klikopname start, met keuze voor klik-only modus (zonder toetsenbord-hook).
+          - **Vernieuwd icoon & zijbalk**: Strak nieuw GuideSlide-icoon en compacte ☀/🌙 schakelaar naast Instellingen.
           EOF
           )
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$INST_FILE" "Guideslide.exe" "$MAC_FILE" "SHA256SUMS.txt" "latest.json" --clobber
+            gh release upload "$TAG" "$MSIX_FILE" "$INST_FILE" "Guideslide.exe" "SHA256SUMS.txt" "latest.json" --clobber
             gh release edit "$TAG" --title "GuideSlide ${TAG}" --notes "$NOTES"
           else
-            gh release create "$TAG" "$INST_FILE" "Guideslide.exe" "$MAC_FILE" "SHA256SUMS.txt" "latest.json" \
+            gh release create "$TAG" "$MSIX_FILE" "$INST_FILE" "Guideslide.exe" "SHA256SUMS.txt" "latest.json" \
               --title "GuideSlide ${TAG}" \
               --notes "$NOTES"
           fi

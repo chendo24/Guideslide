@@ -726,7 +726,7 @@ pub fn polish_project_with_ai(
 
 /// Fast, resilient, screenshot-aware 100% local rewriting & visual quality audit (20 languages).
 /// - Runs local OCR + visual checks on every photo (~0.1s/photo)
-/// - Uses prefix KV-cache + Q4_K_M SIMD / Apple Metal kernels
+/// - Uses prefix KV-cache + Q4_K_M SIMD kernels
 /// - NEVER crashes/aborts the whole manual if a single step times out — falls back cleanly per step!
 pub fn polish_project_with_ai_with_progress(
     project: &Project,
@@ -811,7 +811,7 @@ pub fn polish_single_step_with_ai_with_progress(
 }
 
 /// Core shared AI rewrite pipeline accepting precomputed OCR analyses (used by both Windows WinRT OCR
-/// and macOS Apple Vision OCR). When `single_step_idx` is `Some(i)`, rewrites ONLY dia `i`!
+/// Runs photo-check + optional local AI rewrite (when `single_step_idx` is `Some(i)`, rewrites ONLY dia `i`!).
 pub fn polish_project_with_precomputed_analyses(
     project: &Project,
     cfg: &AiConfig,

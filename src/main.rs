@@ -34,10 +34,7 @@ fn main() {
 
     #[cfg(not(windows))]
     {
-        println!(
-            "GuideSlide Core v{} — start de native macOS SwiftUI-app (GuideSlide.app) uit macos/.",
-            env!("CARGO_PKG_VERSION")
-        );
+        eprintln!("GuideSlide v{} vereist Windows 10 of Windows 11.", env!("CARGO_PKG_VERSION"));
         return;
     }
 

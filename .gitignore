@@ -2,8 +2,6 @@
 /test-exports
 /test-exports-release
 /voorbeeld-exports
-/macos/.build
-/macos/.swiftpm
 **/*.rs.bk
 *.pdb
 .DS_Store

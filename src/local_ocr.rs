@@ -12,7 +12,7 @@ pub struct LocalOcrButtonResult {
 }
 
 /// Complete local visual understanding + quality check result for a single step's screenshot.
-/// Runs 100% locally via Windows' built-in signed `Windows.Media.Ocr` (or macOS Apple Vision)
+/// Runs 100% locally via Windows' built-in signed `Windows.Media.Ocr`
 /// + Rust pixel analysis (0 MB extra download, ~80-150 ms per screenshot, zero cloud calls).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]

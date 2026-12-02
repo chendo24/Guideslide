@@ -1,7 +1,7 @@
 //! GuideSlide internationalization (i18n) — automatic OS language detection
 //! plus metadata for the 20 most popular languages worldwide.
 
-/// Embedded 20-language UI translation table shared between Windows WebView2 and macOS SwiftUI.
+/// Embedded 20-language UI translation table for Windows WebView2.
 pub const TRANSLATIONS_JSON: &str = include_str!("i18n_translations.json");
 
 #[derive(Debug, Clone, Copy)]
@@ -105,36 +105,7 @@ pub fn detect_system_language() -> &'static str {
     "en"
 }
 
-#[cfg(target_os = "macos")]
-pub fn detect_system_language() -> &'static str {
-    // Query macOS preferred languages via `defaults read -g AppleLanguages` first (works in GUI apps where LANG is unset)
-    if let Ok(out) = std::process::Command::new("defaults")
-        .args(["read", "-g", "AppleLanguages"])
-        .output()
-    {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            for line in txt.lines() {
-                let cleaned = line
-                    .trim()
-                    .trim_matches(|c| c == '(' || c == ')' || c == ',' || c == '"');
-                if cleaned.len() >= 2 && cleaned.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-                    return map_locale_to_lang(cleaned);
-                }
-            }
-        }
-    }
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(var) {
-            if !val.trim().is_empty() {
-                return map_locale_to_lang(&val);
-            }
-        }
-    }
-    "en"
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 pub fn detect_system_language() -> &'static str {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(var) {
@@ -151,21 +122,6 @@ pub fn resolve_effective_language(pref: &str) -> &'static str {
     let norm = normalize_language_pref(pref);
     if norm == "auto" {
         detect_system_language()
-    } else {
-        norm
-    }
-}
-
-/// Resolves using an explicitly supplied OS locale string (used by macOS SwiftUI `Locale.preferredLanguages`).
-#[allow(dead_code)]
-pub fn resolve_effective_language_with_os_locale(pref: &str, os_locale: Option<&str>) -> &'static str {
-    let norm = normalize_language_pref(pref);
-    if norm == "auto" {
-        if let Some(loc) = os_locale.filter(|s| !s.trim().is_empty()) {
-            map_locale_to_lang(loc)
-        } else {
-            detect_system_language()
-        }
     } else {
         norm
     }

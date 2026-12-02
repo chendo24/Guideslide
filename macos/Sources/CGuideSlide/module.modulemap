@@ -1,4 +1,0 @@
-module CGuideSlide [system] {
-    header "include/guideslide_core.h"
-    export *
-}
