@@ -47,15 +47,15 @@ cp "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/GuideSlide"
 chmod +x "$APP_BUNDLE/Contents/MacOS/GuideSlide"
 sed "s/__APP_VERSION__/${APP_VERSION}/g" "$MACOS_DIR/Resources/Info.plist" > "$APP_BUNDLE/Contents/Info.plist"
 
-# 4. Generate crisp Retina AppIcon.icns (prefer 1024px SVG rasterization, fallback to PNG)
+# 4. Generate crisp Retina AppIcon.icns matching Windows brand blue icon (1024px SVG rasterization, fallback to PNG)
 ICON_SRC="$ROOT_DIR/assets/guideslide-icon-256.png"
-ICON_SVG="$ROOT_DIR/assets/guideslide-icon.svg"
+ICON_SVG="$ROOT_DIR/assets/guideslide-icon-blue.svg"
 if [[ -f "$ICON_SVG" ]] && command -v qlmanage >/dev/null 2>&1; then
   TMP_SVG_DIR="$DIST_DIR/svg-render"
   mkdir -p "$TMP_SVG_DIR"
   qlmanage -t -s 1024 -o "$TMP_SVG_DIR" "$ICON_SVG" >/dev/null 2>&1 || true
-  if [[ -f "$TMP_SVG_DIR/guideslide-icon.svg.png" ]]; then
-    ICON_SRC="$TMP_SVG_DIR/guideslide-icon.svg.png"
+  if [[ -f "$TMP_SVG_DIR/guideslide-icon-blue.svg.png" ]]; then
+    ICON_SRC="$TMP_SVG_DIR/guideslide-icon-blue.svg.png"
   fi
 fi
 if [[ -f "$ICON_SRC" ]]; then
