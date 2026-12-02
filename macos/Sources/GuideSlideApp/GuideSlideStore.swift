@@ -4,14 +4,69 @@ import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum GSStudioScreen {
+enum GSStudioScreen: Equatable {
     case library
     case editor
 }
 
-enum GSEditorMode {
+enum GSEditorMode: String, CaseIterable, Equatable {
     case slide
     case document
+}
+
+enum GSSettingsSection: String, CaseIterable, Identifiable {
+    case templates
+    case ai
+    case general
+    case updates
+
+    var id: String { rawValue }
+}
+
+enum GSActiveTask: Equatable {
+    case aiInstall(id: UUID, preset: String, progress: Double, message: String)
+    case aiPolish(id: UUID, singleStepId: String?, progress: Double, message: String)
+    case export(id: UUID, format: String, progress: Double, message: String)
+    case updateDownload(id: UUID, version: String, progress: Double, message: String)
+
+    var taskId: UUID {
+        switch self {
+        case .aiInstall(let id, _, _, _): return id
+        case .aiPolish(let id, _, _, _): return id
+        case .export(let id, _, _, _): return id
+        case .updateDownload(let id, _, _, _): return id
+        }
+    }
+
+    var progress: Double {
+        switch self {
+        case .aiInstall(_, _, let p, _): return p
+        case .aiPolish(_, _, let p, _): return p
+        case .export(_, _, let p, _): return p
+        case .updateDownload(_, _, let p, _): return p
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .aiInstall(_, _, _, let m): return m
+        case .aiPolish(_, _, _, let m): return m
+        case .export(_, _, _, let m): return m
+        case .updateDownload(_, _, _, let m): return m
+        }
+    }
+
+    var canCancel: Bool {
+        switch self {
+        case .aiInstall, .aiPolish, .updateDownload: return true
+        case .export(_, let fmt, _, _): return fmt == "mp4"
+        }
+    }
+}
+
+struct GSExportResult: Equatable {
+    let format: String
+    let fileURL: URL
 }
 
 struct GSToast: Identifiable, Equatable {
@@ -21,11 +76,40 @@ struct GSToast: Identifiable, Equatable {
     let message: String
 }
 
-struct GSProgressBanner: Equatable {
-    let task: String
-    var progress: Double
-    var message: String
-    var canCancel: Bool
+/// Thread-safe, `@ObservationIgnored` image cache so reading/writing images NEVER mutates
+/// SwiftUI `@Observable` state inside `View.body`!
+final class GSImageCache: @unchecked Sendable {
+    private let stepCache = NSCache<NSString, NSImage>()
+    private let coverCache = NSCache<NSString, NSImage>()
+
+    init() {
+        stepCache.countLimit = 48
+        coverCache.countLimit = 40
+    }
+
+    func getStep(_ key: String) -> NSImage? {
+        stepCache.object(forKey: key as NSString)
+    }
+
+    func setStep(_ key: String, image: NSImage) {
+        stepCache.setObject(image, forKey: key as NSString)
+    }
+
+    func getCover(_ key: String) -> NSImage? {
+        coverCache.object(forKey: key as NSString)
+    }
+
+    func setCover(_ key: String, image: NSImage) {
+        coverCache.setObject(image, forKey: key as NSString)
+    }
+
+    func clearAllSteps() {
+        stepCache.removeAllObjects()
+    }
+
+    func clearAllCovers() {
+        coverCache.removeAllObjects()
+    }
 }
 
 @Observable
@@ -34,7 +118,16 @@ final class GuideSlideStore {
     let bridge: RustBridge
     let l10n = L10n()
     let recorder = MacRecorderService()
-    private let floatingBar = FloatingRecorderPanelController()
+    @ObservationIgnored private let floatingBar = FloatingRecorderPanelController()
+    @ObservationIgnored private let imageCache = GSImageCache()
+    @ObservationIgnored private weak var studioWindow: NSWindow?
+
+    // Pending text save flush callback registered by active editor view
+    @ObservationIgnored var pendingTextFlush: (() -> Void)?
+
+    // Active task cancellation flag for MP4 & Vision OCR
+    @ObservationIgnored private let taskCancelLock = NSLock()
+    @ObservationIgnored private var mp4Cancelled = false
 
     var snapshot: GSCoreSnapshot
     var screen: GSStudioScreen = .editor
@@ -42,21 +135,27 @@ final class GuideSlideStore {
     var showCoverEditor: Bool = false
 
     var showExportSheet: Bool = false
-    var showSettingsSheet: Bool = false
-    var settingsTab: Int = 0
-    var showPermissionAlert: Bool = false
+    var showPermissionsSheet: Bool = false
+    var settingsSection: GSSettingsSection = .templates
+    var pendingRecordFreshManual: Bool = false
 
     var isRecording: Bool = false
     var isRecordingPaused: Bool = false
+    var lastRecordedToastText: String?
 
-    var progressBanner: GSProgressBanner?
+    var activeTask: GSActiveTask?
+    var lastExportResult: GSExportResult?
+    var isCheckingUpdates: Bool = false
     var toast: GSToast?
     var updateInfo: GSUpdateCheckResult?
-    var imageRevision: Int = 0
 
-    // Bounded in-memory image caches
-    private var stepImageCache: [String: NSImage] = [:]
-    private var coverImageCache: [String: NSImage] = [:]
+    /// Per-step cache version token so editing Dia 3 only re-renders Dia 3 (never nukes all 30 steps).
+    var stepImageRevisions: [String: Int] = [:]
+    var coverRevision: Int = 0
+
+    var appTint: Color {
+        snapshot.settings.branding.readableControlColor(darkMode: snapshot.settings.dark_mode)
+    }
 
     init() {
         let locale = L10n.preferredOSLocale
@@ -71,9 +170,15 @@ final class GuideSlideStore {
 
         if snapshot.settings.auto_check_updates {
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                try? await Task.sleep(nanoseconds: 2_200_000_000)
                 await self?.checkForUpdates(manual: false)
             }
+        }
+    }
+
+    func registerStudioWindow(_ window: NSWindow?) {
+        if let w = window, !(w is NSPanel) {
+            studioWindow = w
         }
     }
 
@@ -99,6 +204,9 @@ final class GuideSlideStore {
             if let er = evt.elementRect {
                 payload["element_rect"] = ["x": er.x, "y": er.y, "w": er.w, "h": er.h]
             }
+            if let wr = evt.windowRect {
+                payload["window_rect"] = ["x": wr.x, "y": wr.y, "w": wr.w, "h": wr.h]
+            }
             if let t = evt.typedText { payload["typed_text"] = t }
             if let c = evt.clipboardText { payload["clipboard_text"] = c }
             if let png = evt.imagePNG {
@@ -106,33 +214,72 @@ final class GuideSlideStore {
                 payload["image_width"] = evt.imageWidth
                 payload["image_height"] = evt.imageHeight
             }
-            self.dispatch("append_recorded_step", payload: payload, refreshImages: true)
+            let env = self.dispatch("append_recorded_step", payload: payload, invalidateStepId: nil, invalidateAllImages: false)
+            if let sid = env?.extra?.step_id {
+                self.invalidateStepImage(sid)
+            }
+            if let title = env?.extra?.title, !title.isEmpty {
+                self.flashRecordedHudChip(title)
+            }
         }
 
         recorder.onUpgradeDoubleClick = { [weak self] in
             self?.dispatch("upgrade_last_double_click", payload: [:])
         }
 
-        recorder.onUpgradeTypedText = { [weak self] text, isPwd, png in
+        recorder.onUpgradeTypedText = { [weak self] text, isPwd, appName, png in
             guard let self else { return }
             var payload: [String: Any] = [
                 "typed_text": text,
-                "is_password": isPwd
+                "is_password": isPwd,
+                "app_name": appName
             ]
             if let png {
                 payload["image_png_base64"] = png.base64EncodedString()
             }
-            self.dispatch("upgrade_last_typed_text", payload: payload, refreshImages: true)
+            self.dispatch("upgrade_last_typed_text", payload: payload)
+            if let lastId = self.snapshot.project.steps.last?.id {
+                self.invalidateStepImage(lastId)
+            }
         }
     }
 
-    // MARK: - Dispatch helper
+    private func flashRecordedHudChip(_ text: String) {
+        lastRecordedToastText = text
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if self?.lastRecordedToastText == text {
+                self?.lastRecordedToastText = nil
+            }
+        }
+    }
+
+    // MARK: - Dispatch & Cache Invalidation
+
+    func invalidateStepImage(_ stepId: String) {
+        stepImageRevisions[stepId, default: 0] += 1
+        imageCache.clearAllSteps()
+    }
+
+    func invalidateAllImages() {
+        imageCache.clearAllSteps()
+        imageCache.clearAllCovers()
+        for step in snapshot.project.steps {
+            stepImageRevisions[step.id, default: 0] += 1
+        }
+        coverRevision += 1
+    }
+
+    func stepRevision(for stepId: String) -> Int {
+        stepImageRevisions[stepId, default: 0]
+    }
 
     @discardableResult
     func dispatch(
         _ cmd: String,
         payload: [String: Any] = [:],
-        refreshImages: Bool = false,
+        invalidateStepId: String? = nil,
+        invalidateAllImages: Bool = false,
         showMessageToast: Bool = false
     ) -> GSResponseEnvelope? {
         do {
@@ -141,17 +288,17 @@ final class GuideSlideStore {
                 self.snapshot = snap
                 syncLocalization()
             }
-            if refreshImages {
-                stepImageCache.removeAll()
-                coverImageCache.removeAll()
-                imageRevision += 1
+            if invalidateAllImages {
+                self.invalidateAllImages()
+            } else if let sid = invalidateStepId {
+                self.invalidateStepImage(sid)
             }
             if showMessageToast, let msg = env.message, !msg.isEmpty {
                 showToast(kind: "success", title: "GuideSlide", message: msg)
             }
             return env
         } catch {
-            showToast(kind: "error", title: l10n.t("error_title", fallback: "Fout"), message: error.localizedDescription)
+            showToast(kind: "error", title: l10n.t("error_generic", fallback: "Melding"), message: error.localizedDescription)
             return nil
         }
     }
@@ -160,14 +307,18 @@ final class GuideSlideStore {
         let item = GSToast(kind: kind, title: title, message: message)
         toast = item
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
             if self?.toast?.id == item.id {
                 self?.toast = nil
             }
         }
     }
 
-    // MARK: - Selection & Navigation
+    func flushPendingTextEdits() {
+        pendingTextFlush?()
+    }
+
+    // MARK: - Selection & Navigation (Guaranteed Instant & Bulletproof)
 
     var selectedStep: GSStep? {
         if let sid = snapshot.selected_step_id,
@@ -182,8 +333,28 @@ final class GuideSlideStore {
         return snapshot.project.steps.firstIndex(where: { $0.id == sid })
     }
 
-    func selectStep(_ id: String) {
+    func openEditorForCurrentGuide() {
+        flushPendingTextEdits()
+        screen = .editor
         showCoverEditor = false
+        editorMode = .slide
+    }
+
+    func selectCover() {
+        flushPendingTextEdits()
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        screen = .editor
+        showCoverEditor = true
+    }
+
+    func selectStep(_ id: String) {
+        flushPendingTextEdits()
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        screen = .editor
+        showCoverEditor = false
+        editorMode = .slide
+        // Optimistic immediate UI switch (0ms lag!)
+        snapshot.selected_step_id = id
         dispatch("select_step", payload: ["step_id": id])
     }
 
@@ -191,65 +362,83 @@ final class GuideSlideStore {
         let steps = snapshot.project.steps
         guard !steps.isEmpty else { return }
         let cur = selectedStepIndex ?? 0
-        let next = min(max(cur + delta, 0), steps.count - 1)
+        let next = Swift.min(Swift.max(cur + delta, 0), steps.count - 1)
+        guard next != cur || showCoverEditor || editorMode != .slide else { return }
         selectStep(steps[next].id)
     }
 
-    // MARK: - Native Image Loading
+    // MARK: - Async Non-Blocking Image Pipeline (Never Mutates @Observable in View.body!)
 
-    func stepImage(stepId: String, thumb: Bool, includeBlur: Bool = true) -> NSImage? {
-        let key = "\(stepId)_\(thumb ? "t" : "f")_\(includeBlur ? "b" : "r")_\(imageRevision)"
-        if let cached = stepImageCache[key] {
-            return cached
-        }
-        guard let data = bridge.renderStepPNG(stepId: stepId, thumb: thumb, includeBlur: includeBlur),
-              let img = NSImage(data: data) else {
-            return nil
-        }
-        if stepImageCache.count > 48 {
-            stepImageCache.removeAll()
-        }
-        stepImageCache[key] = img
-        return img
+    func cachedStepImage(stepId: String, thumb: Bool, includeBlur: Bool = true) -> NSImage? {
+        let rev = stepRevision(for: stepId)
+        let key = "\(stepId)_\(thumb ? "t" : "f")_\(includeBlur ? "b" : "r")_\(rev)"
+        return imageCache.getStep(key)
     }
 
-    func coverImage(dirName: String) -> NSImage? {
-        let key = "\(dirName)_\(imageRevision)"
-        if let cached = coverImageCache[key] {
-            return cached
+    func loadStepImageAsync(stepId: String, thumb: Bool, includeBlur: Bool = true) async -> NSImage? {
+        let rev = stepRevision(for: stepId)
+        let key = "\(stepId)_\(thumb ? "t" : "f")_\(includeBlur ? "b" : "r")_\(rev)"
+        if let hit = imageCache.getStep(key) {
+            return hit
         }
-        guard let data = bridge.renderCoverJPEG(dirName: dirName),
-              let img = NSImage(data: data) else {
-            return nil
+        let bridge = self.bridge
+        let cache = self.imageCache
+        return await Task.detached(priority: thumb ? .utility : .userInitiated) {
+            guard let img = bridge.renderStepImage(stepId: stepId, thumb: thumb, includeBlur: includeBlur) else {
+                return nil
+            }
+            cache.setStep(key, image: img)
+            return img
+        }.value
+    }
+
+    func cachedCoverImage(dirName: String) -> NSImage? {
+        imageCache.getCover("\(dirName)_\(coverRevision)")
+    }
+
+    func loadCoverImageAsync(dirName: String) async -> NSImage? {
+        let key = "\(dirName)_\(coverRevision)"
+        if let hit = imageCache.getCover(key) {
+            return hit
         }
-        if coverImageCache.count > 40 {
-            coverImageCache.removeAll()
-        }
-        coverImageCache[key] = img
-        return img
+        let bridge = self.bridge
+        let cache = self.imageCache
+        return await Task.detached(priority: .utility) {
+            guard let img = bridge.renderCoverImage(dirName: dirName) else { return nil }
+            cache.setCover(key, image: img)
+            return img
+        }.value
     }
 
     // MARK: - Recording Flow
 
     func startRecording(freshManual: Bool) {
+        flushPendingTextEdits()
         if !MacRecorderService.hasScreenRecordingPermission() || !MacRecorderService.hasAccessibilityPermission() {
-            showPermissionAlert = true
+            pendingRecordFreshManual = freshManual
+            showPermissionsSheet = true
+            return
+        }
+        recorder.captureShortcuts = snapshot.settings.capture_shortcuts
+        // Start recorder BEFORE creating a new guide so failed permissions never leave empty manuals
+        guard recorder.start() else {
+            pendingRecordFreshManual = freshManual
+            showPermissionsSheet = true
             return
         }
         if freshManual {
-            dispatch("create_new_guide", payload: ["title": l10n.t("untitled_manual", fallback: "Nieuwe handleiding")], refreshImages: true)
-            screen = .editor
-            showCoverEditor = false
-        }
-        recorder.captureShortcuts = snapshot.settings.capture_shortcuts
-        guard recorder.start() else {
-            showPermissionAlert = true
-            return
+            dispatch("create_new_guide", payload: ["title": l10n.t("untitled_manual", fallback: "Nieuwe handleiding")], invalidateAllImages: true)
+            openEditorForCurrentGuide()
         }
         isRecording = true
         isRecordingPaused = false
+        lastRecordedToastText = nil
         floatingBar.show(store: self)
-        NSApp.windows.first(where: { !($0 is NSPanel) })?.miniaturize(nil)
+
+        if let win = studioWindow ?? NSApp.windows.first(where: { $0.canBecomeMain && !($0 is NSPanel) }) {
+            studioWindow = win
+            win.orderOut(nil)
+        }
     }
 
     func togglePauseRecording() {
@@ -265,73 +454,125 @@ final class GuideSlideStore {
         recorder.stop()
         isRecording = false
         isRecordingPaused = false
+        lastRecordedToastText = nil
         floatingBar.hide()
         NSApp.activate(ignoringOtherApps: true)
-        NSApp.windows.first(where: { !($0 is NSPanel) })?.deminiaturize(nil)
-        screen = .editor
-        showCoverEditor = false
+        if let win = studioWindow ?? NSApp.windows.first(where: { $0.canBecomeMain && !($0 is NSPanel) }) {
+            win.makeKeyAndOrderFront(nil)
+        }
+        openEditorForCurrentGuide()
+        let count = snapshot.project.steps.count
         showToast(
             kind: "success",
             title: l10n.t("rec_label", fallback: "Opname"),
-            message: "\(snapshot.project.steps.count) \(snapshot.project.steps.count == 1 ? l10n.t("dia_one", fallback: "dia") : l10n.t("dia_many", fallback: "dia's")) vastgelegd."
+            message: "\(count) \(count == 1 ? l10n.t("dia_one", fallback: "dia") : l10n.t("dia_many", fallback: "dia's")) vastgelegd."
         )
     }
 
     // MARK: - Files, Drag & Drop, Clipboard Image Paste
 
     func openExternalURLs(_ urls: [URL]) {
+        flushPendingTextEdits()
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "bmp"]
+        let imageURLs = urls.filter { imageExts.contains($0.pathExtension.lowercased()) }
+        var handledAny = false
+
         for url in urls {
             let ext = url.pathExtension.lowercased()
             if ext == "guideslide" {
-                dispatch("import_manual_bundle", payload: ["input_path": url.path], refreshImages: true, showMessageToast: true)
-                screen = .editor
-                showCoverEditor = false
+                handledAny = true
+                dispatch("import_manual_bundle", payload: ["input_path": url.path], invalidateAllImages: true, showMessageToast: true)
+                openEditorForCurrentGuide()
             } else if ext == "gsconfig" {
-                dispatch("import_settings_bundle", payload: ["input_path": url.path], refreshImages: true, showMessageToast: true)
-            } else if ["png", "jpg", "jpeg", "webp", "bmp"].contains(ext) {
-                dispatch("open_external_file", payload: ["path": url.path], refreshImages: true, showMessageToast: true)
-                screen = .editor
+                handledAny = true
+                dispatch("import_settings_bundle", payload: ["input_path": url.path], invalidateAllImages: true, showMessageToast: true)
+            } else if imageExts.contains(ext) {
+                handledAny = true
+                let appendNew = (screen != .editor || showCoverEditor || imageURLs.count > 1)
+                dispatch(
+                    "open_external_file",
+                    payload: ["path": url.path, "append_as_new": appendNew],
+                    invalidateAllImages: true,
+                    showMessageToast: true
+                )
+                openEditorForCurrentGuide()
             }
+        }
+
+        if !handledAny && !urls.isEmpty {
+            showToast(
+                kind: "info",
+                title: "Niet ondersteund",
+                message: "Sleep een .guideslide-handleiding, .gsconfig-bestand of afbeelding (.png / .jpg) in het venster."
+            )
         }
     }
 
+    @discardableResult
     func pasteImageFromClipboard() -> Bool {
         let pb = NSPasteboard.general
-        guard let img = NSImage(pasteboard: pb),
-              let tiff = img.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]) else {
-            return false
+        var rawImageData: Data?
+
+        // 1. Check copied image file URLs from Finder first (avoids getting 32x32 Finder icon!)
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let imgURL = urls.first(where: { ["png", "jpg", "jpeg", "webp", "bmp"].contains($0.pathExtension.lowercased()) }),
+           let data = try? Data(contentsOf: imgURL) {
+            rawImageData = data
         }
-        guard let sid = selectedStep?.id else {
-            // No step yet -> add a note step first then paste photo onto it!
+        // 2. Direct PNG bytes on pasteboard (macOS Screenshots Cmd+Ctrl+Shift+4)
+        if rawImageData == nil, let png = pb.data(forType: .png) {
+            rawImageData = png
+        }
+        // 3. Fallback to NSImage -> PNG
+        if rawImageData == nil,
+           let img = NSImage(pasteboard: pb),
+           let tiff = img.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            rawImageData = png
+        }
+
+        guard let imageData = rawImageData else { return false }
+
+        let targetStepId: String?
+        if let sid = selectedStep?.id, screen == .editor, !showCoverEditor {
+            targetStepId = sid
+        } else {
             let env = dispatch("add_note_step", payload: ["title": l10n.t("kind_note", fallback: "Notitie")])
-            if let newId = env?.extra?.step_id {
-                dispatch(
-                    "replace_step_image_base64",
-                    payload: ["step_id": newId, "png_base64": png.base64EncodedString()],
-                    refreshImages: true,
-                    showMessageToast: true
-                )
-                return true
+            openEditorForCurrentGuide()
+            targetStepId = env?.extra?.step_id
+        }
+        guard let sid = targetStepId else { return false }
+
+        do {
+            let env = try bridge.replaceStepImageRaw(stepId: sid, imageData: imageData)
+            if let snap = env.snapshot {
+                snapshot = snap
+                syncLocalization()
             }
+            invalidateStepImage(sid)
+            showToast(kind: "success", title: "GuideSlide", message: "Afbeelding op deze dia geplakt.")
+            return true
+        } catch {
+            showToast(kind: "error", title: "Plakken mislukt", message: error.localizedDescription)
             return false
         }
-        dispatch(
-            "replace_step_image_base64",
-            payload: ["step_id": sid, "png_base64": png.base64EncodedString()],
-            refreshImages: true,
-            showMessageToast: true
-        )
-        return true
     }
 
     func pickReplacementPhoto(for stepId: String) {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.png, .jpeg, .webP, .bmp]
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            dispatch("replace_step_image_path", payload: ["step_id": stepId, "path": url.path], refreshImages: true, showMessageToast: true)
+        panel.begin { [weak self] resp in
+            guard resp == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                self?.dispatch(
+                    "replace_step_image_path",
+                    payload: ["step_id": stepId, "path": url.path],
+                    invalidateStepId: stepId,
+                    showMessageToast: true
+                )
+            }
         }
     }
 
@@ -339,8 +580,11 @@ final class GuideSlideStore {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "guideslide") ?? .zip]
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            openExternalURLs([url])
+        panel.begin { [weak self] resp in
+            guard resp == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                self?.openExternalURLs([url])
+            }
         }
     }
 
@@ -348,63 +592,126 @@ final class GuideSlideStore {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "gsconfig") ?? .zip]
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            openExternalURLs([url])
+        panel.begin { [weak self] resp in
+            guard resp == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                self?.openExternalURLs([url])
+            }
         }
     }
 
     func exportSettingsBundleWithPanel() {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "GuideSlide-Sjablonen.gsconfig"
+        panel.nameFieldStringValue = "GuideSlide-Instellingen.gsconfig"
         panel.allowedContentTypes = [UTType(filenameExtension: "gsconfig") ?? .data]
-        if panel.runModal() == .OK, let url = panel.url {
-            dispatch("export_settings_bundle", payload: ["output_path": url.path], showMessageToast: true)
+        panel.begin { [weak self] resp in
+            guard resp == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                self?.dispatch("export_settings_bundle", payload: ["output_path": url.path], showMessageToast: true)
+            }
         }
     }
 
-    func importBrandFileWithPanel() {
+    func importBrandFileWithPanel(filter: String = "all") {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.png, .jpeg, .webP, UTType(filenameExtension: "docx") ?? .data, UTType(filenameExtension: "pptx") ?? .data, UTType(filenameExtension: "potx") ?? .data]
+        switch filter {
+        case "logo":
+            panel.allowedContentTypes = [.png, .jpeg]
+        case "word":
+            panel.allowedContentTypes = [
+                UTType(filenameExtension: "dotx") ?? .data,
+                UTType(filenameExtension: "dotm") ?? .data,
+                UTType(filenameExtension: "docx") ?? .data,
+                UTType(filenameExtension: "docm") ?? .data
+            ]
+        case "pptx":
+            panel.allowedContentTypes = [
+                UTType(filenameExtension: "potx") ?? .data,
+                UTType(filenameExtension: "potm") ?? .data,
+                UTType(filenameExtension: "pptx") ?? .data,
+                UTType(filenameExtension: "pptm") ?? .data,
+                UTType(filenameExtension: "thmx") ?? .data
+            ]
+        default:
+            panel.allowedContentTypes = [
+                .png, .jpeg, .pdf,
+                UTType(filenameExtension: "dotx") ?? .data,
+                UTType(filenameExtension: "docx") ?? .data,
+                UTType(filenameExtension: "potx") ?? .data,
+                UTType(filenameExtension: "pptx") ?? .data,
+                UTType(filenameExtension: "thmx") ?? .data
+            ]
+        }
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            dispatch("import_brand_file", payload: ["path": url.path], refreshImages: true, showMessageToast: true)
+        panel.begin { [weak self] resp in
+            guard resp == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                self?.dispatch("import_brand_file", payload: ["path": url.path], invalidateAllImages: true, showMessageToast: true)
+            }
         }
     }
 
-    // MARK: - Exports (6 formats including Apple Silicon hardware H.264 MP4)
+    // MARK: - Exports (6 formats, matching Windows choices & order)
 
     func runExport(format: String, profileId: String?, mp4Quality: String, videoPace: String) {
+        flushPendingTextEdits()
+        guard !snapshot.project.steps.isEmpty else {
+            showToast(kind: "info", title: l10n.t("export", fallback: "Exporteren"), message: "Voeg eerst minstens één dia toe voordat je exporteert.")
+            return
+        }
+        guard activeTask == nil else {
+            showToast(kind: "info", title: "Even geduld", message: "Er loopt op dit moment al een taak.")
+            return
+        }
+
+        // Persist chosen video settings just like Windows
+        dispatch("update_settings", payload: [
+            "mp4_quality": mp4Quality,
+            "video_pace": videoPace
+        ])
+
         let slug = snapshot.project.title
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let baseName = slug.isEmpty ? "Handleiding" : slug
-
         let ext = format == "guideslide" ? "guideslide" : format
+
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(baseName).\(ext)"
         if let ut = UTType(filenameExtension: ext) {
             panel.allowedContentTypes = [ut]
         }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        showExportSheet = false
-        progressBanner = GSProgressBanner(
-            task: "export",
+        panel.begin { [weak self] resp in
+            guard resp == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                self?.executeExport(format: format, url: url, profileId: profileId, mp4Quality: mp4Quality, videoPace: videoPace)
+            }
+        }
+    }
+
+    private func executeExport(format: String, url: URL, profileId: String?, mp4Quality: String, videoPace: String) {
+        let taskId = UUID()
+        lastExportResult = nil
+        setMp4Cancelled(false)
+        activeTask = .export(
+            id: taskId,
+            format: format,
             progress: 0.05,
-            message: "\(format.uppercased()) genereren…",
-            canCancel: false
+            message: format == "mp4" ? "Video voorbereiden…" : "Bestand maken…"
         )
 
         let bridge = self.bridge
         let outPath = url.path
+        // Exact match with Rust `VideoPace::seconds_per_step`: Fast=3.0, Normal=4.0, Calm=6.0
         let paceSecs: Float = switch videoPace {
-        case "Fast": 2.8
-        case "Calm": 5.5
+        case "Fast": 3.0
+        case "Calm": 6.0
         default: 4.0
         }
 
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 if format == "mp4" {
                     try MacMp4Encoder.exportMP4(
@@ -412,15 +719,12 @@ final class GuideSlideStore {
                         outputPath: outPath,
                         quality: mp4Quality,
                         paceSecs: paceSecs,
-                        profileId: profileId
+                        profileId: profileId,
+                        isCancelled: { [weak self] in self?.isMp4Cancelled() ?? true }
                     ) { frac, msg in
                         Task { @MainActor [weak self] in
-                            self?.progressBanner = GSProgressBanner(
-                                task: "export",
-                                progress: Double(frac),
-                                message: msg,
-                                canCancel: false
-                            )
+                            guard let self, self.activeTask?.taskId == taskId else { return }
+                            self.activeTask = .export(id: taskId, format: format, progress: Double(frac), message: msg)
                         }
                     }
                 } else {
@@ -428,107 +732,162 @@ final class GuideSlideStore {
                 }
 
                 await MainActor.run { [weak self] in
-                    self?.progressBanner = nil
-                    self?.showToast(
+                    guard let self, self.activeTask?.taskId == taskId else { return }
+                    self.activeTask = nil
+                    self.lastExportResult = GSExportResult(format: format, fileURL: url)
+                    self.showToast(
                         kind: "success",
-                        title: self?.l10n.t("export", fallback: "Exporteren") ?? "Exporteren",
+                        title: self.l10n.t("export", fallback: "Exporteren"),
                         message: "Opgeslagen als \(url.lastPathComponent)"
                     )
-                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                    if !self.showExportSheet {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.progressBanner = nil
-                    self?.showToast(kind: "error", title: "Export mislukt", message: error.localizedDescription)
+                    guard let self, self.activeTask?.taskId == taskId else { return }
+                    self.activeTask = nil
+                    let msg = error.localizedDescription
+                    if !msg.contains("__GUIDESLIDE_CANCELLED__") {
+                        self.showToast(kind: "error", title: "Exporteren mislukt", message: msg)
+                    }
                 }
             }
         }
     }
 
-    // MARK: - Local AI (Apple Silicon Metal GPU + Apple Vision OCR)
+    // MARK: - Built-In Local AI & Photo Check (Zero Jargon!)
 
-    func installAIModel(preset: String) {
-        progressBanner = GSProgressBanner(task: "ai_install", progress: 0.02, message: "Schrijfhulp downloaden…", canCancel: true)
+    func installAIModel(preset: String, chainPolishAfter: Bool = false) {
+        guard activeTask == nil else {
+            showToast(kind: "info", title: "Even geduld", message: "De schrijfhulp is al bezig.")
+            return
+        }
+        let taskId = UUID()
+        activeTask = .aiInstall(id: taskId, preset: preset, progress: 0.02, message: "Schrijfhulp voorbereiden…")
         let bridge = self.bridge
+
         Task.detached(priority: .userInitiated) {
             do {
                 let msg = try bridge.installAI(preset: preset) { frac, txt in
                     Task { @MainActor [weak self] in
-                        self?.progressBanner = GSProgressBanner(task: "ai_install", progress: Double(frac), message: txt, canCancel: true)
+                        guard let self, self.activeTask?.taskId == taskId else { return }
+                        self.activeTask = .aiInstall(id: taskId, preset: preset, progress: Double(frac), message: txt)
                     }
                 }
                 let snap = try bridge.snapshot()
                 await MainActor.run { [weak self] in
-                    self?.snapshot = snap
-                    self?.progressBanner = nil
-                    self?.showToast(kind: "success", title: "Schrijfhulp klaar", message: msg)
+                    guard let self, self.activeTask?.taskId == taskId else { return }
+                    self.snapshot = snap
+                    self.syncLocalization()
+                    self.activeTask = nil
+                    self.showToast(kind: "success", title: self.l10n.t("ai_assistant", fallback: "Schrijfhulp"), message: msg)
+                    if chainPolishAfter && !self.snapshot.project.steps.isEmpty {
+                        self.runAIPolish(singleStepId: nil, offlineOnly: false)
+                    }
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.progressBanner = nil
-                    self?.showToast(kind: "error", title: "Download", message: error.localizedDescription)
+                    guard let self, self.activeTask?.taskId == taskId else { return }
+                    self.activeTask = nil
+                    let msg = error.localizedDescription
+                    if !msg.contains("__GUIDESLIDE_CANCELLED__") {
+                        self.showToast(kind: "error", title: self.l10n.t("ai_assistant", fallback: "Schrijfhulp"), message: msg)
+                    }
                 }
             }
         }
     }
 
     func runAIPolish(singleStepId: String?, offlineOnly: Bool) {
+        flushPendingTextEdits()
+        guard !snapshot.project.steps.isEmpty else {
+            showToast(kind: "info", title: l10n.t("ai_assistant", fallback: "Schrijfhulp"), message: "Voeg eerst minstens één dia toe.")
+            return
+        }
+        guard activeTask == nil else {
+            showToast(kind: "info", title: "Even geduld", message: "De schrijfhulp is al bezig.")
+            return
+        }
+
         let preset = snapshot.settings.ai.builtin_preset
         if !offlineOnly && !(snapshot.ai_installed[preset] ?? false) {
-            installAIModel(preset: preset)
+            installAIModel(preset: preset, chainPolishAfter: true)
             return
         }
 
         let stepsEnv = dispatch("list_project_screenshot_paths")
         let stepInfos = stepsEnv?.extra?.steps ?? []
         let bridge = self.bridge
+        let taskId = UUID()
+        bridge.resetAICancel()
 
-        progressBanner = GSProgressBanner(
-            task: "ai_polish",
+        activeTask = .aiPolish(
+            id: taskId,
+            singleStepId: singleStepId,
             progress: 0.04,
-            message: offlineOnly ? "Foto's controleren met Apple Vision…" : "Schrijfhulp starten (\(snapshot.ai_backend))…",
-            canCancel: true
+            message: offlineOnly ? "Foto's bekijken en controleren…" : "Schrijfhulp voorbereiden…"
         )
 
         Task.detached(priority: .userInitiated) {
             do {
-                let analyses = MacVisionOCR.analyzeSteps(stepInfos, onlyStepId: singleStepId) { frac, msg in
+                let analyses = MacVisionOCR.analyzeSteps(
+                    stepInfos,
+                    onlyStepId: singleStepId,
+                    isCancelled: { bridge.isAICancelled() }
+                ) { frac, msg in
                     Task { @MainActor [weak self] in
-                        self?.progressBanner = GSProgressBanner(task: "ai_polish", progress: Double(frac), message: msg, canCancel: true)
+                        guard let self, self.activeTask?.taskId == taskId else { return }
+                        self.activeTask = .aiPolish(id: taskId, singleStepId: singleStepId, progress: Double(frac), message: msg)
                     }
                 }
+                if bridge.isAICancelled() {
+                    await MainActor.run { [weak self] in
+                        if self?.activeTask?.taskId == taskId { self?.activeTask = nil }
+                    }
+                    return
+                }
+
                 let res = try bridge.polishAI(
                     singleStepId: singleStepId,
                     analyses: analyses,
                     offlineOnly: offlineOnly
                 ) { frac, msg in
                     Task { @MainActor [weak self] in
-                        self?.progressBanner = GSProgressBanner(task: "ai_polish", progress: Double(frac), message: msg, canCancel: true)
+                        guard let self, self.activeTask?.taskId == taskId else { return }
+                        self.activeTask = .aiPolish(id: taskId, singleStepId: singleStepId, progress: Double(frac), message: msg)
                     }
                 }
 
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.activeTask?.taskId == taskId else { return }
                     if let snap = res.snapshot {
                         self.snapshot = snap
                         self.syncLocalization()
                     }
-                    self.progressBanner = nil
+                    self.activeTask = nil
                     let changed = res.steps_changed ?? 0
-                    self.showToast(
-                        kind: "success",
-                        title: self.l10n.t("ai_assistant", fallback: "Schrijfhulp"),
-                        message: changed > 0
-                            ? "\(changed) dia('s) bijgewerkt met \(self.snapshot.ai_backend)."
-                            : "Alle teksten stonden al netjes."
-                    )
+                    let warnings = res.warnings_found ?? 0
+                    let summary: String
+                    if changed > 0 {
+                        summary = warnings > 0
+                            ? "\(changed) dia('s) bijgewerkt · \(warnings) aandachtspunt(en) gevonden."
+                            : "\(changed) dia('s) netjes bijgewerkt."
+                    } else if warnings > 0 {
+                        summary = "Foto's gecontroleerd · \(warnings) aandachtspunt(en) gevonden."
+                    } else {
+                        summary = "Alle teksten stonden al netjes."
+                    }
+                    self.showToast(kind: "success", title: self.l10n.t("ai_assistant", fallback: "Schrijfhulp"), message: summary)
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.progressBanner = nil
+                    guard let self, self.activeTask?.taskId == taskId else { return }
+                    self.activeTask = nil
                     let msg = error.localizedDescription
                     if !msg.contains("__GUIDESLIDE_CANCELLED__") {
-                        self?.showToast(kind: "error", title: "Schrijfhulp", message: msg)
+                        self.showToast(kind: "error", title: self.l10n.t("ai_assistant", fallback: "Schrijfhulp"), message: msg)
                     }
                 }
             }
@@ -536,14 +895,32 @@ final class GuideSlideStore {
     }
 
     func cancelActiveTask() {
+        setMp4Cancelled(true)
         bridge.cancelAI()
         bridge.cancelUpdate()
-        progressBanner = nil
+        activeTask = nil
     }
 
-    // MARK: - Open-Source OTA Updates
+    private func setMp4Cancelled(_ value: Bool) {
+        taskCancelLock.lock()
+        mp4Cancelled = value
+        taskCancelLock.unlock()
+    }
+
+    private func isMp4Cancelled() -> Bool {
+        taskCancelLock.lock()
+        let v = mp4Cancelled
+        taskCancelLock.unlock()
+        return v
+    }
+
+    // MARK: - Automatic Updates
 
     func checkForUpdates(manual: Bool) async {
+        guard !isCheckingUpdates else { return }
+        isCheckingUpdates = true
+        defer { isCheckingUpdates = false }
+
         let bridge = self.bridge
         let result = await Task.detached(priority: .utility) { () -> Result<GSUpdateCheckResult, Error> in
             Result { try bridge.checkForUpdates() }
@@ -555,7 +932,7 @@ final class GuideSlideStore {
             if manual {
                 showToast(
                     kind: "info",
-                    title: "Updates",
+                    title: l10n.t("tab_updates", fallback: "Updates"),
                     message: info.update_available
                         ? "Nieuwe versie v\(info.latest_version) beschikbaar!"
                         : "Je gebruikt al de nieuwste versie (v\(info.current_version))."
@@ -563,37 +940,53 @@ final class GuideSlideStore {
             }
         case .failure(let err):
             if manual {
-                showToast(kind: "error", title: "Updates", message: err.localizedDescription)
+                showToast(kind: "error", title: l10n.t("tab_updates", fallback: "Updates"), message: err.localizedDescription)
             }
         }
     }
 
     func downloadAndInstallUpdate() {
-        guard let info = updateInfo else { return }
-        progressBanner = GSProgressBanner(task: "update", progress: 0.05, message: "Update downloaden vanaf GitHub…", canCancel: true)
+        guard let info = updateInfo, activeTask == nil else { return }
+        let taskId = UUID()
+        activeTask = .updateDownload(
+            id: taskId,
+            version: info.latest_version,
+            progress: 0.04,
+            message: "Update v\(info.latest_version) downloaden…"
+        )
         let bridge = self.bridge
         Task.detached(priority: .userInitiated) {
             do {
                 try bridge.downloadAndOpenUpdate(info: info) { frac, msg in
                     Task { @MainActor [weak self] in
-                        self?.progressBanner = GSProgressBanner(task: "update", progress: Double(frac), message: msg, canCancel: true)
+                        guard let self, self.activeTask?.taskId == taskId else { return }
+                        self.activeTask = .updateDownload(id: taskId, version: info.latest_version, progress: Double(frac), message: msg)
                     }
                 }
                 await MainActor.run { [weak self] in
-                    self?.progressBanner = nil
-                    self?.showToast(kind: "success", title: "Update geopend", message: "Sleep GuideSlide naar Programma's om bij te werken.")
+                    guard let self, self.activeTask?.taskId == taskId else { return }
+                    self.activeTask = nil
+                    self.showToast(
+                        kind: "success",
+                        title: "Update klaar",
+                        message: "Sleep GuideSlide naar Programma's om de nieuwe versie te gebruiken."
+                    )
                 }
             } catch {
                 await MainActor.run { [weak self] in
-                    self?.progressBanner = nil
-                    self?.showToast(kind: "error", title: "Update", message: error.localizedDescription)
+                    guard let self, self.activeTask?.taskId == taskId else { return }
+                    self.activeTask = nil
+                    let msg = error.localizedDescription
+                    if !msg.contains("__GUIDESLIDE_UPDATE_CANCELLED__") {
+                        self.showToast(kind: "error", title: "Update mislukt", message: msg)
+                    }
                 }
             }
         }
     }
 
     private static func fallbackSnapshot() -> GSCoreSnapshot {
-        let brand = GSBrandingConfig(accent_color: [37, 99, 235], company_name: "", show_step_numbers: true, font_name: "SF Pro")
+        let brand = GSBrandingConfig(accent_color: [43, 89, 240], company_name: "", show_step_numbers: true, font_name: "SF Pro")
         let prof = GSStyleProfile(id: "default", name: "Standaard", branding: brand)
         let settings = GSAppSettings(
             branding: brand,
@@ -634,5 +1027,60 @@ final class GuideSlideStore {
             ai_installed: [:],
             app_version: RustBridge.appVersion()
         )
+    }
+}
+
+// MARK: - Async Non-Blocking Image Views (Zero Main-Thread Stutter)
+
+struct AsyncStepImageView: View {
+    let store: GuideSlideStore
+    let stepId: String
+    let thumb: Bool
+    let includeBlur: Bool
+    let revision: Int
+    @State private var loadedImage: NSImage?
+
+    var body: some View {
+        Group {
+            if let img = loadedImage ?? store.cachedStepImage(stepId: stepId, thumb: thumb, includeBlur: includeBlur) {
+                Image(nsImage: img)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: thumb ? .fill : .fit)
+            } else {
+                Color.secondary.opacity(0.08)
+                    .overlay {
+                        if !thumb {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+            }
+        }
+        .task(id: "\(stepId)_\(thumb)_\(includeBlur)_\(revision)") {
+            loadedImage = await store.loadStepImageAsync(stepId: stepId, thumb: thumb, includeBlur: includeBlur)
+        }
+    }
+}
+
+struct AsyncCoverImageView: View {
+    let store: GuideSlideStore
+    let dirName: String
+    let revision: Int
+    @State private var loadedImage: NSImage?
+
+    var body: some View {
+        Group {
+            if let img = loadedImage ?? store.cachedCoverImage(dirName: dirName) {
+                Image(nsImage: img)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Color.secondary.opacity(0.08)
+            }
+        }
+        .task(id: "\(dirName)_\(revision)") {
+            loadedImage = await store.loadCoverImageAsync(dirName: dirName)
+        }
     }
 }

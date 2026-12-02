@@ -1,68 +1,83 @@
 import AppKit
 import SwiftUI
 
+/// Native Apple-HIG macOS Settings window:
+/// - 208pt translucent System Settings sidebar (NEVER truncates labels into `Sj... | S...`!)
+/// - Native `.formStyle(.grouped)` detail panes with exact 1-to-1 Windows choices & order
+/// - Inline per-row download progress bar + percentage + MB + Cancel directly inside Schrijfhulp & Updates
+/// - 100% everyday user-friendly language (zero ICT jargon)
 struct SettingsView: View {
     @Bindable var store: GuideSlideStore
-    @Environment(\.dismiss) private var dismiss
 
     @State private var profileName: String = ""
     @State private var companyName: String = ""
     @State private var customInstructions: String = ""
+    @State private var customColor: Color = Color(red: 43/255, green: 89/255, blue: 240/255)
     @State private var newProfileName: String = ""
     @State private var showNewProfilePrompt: Bool = false
+    @State private var confirmDeleteProfile: Bool = false
+    @State private var pendingDeletePreset: String?
+    @State private var isSyncing: Bool = false
+    @State private var saveDraftTask: Task<Void, Never>?
 
+    // Live-refreshed macOS permissions state
+    @State private var hasScreenPerm: Bool = MacRecorderService.hasScreenRecordingPermission()
+    @State private var hasAccessPerm: Bool = MacRecorderService.hasAccessibilityPermission()
+    @State private var permTimer: Timer?
+
+    // Exact same 6 accent presets as Windows (`index.html:693-698`)
     private let accentPresets: [(String, [UInt8])] = [
-        ("Blauw", [37, 99, 235]),
-        ("Indigo", [79, 70, 229]),
-        ("Smaragd", [5, 150, 105]),
-        ("Teal", [13, 148, 136]),
-        ("Koraal", [225, 29, 72]),
-        ("Oranje", [234, 88, 12]),
-        ("Leigrijs", [51, 65, 85])
+        ("Inktzwart", [28, 25, 23]),
+        ("GuideSlide Blauw", [43, 89, 240]),
+        ("Zeegroen", [15, 118, 110]),
+        ("Oker", [180, 83, 9]),
+        ("Bordeaux", [190, 18, 60]),
+        ("Indigo", [79, 70, 229])
     ]
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(store.l10n.t("settings", fallback: "Instellingen"))
-                    .font(.title2.weight(.bold))
-                Spacer()
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
+        HStack(spacing: 0) {
+            settingsSidebar
+                .frame(width: 216)
+                .background(.ultraThinMaterial)
+
+            Divider()
+
+            Group {
+                switch store.settingsSection {
+                case .templates:
+                    templatesPane
+                case .ai:
+                    aiPane
+                case .general:
+                    generalPane
+                case .updates:
+                    updatesPane
                 }
-                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-            .padding(.bottom, 10)
-
-            TabView(selection: $store.settingsTab) {
-                brandingTab
-                    .tabItem { Label("Sjablonen", systemImage: "paintbrush") }
-                    .tag(0)
-
-                aiTab
-                    .tabItem { Label(store.l10n.t("ai_assistant", fallback: "Schrijfhulp"), systemImage: "sparkles") }
-                    .tag(1)
-
-                generalTab
-                    .tabItem { Label("Algemeen & Taal", systemImage: "gearshape") }
-                    .tag(2)
-
-                updatesTab
-                    .tabItem { Label("Updates", systemImage: "arrow.down.circle") }
-                    .tag(3)
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 680, height: 520)
-        .onAppear { syncDrafts() }
+        .frame(width: 760, height: 540)
+        .onAppear {
+            syncDrafts()
+            refreshPermissions()
+            permTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+                Task { @MainActor in refreshPermissions() }
+            }
+        }
+        .onDisappear {
+            flushDraftsNow()
+            permTimer?.invalidate()
+            permTimer = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPermissions()
+        }
         .onChange(of: store.snapshot.settings.active_profile_id) { _, _ in syncDrafts() }
+        .onChange(of: store.snapshot.settings.profiles) { _, _ in syncDrafts() }
+        .onChange(of: store.snapshot.settings.ai.custom_instructions) { _, v in
+            if !isSyncing && customInstructions != v { isSyncing = true; customInstructions = v; isSyncing = false }
+        }
         .alert("Nieuw sjabloon", isPresented: $showNewProfilePrompt) {
             TextField("Naam van sjabloon", text: $newProfileName)
             Button("Aanmaken") {
@@ -70,405 +85,660 @@ struct SettingsView: View {
                 newProfileName = ""
                 syncDrafts()
             }
-            Button("Annuleren", role: .cancel) { newProfileName = "" }
+            Button(store.l10n.t("cancel", fallback: "Annuleren"), role: .cancel) { newProfileName = "" }
+        }
+        .alert("Sjabloon verwijderen?", isPresented: $confirmDeleteProfile) {
+            Button(store.l10n.t("delete", fallback: "Verwijderen"), role: .destructive) {
+                store.dispatch("delete_profile", payload: ["profile_id": store.snapshot.settings.active_profile_id], invalidateAllImages: true, showMessageToast: true)
+            }
+            Button(store.l10n.t("cancel", fallback: "Annuleren"), role: .cancel) {}
+        } message: {
+            Text("Het sjabloon en de gekoppelde bestanden worden verwijderd.")
+        }
+        .alert("Taalbestand verwijderen?", isPresented: Binding(
+            get: { pendingDeletePreset != nil },
+            set: { if !$0 { pendingDeletePreset = nil } }
+        )) {
+            Button(store.l10n.t("delete", fallback: "Verwijderen"), role: .destructive) {
+                if let p = pendingDeletePreset {
+                    store.dispatch("delete_builtin_ai", payload: ["preset": p], showMessageToast: true)
+                }
+                pendingDeletePreset = nil
+            }
+            Button(store.l10n.t("cancel", fallback: "Annuleren"), role: .cancel) { pendingDeletePreset = nil }
+        } message: {
+            Text("Je kunt dit taalbestand later altijd opnieuw downloaden.")
         }
     }
 
-    private func syncDrafts() {
-        let s = store.snapshot.settings
-        if let active = s.profiles.first(where: { $0.id == s.active_profile_id }) {
-            profileName = active.name
-            companyName = active.branding.company_name
-        }
-        customInstructions = s.ai.custom_instructions
-    }
+    // MARK: - Left System-Settings Sidebar (Zero Truncation Across All 20 Languages!)
 
-    // MARK: - Tab 0: Templates & Branding (.gsconfig)
-
-    private var brandingTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                GroupBox("Actief sjabloon") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Picker("Sjabloon", selection: Binding(
-                                get: { store.snapshot.settings.active_profile_id },
-                                set: { store.dispatch("select_profile", payload: ["profile_id": $0], refreshImages: true) }
-                            )) {
-                                ForEach(store.snapshot.settings.profiles) { p in
-                                    Text(p.name).tag(p.id)
-                                }
-                            }
-                            .frame(maxWidth: 260)
-
-                            Button("+ Nieuw") { showNewProfilePrompt = true }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-
-                            if store.snapshot.settings.profiles.count > 1 {
-                                Button("Verwijder", role: .destructive) {
-                                    store.dispatch("delete_profile", payload: ["profile_id": store.snapshot.settings.active_profile_id], refreshImages: true, showMessageToast: true)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-
-                        HStack(spacing: 12) {
-                            TextField("Sjabloonnaam", text: $profileName)
-                                .textFieldStyle(.roundedBorder)
-                                .onSubmit { saveBrandingText() }
-                            TextField("Bedrijfs- of teamnaam", text: $companyName)
-                                .textFieldStyle(.roundedBorder)
-                                .onSubmit { saveBrandingText() }
-                            Button("Opslaan") { saveBrandingText() }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                        }
-
-                        // Accent color swatches
-                        HStack(spacing: 10) {
-                            Text("Accentkleur:")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            ForEach(accentPresets, id: \.0) { name, rgb in
-                                let isSelected = store.snapshot.settings.branding.accent_color == rgb
-                                Button {
-                                    store.dispatch("update_settings", payload: ["accent_color": rgb], refreshImages: true)
-                                } label: {
-                                    Circle()
-                                        .fill(Color(red: Double(rgb[0]) / 255, green: Double(rgb[1]) / 255, blue: Double(rgb[2]) / 255))
-                                        .frame(width: 22, height: 22)
-                                        .overlay(
-                                            Circle().strokeBorder(isSelected ? Color.primary : Color.clear, lineWidth: 2.5)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .help(name)
-                            }
-                        }
-                    }
-                    .padding(6)
-                }
-
-                GroupBox("Logo, Word- & PowerPoint-huisstijl") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Button {
-                                store.importBrandFileWithPanel()
-                            } label: {
-                                Label("Logo, Word (.docx) of PowerPoint (.pptx/.potx) importeren…", systemImage: "square.and.arrow.down")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-
-                            if store.snapshot.settings.branding.logo_path != nil || store.snapshot.settings.branding.docx_template_path != nil || store.snapshot.settings.branding.pptx_template_path != nil {
-                                Button("Alles wissen") {
-                                    store.dispatch("clear_brand", payload: ["target": "all"], refreshImages: true, showMessageToast: true)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-                        HStack(spacing: 14) {
-                            statusPill(label: "Logo", value: store.snapshot.settings.branding.logo_source_name)
-                            statusPill(label: "Word", value: store.snapshot.settings.branding.docx_source_name)
-                            statusPill(label: "PowerPoint", value: store.snapshot.settings.branding.pptx_source_name)
-                        }
-                    }
-                    .padding(6)
-                }
-
-                GroupBox("Sjablonen delen tussen Mac & Windows (.gsconfig)") {
-                    HStack {
-                        Button {
-                            store.exportSettingsBundleWithPanel()
-                        } label: {
-                            Label("Sjablonen exporteren (.gsconfig)", systemImage: "square.and.arrow.up")
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button {
-                            store.pickSettingsBundleImport()
-                        } label: {
-                            Label("Sjablonen importeren (.gsconfig)", systemImage: "square.and.arrow.down")
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    .padding(6)
+    private var settingsSidebarSelection: Binding<GSSettingsSection?> {
+        Binding(
+            get: { store.settingsSection },
+            set: { next in
+                if let next {
+                    store.settingsSection = next
                 }
             }
-            .padding(12)
-        }
+        )
     }
 
-    private func statusPill(label: String, value: String?) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: value != nil ? "checkmark.circle.fill" : "circle.dashed")
-                .foregroundStyle(value != nil ? .green : .secondary)
-            Text("\(label): \(value ?? "Standaard")")
-                .font(.caption)
-                .lineLimit(1)
-        }
-    }
-
-    private func saveBrandingText() {
-        store.dispatch("update_settings", payload: [
-            "profile_name": profileName,
-            "company_name": companyName
-        ], showMessageToast: true)
-    }
-
-    // MARK: - Tab 1: Local AI (Apple Silicon Metal GPU)
-
-    private var aiTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Image(systemName: "cpu.fill")
-                        .foregroundStyle(.purple)
-                    Text("100% lokale schrijfhulp · Versnelling: \(store.snapshot.ai_backend)")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                }
-                .padding(10)
-                .background(.purple.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
-
-                GroupBox("Lokaal taalmodel (Qwen 2.5)") {
-                    VStack(spacing: 10) {
-                        modelRow(id: "Qwen05B", title: "Snel & licht (0.5B)", detail: "~400 MB · Ideaal voor snelle controle")
-                        Divider()
-                        modelRow(id: "Qwen15B", title: "Aanbevolen (1.5B)", detail: "~1,1 GB · Beste balans snelheid & tekstkwaliteit")
-                        Divider()
-                        modelRow(id: "Qwen3B", title: "Extra slim & grondig (3B)", detail: "~2,0 GB · Razendsnel op Apple Silicon Metal GPU")
-                    }
-                    .padding(6)
-                }
-
-                GroupBox("Schrijfstijl & extra aanwijzingen") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Picker("Toon", selection: Binding(
-                            get: { store.snapshot.settings.ai.tone },
-                            set: { store.dispatch("update_settings", payload: ["ai_tone": $0]) }
-                        )) {
-                            Text("Vriendelijk (je/jij)").tag("Vriendelijk (je/jij)")
-                            Text("Formeel (u)").tag("Formeel (u)")
-                            Text("Kort & zakelijk").tag("Kort & zakelijk")
-                        }
-                        .frame(maxWidth: 320)
-
-                        TextField("Vaste instructies (bijv. vakjargon of doelgroep)…", text: $customInstructions)
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit {
-                                store.dispatch("update_settings", payload: ["custom_instructions": customInstructions])
-                            }
-                    }
-                    .padding(6)
-                }
+    private var settingsSidebar: some View {
+        VStack(spacing: 0) {
+            List(GSSettingsSection.allCases, selection: settingsSidebarSelection) { section in
+                sidebarRow(for: section)
+                    .tag(section)
             }
-            .padding(12)
-        }
-    }
+            .listStyle(.sidebar)
 
-    private func modelRow(id: String, title: String, detail: String) -> some View {
-        let installed = store.snapshot.ai_installed[id] ?? false
-        let selected = store.snapshot.settings.ai.builtin_preset == id
-        return HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(title).font(.subheadline.weight(.semibold))
-                    if installed {
-                        Text("Geïnstalleerd")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.green)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.green.opacity(0.14), in: Capsule())
-                    }
-                }
-                Text(detail).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            if installed {
-                if !selected {
-                    Button("Gebruik") {
-                        store.dispatch("update_settings", payload: ["builtin_preset": id])
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                } else {
-                    Text("Actief")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                Button(role: .destructive) {
-                    store.dispatch("delete_builtin_ai", payload: ["preset": id], showMessageToast: true)
+            Divider()
+
+            // Exact Windows Settings footer actions (`.gsconfig` export & import)
+            VStack(spacing: 6) {
+                Button {
+                    flushDraftsNow()
+                    store.exportSettingsBundleWithPanel()
                 } label: {
-                    Image(systemName: "trash")
+                    Label(store.l10n.t("export_settings", fallback: "Instellingen exporteren"), systemImage: "square.and.arrow.up")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-            } else {
-                Button("Downloaden") {
-                    store.dispatch("update_settings", payload: ["builtin_preset": id])
-                    store.installAIModel(preset: id)
+
+                Button {
+                    store.pickSettingsBundleImport()
+                } label: {
+                    Label(store.l10n.t("import_settings", fallback: "Importeren…"), systemImage: "square.and.arrow.down")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
+            }
+            .padding(10)
+        }
+    }
+
+    private func sidebarRow(for section: GSSettingsSection) -> some View {
+        let (title, icon, badgeColor): (String, String, Color) = switch section {
+        case .templates:
+            (store.l10n.t("tab_templates", fallback: "Sjablonen"), "paintbrush.fill", store.appTint)
+        case .ai:
+            (store.l10n.t("tab_ai", fallback: "Schrijfhulp"), "sparkles", .purple)
+        case .general:
+            (store.l10n.t("tab_general", fallback: "Algemeen & Opnemen"), "gearshape.fill", .gray)
+        case .updates:
+            (store.l10n.t("tab_updates", fallback: "Updates"), "arrow.down.circle.fill", .blue)
+        }
+
+        let isDownloadingAI: Bool = {
+            if case .aiInstall = store.activeTask { return true }
+            return false
+        }()
+        let hasUpdate = store.updateInfo?.update_available ?? false
+
+        return HStack(spacing: 9) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(badgeColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            Text(title)
+                .font(.subheadline)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            if section == .ai && isDownloadingAI {
+                ProgressView().controlSize(.mini)
+            }
+            if section == .updates && hasUpdate {
+                Circle().fill(.blue).frame(width: 7, height: 7)
+            }
+        }
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - Pane 1: Sjablonen (100% Windows Parity)
+
+    private var templatesPane: some View {
+        Form {
+            Section("Actief sjabloon") {
+                HStack(spacing: 8) {
+                    Picker("Sjabloon", selection: Binding(
+                        get: { store.snapshot.settings.active_profile_id },
+                        set: {
+                            flushDraftsNow()
+                            store.dispatch("select_profile", payload: ["profile_id": $0], invalidateAllImages: true)
+                        }
+                    )) {
+                        ForEach(store.snapshot.settings.profiles) { p in
+                            Text(p.name).tag(p.id)
+                        }
+                    }
+
+                    Button("+ Nieuw") { showNewProfilePrompt = true }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                    if store.snapshot.settings.profiles.count > 1 {
+                        Button(store.l10n.t("delete", fallback: "Verwijderen"), role: .destructive) {
+                            confirmDeleteProfile = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                TextField("Naam van sjabloon", text: $profileName)
+                    .onChange(of: profileName) { _, _ in scheduleDraftSave() }
+                    .onSubmit { flushDraftsNow() }
+
+                TextField("Koptekst / afzender (optioneel)", text: $companyName)
+                    .onChange(of: companyName) { _, _ in scheduleDraftSave() }
+                    .onSubmit { flushDraftsNow() }
+
+                LabeledContent("Accentkleur") {
+                    HStack(spacing: 8) {
+                        ForEach(accentPresets, id: \.0) { name, rgb in
+                            let isSel = store.snapshot.settings.branding.accent_color == rgb
+                            Button {
+                                applyAccentRGB(rgb)
+                            } label: {
+                                Circle()
+                                    .fill(Color(red: Double(rgb[0]) / 255, green: Double(rgb[1]) / 255, blue: Double(rgb[2]) / 255))
+                                    .frame(width: 20, height: 20)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(isSel ? Color.primary : Color.primary.opacity(0.18), lineWidth: isSel ? 2.5 : 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help(name)
+                        }
+
+                        Divider().frame(height: 16)
+
+                        ColorPicker("", selection: $customColor, supportsOpacity: false)
+                            .labelsHidden()
+                            .onChange(of: customColor) { _, newColor in
+                                guard !isSyncing else { return }
+                                if let ns = NSColor(newColor).usingColorSpace(.sRGB) {
+                                    let rgb: [UInt8] = [
+                                        UInt8((ns.redComponent * 255).rounded()),
+                                        UInt8((ns.greenComponent * 255).rounded()),
+                                        UInt8((ns.blueComponent * 255).rounded())
+                                    ]
+                                    if rgb != store.snapshot.settings.branding.accent_color {
+                                        applyAccentRGB(rgb)
+                                    }
+                                }
+                            }
+                            .help("Eigen kleur kiezen")
+                    }
+                }
+
+                Toggle(store.l10n.t("show_step_numbers", fallback: "Toon het nummer naast elk klikpunt"), isOn: Binding(
+                    get: { store.snapshot.settings.branding.show_step_numbers },
+                    set: { v in store.dispatch("update_settings", payload: ["show_step_numbers": v], invalidateAllImages: true) }
+                ))
+            }
+
+            Section("Logo & gekoppelde bestanden") {
+                brandFileRow(
+                    title: "Logo",
+                    filename: store.snapshot.settings.branding.logo_source_name,
+                    emptyText: "Geen logo ingesteld",
+                    pickLabel: "Logo kiezen…",
+                    filter: "logo",
+                    clearTarget: "logo"
+                )
+                brandFileRow(
+                    title: "Word-sjabloon",
+                    filename: store.snapshot.settings.branding.docx_source_name,
+                    emptyText: "Standaard opmaak",
+                    pickLabel: "Kies .dotx/.docx…",
+                    filter: "word",
+                    clearTarget: "word"
+                )
+                brandFileRow(
+                    title: "PowerPoint-sjabloon",
+                    filename: store.snapshot.settings.branding.pptx_source_name,
+                    emptyText: "Standaard thema",
+                    pickLabel: "Kies .potx/.pptx…",
+                    filter: "pptx",
+                    clearTarget: "pptx"
+                )
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func brandFileRow(
+        title: String,
+        filename: String?,
+        emptyText: String,
+        pickLabel: String,
+        filter: String,
+        clearTarget: String
+    ) -> some View {
+        LabeledContent(title) {
+            HStack(spacing: 8) {
+                Text(filename ?? emptyText)
+                    .font(.caption)
+                    .foregroundStyle(filename != nil ? .primary : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 165, alignment: .trailing)
+
+                Button(pickLabel) {
+                    store.importBrandFileWithPanel(filter: filter)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if filename != nil {
+                    Button(store.l10n.t("delete", fallback: "Verwijderen"), role: .destructive) {
+                        store.dispatch("clear_brand", payload: ["target": clearTarget], invalidateAllImages: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
         }
     }
 
-    // MARK: - Tab 2: General, 20 Languages & macOS Permissions
+    // MARK: - Pane 2: Schrijfhulp (Zero ICT Jargon + Inline Per-Row Progress!)
 
-    private var generalTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                GroupBox(store.l10n.t("language_label", fallback: "Taal van de app (20 talen)")) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Picker("", selection: Binding(
-                            get: { store.snapshot.settings.language },
-                            set: { store.dispatch("update_settings", payload: ["language": $0]) }
-                        )) {
-                            Text("\(store.l10n.t("language_auto", fallback: "Automatisch (systeemtaal)")) (\(store.l10n.nativeName(for: store.snapshot.detected_system_language)))")
-                                .tag("auto")
-                            Divider()
-                            ForEach(store.l10n.languages) { lang in
-                                Text(lang.native).tag(lang.code)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: 340)
-                        Text("Detecteert automatisch de taal van macOS en stuurt zowel de interface als de lokale schrijfhulp aan.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(6)
+    private var aiPane: some View {
+        Form {
+            Section {
+                Label(
+                    store.l10n.t("ai_local_note", fallback: "100% lokaal op je eigen Mac — er gaat niets naar internet."),
+                    systemImage: "lock.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                aiModelRow(
+                    id: "Qwen05B",
+                    title: store.l10n.t("preset_fast", fallback: "Snel & licht"),
+                    detail: store.l10n.t("preset_fast_sub", fallback: "~400 MB · Razendsnel, geschikt voor elke Mac"),
+                    recommended: false
+                )
+
+                aiModelRow(
+                    id: "Qwen15B",
+                    title: store.l10n.t("preset_rec", fallback: "Aanbevolen · Mooi Nederlands"),
+                    detail: store.l10n.t("preset_rec_sub", fallback: "~1,1 GB · Natuurlijk Nederlands en sterke tips"),
+                    recommended: true
+                )
+
+                aiModelRow(
+                    id: "Qwen3B",
+                    title: store.l10n.t("preset_smart", fallback: "Extra slim & grondig"),
+                    detail: store.l10n.t("preset_smart_sub", fallback: "~2,0 GB · Hoogste schrijfkwaliteit"),
+                    recommended: false
+                )
+            } header: {
+                Text("Kies schrijfhulp")
+            }
+
+            Section(store.l10n.t("writing_style", fallback: "Schrijfstijl")) {
+                // Exact same 3 tags as Windows (`index.html:824-826` & `src/ai.rs`)!
+                Picker(store.l10n.t("writing_style", fallback: "Schrijfstijl"), selection: Binding(
+                    get: { store.snapshot.settings.ai.tone },
+                    set: { store.dispatch("update_settings", payload: ["ai_tone": $0]) }
+                )) {
+                    Text(store.l10n.t("tone_friendly", fallback: "Vriendelijk (je/jij)")).tag("Vriendelijk (je/jij)")
+                    Text(store.l10n.t("tone_formal", fallback: "Zakelijk (u)")).tag("Zakelijk (u)")
+                    Text(store.l10n.t("tone_concise", fallback: "Kort & bondig")).tag("Kort & bondig")
                 }
 
-                GroupBox("Weergave & Opname-instellingen") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Toggle("Donkere modus", isOn: Binding(
-                            get: { store.snapshot.settings.dark_mode },
-                            set: { store.dispatch("update_settings", payload: ["dark_mode": $0]) }
-                        ))
-                        Toggle("Sneltoetsen vastleggen (Cmd+C / Cmd+V / Cmd+S)", isOn: Binding(
-                            get: { store.snapshot.settings.capture_shortcuts },
-                            set: { store.dispatch("update_settings", payload: ["capture_shortcuts": $0]) }
-                        ))
-                        Toggle("Standaard Smart Zoom op nieuwe opnames", isOn: Binding(
-                            get: { store.snapshot.settings.default_crop_mode.modeTag == "SmartZoom" },
-                            set: { isZoom in
-                                store.dispatch("update_settings", payload: [
-                                    "default_crop_mode": isZoom ? "SmartZoom" : "FullScreen"
-                                ])
-                            }
-                        ))
-                    }
-                    .padding(6)
-                }
-
-                GroupBox("macOS Opnamemachtigingen") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        permissionRow(
-                            title: "Schermopname (ScreenCaptureKit)",
-                            granted: MacRecorderService.hasScreenRecordingPermission()
-                        ) {
-                            MacRecorderService.requestScreenRecordingPermission()
-                            if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                                NSWorkspace.shared.open(u)
-                            }
-                        }
-                        permissionRow(
-                            title: "Toegankelijkheid (knoppen & velden herkennen)",
-                            granted: MacRecorderService.hasAccessibilityPermission()
-                        ) {
-                            MacRecorderService.requestAccessibilityPermission()
-                            if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                                NSWorkspace.shared.open(u)
-                            }
-                        }
-                    }
-                    .padding(6)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(store.l10n.t("global_ai_instr", fallback: "Vaste schrijfinstructies voor alle handleidingen (optioneel)"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        store.l10n.t("global_ai_instr_ph", fallback: "Bijv. schrijf voor beginners zonder vakjargon, gebruik altijd de term 'klantportaal'…"),
+                        text: $customInstructions,
+                        axis: .vertical
+                    )
+                    .lineLimit(2...4)
+                    .onChange(of: customInstructions) { _, _ in scheduleDraftSave() }
+                    .onSubmit { flushDraftsNow() }
                 }
             }
-            .padding(12)
         }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private func aiModelRow(id: String, title: String, detail: String, recommended: Bool) -> some View {
+        let installed = store.snapshot.ai_installed[id] ?? false
+        let selected = store.snapshot.settings.ai.builtin_preset == id
+        let downloadingThis: (Double, String)? = {
+            if case .aiInstall(_, let preset, let frac, let msg) = store.activeTask, preset == id {
+                return (frac, msg)
+            }
+            return nil
+        }()
+        let anyTaskActive = (store.activeTask != nil)
+
+        if let (frac, msg) = downloadingThis {
+            // Inline HIG progress bar directly inside the active row!
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(title).font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("\(Int((frac * 100).rounded()))%")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(store.appTint)
+                    Button(store.l10n.t("cancel", fallback: "Annuleren")) {
+                        store.cancelActiveTask()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                ProgressView(value: frac, total: 1.0)
+                    .progressViewStyle(.linear)
+                    .tint(store.appTint)
+                Text(msg)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 4)
+        } else {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(title).font(.subheadline.weight(.semibold))
+                        if installed {
+                            Text("Klaar")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(.green.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if installed {
+                    if selected {
+                        Label("Actief", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                    } else {
+                        Button("Gebruiken") {
+                            store.dispatch("update_settings", payload: ["builtin_preset": id])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Button {
+                        pendingDeletePreset = id
+                    } label: {
+                        Image(systemName: "trash")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Verwijderen")
+                } else {
+                    if recommended {
+                        Button("Downloaden") {
+                            store.dispatch("update_settings", payload: ["builtin_preset": id])
+                            store.installAIModel(preset: id)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(store.appTint)
+                        .controlSize(.small)
+                        .disabled(anyTaskActive)
+                    } else {
+                        Button("Downloaden") {
+                            store.dispatch("update_settings", payload: ["builtin_preset": id])
+                            store.installAIModel(preset: id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(anyTaskActive)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    // MARK: - Pane 3: Algemeen & Opnemen (100% Windows Parity + Plain Dutch Permissions)
+
+    private var generalPane: some View {
+        Form {
+            Section(store.l10n.t("language_label", fallback: "Taal van de app")) {
+                Picker(store.l10n.t("language_label", fallback: "Taal van de app"), selection: Binding(
+                    get: { store.snapshot.settings.language },
+                    set: { store.dispatch("update_settings", payload: ["language": $0]) }
+                )) {
+                    Text("\(store.l10n.t("language_auto", fallback: "Automatisch (systeemtaal)")) (\(store.l10n.nativeName(for: store.snapshot.detected_system_language)))")
+                        .tag("auto")
+                    Divider()
+                    ForEach(store.l10n.languages) { lang in
+                        Text(lang.native).tag(lang.code)
+                    }
+                }
+            }
+
+            Section("Opnamevoorkeuren") {
+                Picker(store.l10n.t("default_crop", fallback: "Standaard uitsnede van afbeeldingen"), selection: Binding(
+                    get: { store.snapshot.settings.default_crop_mode },
+                    set: { m in store.dispatch("update_settings", payload: ["default_crop_mode": m.jsonValue]) }
+                )) {
+                    Text(store.l10n.t("crop_smart_opt", fallback: "Zoom op klik (aanbevolen)")).tag(GSCropMode.smartZoom)
+                    Text(store.l10n.t("crop_window_opt", fallback: "Actief venster")).tag(GSCropMode.activeWindow)
+                    Text(store.l10n.t("crop_full_opt", fallback: "Volledig scherm")).tag(GSCropMode.fullScreen)
+                }
+
+                Toggle(store.l10n.t("capture_shortcuts", fallback: "Sneltoetsen (zoals ⌘S en ⌘C) ook als dia opnemen"), isOn: Binding(
+                    get: { store.snapshot.settings.capture_shortcuts },
+                    set: { store.dispatch("update_settings", payload: ["capture_shortcuts": $0]) }
+                ))
+
+                Toggle("Donkere modus", isOn: Binding(
+                    get: { store.snapshot.settings.dark_mode },
+                    set: { store.dispatch("update_settings", payload: ["dark_mode": $0]) }
+                ))
+
+                Label(
+                    store.l10n.t("password_privacy_note", fallback: "Wachtwoordvelden worden altijd automatisch onleesbaar gemaakt en nooit opgeslagen."),
+                    systemImage: "lock.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            Section("Toestemming om op te nemen") {
+                permissionRow(title: "Schermopname", granted: hasScreenPerm) {
+                    MacRecorderService.requestScreenRecordingPermission()
+                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                        NSWorkspace.shared.open(u)
+                    }
+                }
+                permissionRow(title: "Toegankelijkheid", granted: hasAccessPerm) {
+                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                        NSWorkspace.shared.open(u)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
     }
 
     private func permissionRow(title: String, granted: Bool, action: @escaping () -> Void) -> some View {
-        HStack {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(granted ? .green : .orange)
-            Text(title).font(.subheadline)
-            Spacer()
+        LabeledContent(title) {
             if granted {
-                Text("Toegestaan").font(.caption).foregroundStyle(.secondary)
+                Label("Toegestaan", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.green)
             } else {
-                Button("Open Systeeminstellingen", action: action)
+                Button("Open instellingen", action: action)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
         }
     }
 
-    // MARK: - Tab 3: Open-Source OTA Updates
+    // MARK: - Pane 4: Updates (Inline Progress + Zero ICT Jargon!)
 
-    private var updatesTab: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            GroupBox("Open-source automatische updates (chendo24/Guideslide)") {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("GuideSlide v\(store.snapshot.app_version) · macOS Apple Silicon (ARM64)")
-                                .font(.headline)
-                            Text("Open-source (MIT) · SHA-256 geverifieerde updates rechtstreeks vanaf GitHub Releases.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+    private var updatesPane: some View {
+        Form {
+            Section("Huidige versie") {
+                LabeledContent("GuideSlide") {
+                    HStack(spacing: 10) {
+                        Text("v\(store.snapshot.app_version)")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                        if store.isCheckingUpdates {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Button(store.l10n.t("check_updates", fallback: "Controleren op updates")) {
+                                Task { await store.checkForUpdates(manual: true) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        Spacer()
-                        Button("Nu controleren") {
-                            Task { await store.checkForUpdates(manual: true) }
-                        }
-                        .buttonStyle(.bordered)
                     }
+                }
 
-                    Toggle("Automatisch controleren op updates bij starten", isOn: Binding(
-                        get: { store.snapshot.settings.auto_check_updates },
-                        set: { store.dispatch("update_settings", payload: ["auto_check_updates": $0]) }
-                    ))
+                Toggle(store.l10n.t("auto_check_updates", fallback: "Automatisch controleren op updates bij het opstarten"), isOn: Binding(
+                    get: { store.snapshot.settings.auto_check_updates },
+                    set: { store.dispatch("update_settings", payload: ["auto_check_updates": $0]) }
+                ))
+            }
 
-                    if let info = store.updateInfo {
-                        Divider()
-                        if info.update_available {
+            if case .updateDownload(_, let ver, let frac, let msg) = store.activeTask {
+                Section("Bijwerken naar v\(ver)") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(msg).font(.subheadline)
+                            Spacer()
+                            Text("\(Int((frac * 100).rounded()))%")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(store.appTint)
+                        }
+                        ProgressView(value: frac, total: 1.0)
+                            .progressViewStyle(.linear)
+                            .tint(store.appTint)
+                        HStack {
+                            Spacer()
+                            Button(store.l10n.t("cancel", fallback: "Annuleren")) {
+                                store.cancelActiveTask()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            } else if let info = store.updateInfo {
+                Section("Status") {
+                    if info.update_available {
+                        VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Nieuwe versie beschikbaar: v\(info.latest_version)")
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.blue)
-                                    Text(info.notes).font(.caption).foregroundStyle(.secondary)
+                                    if !info.notes.isEmpty {
+                                        Text(info.notes)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                                 Spacer()
-                                Button("Download & open DMG") {
+                                Button("Nu bijwerken") {
                                     store.downloadAndInstallUpdate()
                                 }
                                 .buttonStyle(.borderedProminent)
+                                .tint(store.appTint)
                             }
-                        } else {
-                            Label("Je gebruikt de nieuwste versie (v\(info.current_version)).", systemImage: "checkmark.seal.fill")
-                                .foregroundStyle(.green)
                         }
-                    }
-
-                    if let ghURL = URL(string: "https://github.com/chendo24/Guideslide") {
-                        Link("Bekijk open-source broncode op GitHub →", destination: ghURL)
-                            .font(.caption)
+                        .padding(.vertical, 2)
+                    } else {
+                        Label("Je gebruikt de nieuwste versie (v\(info.current_version)).", systemImage: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
                     }
                 }
-                .padding(8)
             }
-            Spacer()
+
+            Section {
+                Label("Elke update wordt automatisch op echtheid gecontroleerd voordat GuideSlide bijwerkt.", systemImage: "checkmark.shield")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if let url = URL(string: "https://github.com/chendo24/Guideslide/releases") {
+                    Link(store.l10n.t("open_releases", fallback: "Bekijk releases op GitHub →"), destination: url)
+                        .font(.caption)
+                }
+            }
         }
-        .padding(12)
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Helpers
+
+    private func applyAccentRGB(_ rgb: [UInt8]) {
+        store.dispatch("update_settings", payload: ["accent_color": rgb], invalidateAllImages: true)
+    }
+
+    private func syncDrafts() {
+        isSyncing = true
+        let s = store.snapshot.settings
+        if let active = s.profiles.first(where: { $0.id == s.active_profile_id }) {
+            profileName = active.name
+            companyName = active.branding.company_name
+            customColor = active.branding.swiftUIColor
+        }
+        customInstructions = s.ai.custom_instructions
+        isSyncing = false
+    }
+
+    private func scheduleDraftSave() {
+        guard !isSyncing else { return }
+        saveDraftTask?.cancel()
+        saveDraftTask = Task {
+            try? await Task.sleep(nanoseconds: 380_000_000)
+            guard !Task.isCancelled else { return }
+            flushDraftsNow()
+        }
+    }
+
+    private func flushDraftsNow() {
+        saveDraftTask?.cancel()
+        saveDraftTask = nil
+        guard !isSyncing else { return }
+        let s = store.snapshot.settings
+        let active = s.profiles.first(where: { $0.id == s.active_profile_id })
+        var payload: [String: Any] = [:]
+        let trimmedName = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty && trimmedName != active?.name {
+            payload["profile_name"] = trimmedName
+        }
+        if companyName != active?.branding.company_name {
+            payload["company_name"] = companyName
+        }
+        if customInstructions != s.ai.custom_instructions {
+            payload["custom_instructions"] = customInstructions
+        }
+        if !payload.isEmpty {
+            store.dispatch("update_settings", payload: payload)
+        }
+    }
+
+    private func refreshPermissions() {
+        hasScreenPerm = MacRecorderService.hasScreenRecordingPermission()
+        hasAccessPerm = MacRecorderService.hasAccessibilityPermission()
     }
 }

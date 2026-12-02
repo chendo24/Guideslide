@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# GuideSlide (v0.6.0)
+# GuideSlide (v0.6.1)
 
 **Open-source, 100% lokale desktop-app (Windows x64 & macOS Apple Silicon M-series) om razendsnel duidelijke stap-voor-stap handleidingen te maken.**
 
@@ -20,9 +20,9 @@ Download de nieuwste release direct vanaf [GitHub Releases](https://github.com/c
 
 | Platform | Bestand | Omschrijving |
 |---|---|---|
-| **Windows 10/11 (x64)** | `GuideSlide-Setup-0.6.0.exe` | Aanbevolen installatieprogramma (geen admin nodig, `.guideslide`/`.gsconfig` dubbelklik, schone de-installatie & automatische OTA-updates). |
+| **Windows 10/11 (x64)** | `GuideSlide-Setup-0.6.1.exe` | Aanbevolen installatieprogramma (geen admin nodig, `.guideslide`/`.gsconfig` dubbelklik, schone de-installatie & automatische OTA-updates). |
 | **Windows 10/11 (x64) Portable** | `Guideslide.exe` | Losse single-file executable — geen installatie en geen losse `.dll`-bestanden. |
-| **macOS 14+ Apple Silicon (M1/M2/M3/M4)** | `GuideSlide-0.6.0-macOS-arm64.dmg` | Native SwiftUI + Rust app met Metal GPU AI, ScreenCaptureKit, Apple Vision OCR en hardware H.264-video. |
+| **macOS 14+ Apple Silicon (M1/M2/M3/M4)** | `GuideSlide-0.6.1-macOS-arm64.dmg` | Native SwiftUI + Rust app met Metal GPU AI, ScreenCaptureKit, Apple Vision OCR en hardware H.264-video. |
 
 > **Let op bij eerste keer openen op macOS (ongetekende open-source build):** open de `.dmg`, sleep **GuideSlide** naar **Programma's**, klik eenmalig met **Rechtsklik → Open** (of sta de app toe onder *Systeeminstellingen → Privacy en beveiliging*).
 
@@ -101,7 +101,7 @@ cargo test --lib
 # Bouw Rust core (met Metal GPU) + native SwiftUI GuideSlide.app + DMG
 chmod +x macos/scripts/package_dmg.sh
 ./macos/scripts/package_dmg.sh
-# Output: target/macos-dist/GuideSlide-0.6.0-macOS-arm64.dmg
+# Output: target/macos-dist/GuideSlide-0.6.1-macOS-arm64.dmg
 ```
 
 ---

@@ -47,8 +47,17 @@ cp "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/GuideSlide"
 chmod +x "$APP_BUNDLE/Contents/MacOS/GuideSlide"
 sed "s/__APP_VERSION__/${APP_VERSION}/g" "$MACOS_DIR/Resources/Info.plist" > "$APP_BUNDLE/Contents/Info.plist"
 
-# 4. Generate AppIcon.icns from shared GuideSlide PNG icon
+# 4. Generate crisp Retina AppIcon.icns (prefer 1024px SVG rasterization, fallback to PNG)
 ICON_SRC="$ROOT_DIR/assets/guideslide-icon-256.png"
+ICON_SVG="$ROOT_DIR/assets/guideslide-icon.svg"
+if [[ -f "$ICON_SVG" ]] && command -v qlmanage >/dev/null 2>&1; then
+  TMP_SVG_DIR="$DIST_DIR/svg-render"
+  mkdir -p "$TMP_SVG_DIR"
+  qlmanage -t -s 1024 -o "$TMP_SVG_DIR" "$ICON_SVG" >/dev/null 2>&1 || true
+  if [[ -f "$TMP_SVG_DIR/guideslide-icon.svg.png" ]]; then
+    ICON_SRC="$TMP_SVG_DIR/guideslide-icon.svg.png"
+  fi
+fi
 if [[ -f "$ICON_SRC" ]]; then
   ICONSET_DIR="$DIST_DIR/AppIcon.iconset"
   mkdir -p "$ICONSET_DIR"
@@ -63,7 +72,7 @@ if [[ -f "$ICON_SRC" ]]; then
   sips -z 512 512   "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512.png"    >/dev/null
   sips -z 1024 1024 "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
   iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-  rm -rf "$ICONSET_DIR"
+  rm -rf "$ICONSET_DIR" "$DIST_DIR/svg-render"
 fi
 
 # 5. Sign GuideSlide.app (Developer ID if configured via env, otherwise clean ad-hoc sign)

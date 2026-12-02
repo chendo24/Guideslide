@@ -104,14 +104,21 @@ pub struct PreparedUpdate {
 /// Detects whether this GuideSlide executable was installed via Inno Setup (next to `unins000.exe`)
 /// or is running as a standalone portable `.exe`.
 pub fn detect_install_mode() -> InstallMode {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.join("unins000.exe").exists() {
-                return InstallMode::Installed;
+    #[cfg(target_os = "macos")]
+    {
+        return InstallMode::Installed;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if dir.join("unins000.exe").exists() {
+                    return InstallMode::Installed;
+                }
             }
         }
+        InstallMode::Portable
     }
-    InstallMode::Portable
 }
 
 /// Staging folder inside `%LOCALAPPDATA%\Guideslide\Guideslide\data\updates`
@@ -287,7 +294,7 @@ pub fn evaluate_manifest(
             return Err("De downloadlink van de update komt niet van het officiële GuideSlide-kanaal.".to_string());
         }
         if !is_valid_sha256_hex(&asset.sha256) {
-            return Err("Het veiligheidscontrolegetal (SHA-256) ontbreekt bij deze update.".to_string());
+            return Err("De veiligheidscontrole ontbreekt bij deze update.".to_string());
         }
     }
 
@@ -395,13 +402,16 @@ pub fn download_and_verify_update_with_prefix(
         return Err("De downloadlink van deze update is niet toegestaan.".to_string());
     }
     if !is_valid_sha256_hex(&asset.sha256) {
-        return Err("Ongeldig veiligheidscontrolegetal (SHA-256) voor deze update.".to_string());
+        return Err("Ongeldige veiligheidscontrole voor deze update.".to_string());
     }
 
     let dir = updates_dir();
     fs::create_dir_all(&dir)
         .map_err(|_| "Kon de tijdelijke updatemap niet aanmaken.".to_string())?;
 
+    #[cfg(target_os = "macos")]
+    let fallback_name = format!("GuideSlide-{}-macOS-arm64.dmg", info.latest_version);
+    #[cfg(not(target_os = "macos"))]
     let fallback_name = if info.uses_installer {
         format!("GuideSlide-Setup-{}.exe", info.latest_version)
     } else {
@@ -506,12 +516,21 @@ pub fn download_and_verify_update_with_prefix(
 
     on_progress(
         0.94,
-        format!("Veiligheidscontrole (SHA-256) van v{}…", info.latest_version),
+        format!("Update v{} controleren…", info.latest_version),
     );
 
+    #[cfg(windows)]
     if first_two_len < 2 || &first_two != b"MZ" {
         let _ = fs::remove_file(&part_path);
         return Err("Het gedownloade bestand is geen geldig Windows-programma en is verwijderd.".to_string());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (first_two, first_two_len);
+        if downloaded < 100_000 {
+            let _ = fs::remove_file(&part_path);
+            return Err("Het gedownloade updatebestand is onvolledig en is verwijderd.".to_string());
+        }
     }
 
     if asset.size > 0 && downloaded != asset.size {
@@ -524,7 +543,7 @@ pub fn download_and_verify_update_with_prefix(
     if actual_sha != expected_sha {
         let _ = fs::remove_file(&part_path);
         return Err(
-            "Het gedownloade updatebestand kwam niet door de veiligheidscontrole (SHA-256) en is voor de zekerheid verwijderd."
+            "Het gedownloade updatebestand kwam niet door de veiligheidscontrole en is voor de zekerheid verwijderd."
                 .to_string(),
         );
     }

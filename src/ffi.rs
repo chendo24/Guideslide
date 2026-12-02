@@ -1,12 +1,13 @@
 //! Cross-platform C-ABI bridge (`libguideslide_core.a`) consumed by the native
 //! macOS Apple Silicon SwiftUI application (`macos/Sources/GuideSlideApp`).
 //!
-//! Design principles:
-//! - Structured commands & snapshots cross the boundary as UTF-8 JSON (zero fragile C struct layout).
-//! - High-throughput pixel payloads (step previews, library covers, MP4 frames) cross as raw byte
-//!   buffers with zero base64 overhead.
-//! - Every `extern "C"` entrypoint wraps execution in `std::panic::catch_unwind` so a Rust panic
-//!   can never unwind across the C ABI into Swift.
+//! Performance & safety architecture:
+//! - Structured commands & snapshots cross as UTF-8 JSON with cached library/AI metadata
+//!   (so `select_step` and `update_step` never scan disk directories on the UI thread).
+//! - Consecutive text edits coalesce into a single undo entry (1.5s window, matching Windows).
+//! - Hot image payloads cross as raw RGBA8888 pixel buffers (`gs_engine_render_step_rgba`)
+//!   eliminating double PNG encode/decode overhead on macOS.
+//! - Every `extern "C"` entrypoint catches panics via `std::panic::catch_unwind`.
 
 use crate::ai::{self, AiPolishResult};
 use crate::brand_import;
@@ -30,15 +31,17 @@ use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncode
 use image::{ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const MAX_UNDO_HISTORY: usize = 60;
 const MAX_RAW_CACHE: usize = 16;
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(1500);
 
 /// Opaque engine handle owned by the Swift host process.
 pub struct GsEngine {
@@ -53,7 +56,11 @@ struct CoreState {
     os_locale: Option<String>,
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
+    last_undo_coalesce: Option<(String, Instant)>,
+    library_cache: Vec<LibraryEntry>,
+    ai_installed_cache: HashMap<String, bool>,
     raw_cache: HashMap<String, (u64, Arc<RgbaImage>)>,
+    raw_cache_order: VecDeque<String>,
 }
 
 #[derive(Serialize)]
@@ -173,8 +180,26 @@ pub extern "C" fn gs_ai_backend_label() -> *mut c_char {
 // CoreState internal helpers
 // ---------------------------------------------------------------------------
 
+fn compute_ai_installed_map() -> HashMap<String, bool> {
+    let mut ai_installed = HashMap::new();
+    ai_installed.insert(
+        "Qwen05B".to_string(),
+        ai::is_builtin_ai_installed(BuiltInModelPreset::Qwen05B),
+    );
+    ai_installed.insert(
+        "Qwen15B".to_string(),
+        ai::is_builtin_ai_installed(BuiltInModelPreset::Qwen15B),
+    );
+    ai_installed.insert(
+        "Qwen3B".to_string(),
+        ai::is_builtin_ai_installed(BuiltInModelPreset::Qwen3B),
+    );
+    ai_installed
+}
+
 impl CoreState {
     fn new(os_locale: Option<String>) -> Self {
+        updater::cleanup_old_update_files();
         let settings = AppSettings::load();
         let lib = library::list_library();
         let (project, project_dir) = if let Some(first) = lib.first() {
@@ -197,6 +222,11 @@ impl CoreState {
                 })
         };
         let selected_step_id = project.steps.first().map(|s| s.id.clone());
+        let final_lib = if lib.is_empty() {
+            library::list_library()
+        } else {
+            lib
+        };
         Self {
             settings,
             project,
@@ -205,7 +235,11 @@ impl CoreState {
             os_locale,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            last_undo_coalesce: None,
+            library_cache: final_lib,
+            ai_installed_cache: compute_ai_installed_map(),
             raw_cache: HashMap::new(),
+            raw_cache_order: VecDeque::new(),
         }
     }
 
@@ -224,6 +258,7 @@ impl CoreState {
     }
 
     fn push_undo(&mut self) {
+        self.last_undo_coalesce = None;
         self.undo_stack.push(self.project.clone());
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
@@ -231,9 +266,63 @@ impl CoreState {
         self.redo_stack.clear();
     }
 
+    fn push_undo_coalesced(&mut self, key: &str, prev: Project) {
+        let now = Instant::now();
+        let should_coalesce = self
+            .last_undo_coalesce
+            .as_ref()
+            .is_some_and(|(k, ts)| k == key && now.duration_since(*ts) < UNDO_COALESCE_WINDOW);
+        if should_coalesce {
+            self.last_undo_coalesce = Some((key.to_string(), now));
+            return;
+        }
+        self.undo_stack.push(prev);
+        if self.undo_stack.len() > MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.last_undo_coalesce = Some((key.to_string(), now));
+    }
+
     fn save_project(&mut self) {
         let dir = self.project_dir.clone();
         let _ = self.project.save_to_dir(&dir);
+        self.sync_current_project_in_library_cache();
+    }
+
+    /// Updates the current manual's title/step count/timestamp inside `library_cache` in O(N) memory
+    /// without rescanning ~/Documents on disk!
+    fn sync_current_project_in_library_cache(&mut self) {
+        let dir_name = self
+            .project_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(entry) = self
+            .library_cache
+            .iter_mut()
+            .find(|e| e.dir_name == dir_name)
+        {
+            entry.title = self.project.title.clone();
+            entry.subtitle = self.project.subtitle.clone();
+            entry.step_count = self.project.steps.len();
+            entry.updated_at = self.project.updated_at;
+            entry.has_cover = self.project.steps.iter().any(|s| s.screenshot_file.is_some());
+        }
+    }
+
+    fn refresh_library_cache(&mut self) {
+        self.library_cache = library::list_library();
+    }
+
+    fn refresh_ai_installed_cache(&mut self) {
+        self.ai_installed_cache = compute_ai_installed_map();
+    }
+
+    fn invalidate_raw_cache_all(&mut self) {
+        self.raw_cache.clear();
+        self.raw_cache_order.clear();
     }
 
     fn ensure_selected_valid(&mut self) {
@@ -245,22 +334,8 @@ impl CoreState {
         self.selected_step_id = self.project.steps.first().map(|s| s.id.clone());
     }
 
-    fn build_snapshot(&self, lib: Vec<LibraryEntry>) -> CoreSnapshot {
+    fn build_snapshot(&self) -> CoreSnapshot {
         let (eff, detected) = self.effective_language();
-        let mut ai_installed = HashMap::new();
-        ai_installed.insert(
-            "Qwen05B".to_string(),
-            ai::is_builtin_ai_installed(BuiltInModelPreset::Qwen05B),
-        );
-        ai_installed.insert(
-            "Qwen15B".to_string(),
-            ai::is_builtin_ai_installed(BuiltInModelPreset::Qwen15B),
-        );
-        ai_installed.insert(
-            "Qwen3B".to_string(),
-            ai::is_builtin_ai_installed(BuiltInModelPreset::Qwen3B),
-        );
-
         let dir_name = self
             .project_dir
             .file_name()
@@ -274,13 +349,13 @@ impl CoreState {
             project_dir_path: self.project_dir.to_string_lossy().to_string(),
             selected_step_id: self.selected_step_id.clone(),
             settings: self.settings.clone(),
-            library: lib,
+            library: self.library_cache.clone(),
             can_undo: !self.undo_stack.is_empty(),
             can_redo: !self.redo_stack.is_empty(),
             effective_language: eff.to_string(),
             detected_system_language: detected.to_string(),
             ai_backend: local_llm::active_backend_label().to_string(),
-            ai_installed,
+            ai_installed: self.ai_installed_cache.clone(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
@@ -308,9 +383,8 @@ fn lock_state(engine: *mut GsEngine) -> Result<std::sync::MutexGuard<'static, Co
 }
 
 fn snapshot_value_for(engine: *mut GsEngine) -> Result<Value, String> {
-    let lib = library::list_library();
     let st = lock_state(engine)?;
-    serde_json::to_value(st.build_snapshot(lib)).map_err(|e| e.to_string())
+    serde_json::to_value(st.build_snapshot()).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -341,9 +415,14 @@ pub unsafe extern "C" fn gs_engine_destroy(engine: *mut GsEngine) {
 
 #[no_mangle]
 pub extern "C" fn gs_engine_snapshot_json(engine: *mut GsEngine) -> *mut c_char {
-    let res = catch_unwind(AssertUnwindSafe(|| match snapshot_value_for(engine) {
-        Ok(snap) => ok_json(json!({ "snapshot": snap })),
-        Err(e) => err_json(e),
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut st) = lock_state(engine) {
+            st.refresh_ai_installed_cache();
+        }
+        match snapshot_value_for(engine) {
+            Ok(snap) => ok_json(json!({ "snapshot": snap })),
+            Err(e) => err_json(e),
+        }
     }));
     res.unwrap_or_else(|_| err_json("Onverwachte fout bij lezen van app-status."))
 }
@@ -381,22 +460,33 @@ fn save_step_image_bytes(
     raw_bytes: &[u8],
 ) -> Result<(String, u32, u32), String> {
     let img = image::load_from_memory(raw_bytes)
-        .map_err(|_| "Kan dit afbeeldingsbestand niet lezen (gebruik PNG, JPG, WebP of BMP).".to_string())?
+        .map_err(|_| {
+            "Kan dit afbeeldingsbestand niet lezen (gebruik PNG, JPG, WebP of BMP).".to_string()
+        })?
         .to_rgba8();
     let (w, h) = img.dimensions();
     let shots_dir = project_dir.join("screenshots");
     fs::create_dir_all(&shots_dir).map_err(|e| format!("Kan screenshots-map niet maken: {e}"))?;
-    let fname = format!("step_{}_{}.png", &step_id[..8.min(step_id.len())], chrono::Local::now().timestamp_millis());
-    let out_path = shots_dir.join(&fname);
-    let mut png_bytes = Vec::with_capacity((w * h) as usize / 2);
-    let enc = PngEncoder::new_with_quality(
-        &mut png_bytes,
-        CompressionType::Fast,
-        PngFilterType::Sub,
+    let fname = format!(
+        "step_{}_{}.png",
+        &step_id[..8.min(step_id.len())],
+        chrono::Local::now().timestamp_millis()
     );
-    enc.write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
-        .map_err(|e| format!("Kon PNG niet opslaan: {e}"))?;
-    fs::write(&out_path, &png_bytes).map_err(|e| format!("Kon PNG niet schrijven: {e}"))?;
+    let out_path = shots_dir.join(&fname);
+    // Fast path: if bytes are already a valid PNG, write directly without re-encoding!
+    if raw_bytes.len() > 8 && &raw_bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        fs::write(&out_path, raw_bytes).map_err(|e| format!("Kon PNG niet schrijven: {e}"))?;
+    } else {
+        let mut png_bytes = Vec::with_capacity((w * h) as usize / 2);
+        let enc = PngEncoder::new_with_quality(
+            &mut png_bytes,
+            CompressionType::Fast,
+            PngFilterType::Sub,
+        );
+        enc.write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+            .map_err(|e| format!("Kon PNG niet opslaan: {e}"))?;
+        fs::write(&out_path, &png_bytes).map_err(|e| format!("Kon PNG niet schrijven: {e}"))?;
+    }
     Ok((format!("screenshots/{fname}"), w, h))
 }
 
@@ -439,6 +529,12 @@ fn handle_dispatch(
             st.os_locale = p["locale"].as_str().map(str::to_string);
             Ok((None, Value::Null))
         }
+        "refresh_library" => {
+            let fresh = library::list_library();
+            let mut st = lock_state(engine)?;
+            st.library_cache = fresh;
+            Ok((None, Value::Null))
+        }
         "create_new_guide" => {
             let mut st = lock_state(engine)?;
             let title = p["title"].as_str().unwrap_or("Nieuwe handleiding");
@@ -448,7 +544,9 @@ fn handle_dispatch(
             st.selected_step_id = None;
             st.undo_stack.clear();
             st.redo_stack.clear();
-            st.raw_cache.clear();
+            st.last_undo_coalesce = None;
+            st.invalidate_raw_cache_all();
+            st.refresh_library_cache();
             Ok((Some("Nieuwe handleiding aangemaakt.".to_string()), Value::Null))
         }
         "open_library_guide" => {
@@ -463,7 +561,8 @@ fn handle_dispatch(
             st.selected_step_id = st.project.steps.first().map(|s| s.id.clone());
             st.undo_stack.clear();
             st.redo_stack.clear();
-            st.raw_cache.clear();
+            st.last_undo_coalesce = None;
+            st.invalidate_raw_cache_all();
             Ok((None, Value::Null))
         }
         "duplicate_library_guide" => {
@@ -477,7 +576,9 @@ fn handle_dispatch(
             st.selected_step_id = st.project.steps.first().map(|s| s.id.clone());
             st.undo_stack.clear();
             st.redo_stack.clear();
-            st.raw_cache.clear();
+            st.last_undo_coalesce = None;
+            st.invalidate_raw_cache_all();
+            st.refresh_library_cache();
             Ok((Some("Handleiding gedupliceerd.".to_string()), Value::Null))
         }
         "delete_library_guide" => {
@@ -493,10 +594,11 @@ fn handle_dispatch(
                     .unwrap_or(false)
             };
             library::delete_guide(dir_name)?;
+            let fresh_lib = library::list_library();
+            let mut st = lock_state(engine)?;
+            st.library_cache = fresh_lib.clone();
             if deleting_current {
-                let lib = library::list_library();
-                let mut st = lock_state(engine)?;
-                if let Some(first) = lib.first() {
+                if let Some(first) = fresh_lib.first() {
                     if let Ok((proj, dir)) = library::load_guide_by_dir_name(&first.dir_name) {
                         st.project = proj;
                         st.project_dir = dir;
@@ -508,10 +610,12 @@ fn handle_dispatch(
                     st.project = proj;
                     st.project_dir = dir;
                     st.selected_step_id = None;
+                    st.refresh_library_cache();
                 }
                 st.undo_stack.clear();
                 st.redo_stack.clear();
-                st.raw_cache.clear();
+                st.last_undo_coalesce = None;
+                st.invalidate_raw_cache_all();
             }
             Ok((Some("Handleiding verwijderd.".to_string()), Value::Null))
         }
@@ -527,7 +631,9 @@ fn handle_dispatch(
             st.selected_step_id = st.project.steps.first().map(|s| s.id.clone());
             st.undo_stack.clear();
             st.redo_stack.clear();
-            st.raw_cache.clear();
+            st.last_undo_coalesce = None;
+            st.invalidate_raw_cache_all();
+            st.refresh_library_cache();
             Ok((Some("Voorbeeldhandleiding geopend.".to_string()), Value::Null))
         }
         "select_step" => {
@@ -537,44 +643,34 @@ fn handle_dispatch(
         }
         "update_project_meta" => {
             let mut st = lock_state(engine)?;
+            let prev = st.project.clone();
             let mut changed = false;
             if let Some(v) = p["title"].as_str() {
                 if st.project.title != v {
-                    if !changed {
-                        st.push_undo();
-                        changed = true;
-                    }
                     st.project.title = v.to_string();
+                    changed = true;
                 }
             }
             if let Some(v) = p["subtitle"].as_str() {
                 if st.project.subtitle != v {
-                    if !changed {
-                        st.push_undo();
-                        changed = true;
-                    }
                     st.project.subtitle = v.to_string();
+                    changed = true;
                 }
             }
             if let Some(v) = p["introduction"].as_str() {
                 if st.project.introduction != v {
-                    if !changed {
-                        st.push_undo();
-                        changed = true;
-                    }
                     st.project.introduction = v.to_string();
+                    changed = true;
                 }
             }
             if let Some(v) = p["ai_context"].as_str() {
                 if st.project.ai_context != v {
-                    if !changed {
-                        st.push_undo();
-                        changed = true;
-                    }
                     st.project.ai_context = v.to_string();
+                    changed = true;
                 }
             }
             if changed {
+                st.push_undo_coalesced("project_meta", prev);
                 st.save_project();
             }
             Ok((None, Value::Null))
@@ -590,6 +686,7 @@ fn handle_dispatch(
             let prev = st.project.clone();
             let step = &mut st.project.steps[idx];
             let mut changed = false;
+            let mut text_only_change = true;
 
             if let Some(v) = p["title"].as_str() {
                 if step.title != v {
@@ -613,6 +710,7 @@ fn handle_dispatch(
                 if step.kind != v {
                     step.kind = v;
                     changed = true;
+                    text_only_change = false;
                 }
             }
             if p["clear_click_pos"].as_bool() == Some(true) {
@@ -620,13 +718,18 @@ fn handle_dispatch(
                     step.click_pos = None;
                     step.show_click_indicator = false;
                     changed = true;
+                    text_only_change = false;
                 }
             } else if let Some(arr) = p["click_pos"].as_array() {
                 if arr.len() == 2 {
                     if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
-                        step.click_pos = Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
-                        step.show_click_indicator = true;
-                        changed = true;
+                        let new_cp =
+                            Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
+                        if step.click_pos != new_cp {
+                            step.click_pos = new_cp;
+                            changed = true;
+                            text_only_change = false;
+                        }
                     }
                 }
             }
@@ -634,25 +737,29 @@ fn handle_dispatch(
                 if step.show_click_indicator != v {
                     step.show_click_indicator = v;
                     changed = true;
+                    text_only_change = false;
                 }
             }
             if let Some(v) = p["show_field_highlight"].as_bool() {
                 if step.show_field_highlight != Some(v) {
                     step.show_field_highlight = Some(v);
                     changed = true;
+                    text_only_change = false;
                 }
             }
             if let Some(cm) = parse_crop_mode(&p["crop_mode"]) {
                 if step.crop_mode != cm {
                     step.crop_mode = cm;
                     changed = true;
+                    text_only_change = false;
                 }
             }
             if let Some(z) = p["zoom_level"].as_f64() {
-                let zf = (z as f32).clamp(1.0, 3.0);
+                let zf = (z as f32).clamp(1.0, 5.0);
                 if (step.zoom_level - zf).abs() > 0.001 {
                     step.zoom_level = zf;
                     changed = true;
+                    text_only_change = false;
                 }
             }
             if let Some(d) = p["duration_secs"].as_f64() {
@@ -660,6 +767,7 @@ fn handle_dispatch(
                 if (step.duration_secs - df).abs() > 0.01 {
                     step.duration_secs = df;
                     changed = true;
+                    text_only_change = false;
                 }
             }
             if let Some(er_val) = p.get("element_rect") {
@@ -667,20 +775,27 @@ fn handle_dispatch(
                     if step.ui_info.element_rect.is_some() {
                         step.ui_info.element_rect = None;
                         changed = true;
+                        text_only_change = false;
                     }
                 } else if let Ok(r) = serde_json::from_value::<NormRect>(er_val.clone()) {
                     step.ui_info.element_rect = Some(r);
                     changed = true;
+                    text_only_change = false;
                 }
             }
             if let Some(blurs_val) = p.get("blur_rects") {
                 if let Ok(rects) = serde_json::from_value::<Vec<NormRect>>(blurs_val.clone()) {
                     step.blur_rects = rects;
                     changed = true;
+                    text_only_change = false;
                 }
             }
             if let Some(v) = p["typed_text"].as_str() {
-                let opt = if v.is_empty() { None } else { Some(v.to_string()) };
+                let opt = if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_string())
+                };
                 if step.typed_text != opt {
                     step.typed_text = opt;
                     changed = true;
@@ -688,11 +803,16 @@ fn handle_dispatch(
             }
 
             if changed {
-                st.undo_stack.push(prev);
-                if st.undo_stack.len() > MAX_UNDO_HISTORY {
-                    st.undo_stack.remove(0);
+                if text_only_change {
+                    st.push_undo_coalesced(&format!("step_text:{step_id}"), prev);
+                } else {
+                    st.last_undo_coalesce = None;
+                    st.undo_stack.push(prev);
+                    if st.undo_stack.len() > MAX_UNDO_HISTORY {
+                        st.undo_stack.remove(0);
+                    }
+                    st.redo_stack.clear();
                 }
-                st.redo_stack.clear();
                 st.save_project();
             }
             Ok((None, Value::Null))
@@ -702,9 +822,10 @@ fn handle_dispatch(
                 .as_str()
                 .ok_or_else(|| "step_id ontbreekt.".to_string())?;
             let mut st = lock_state(engine)?;
-            if let Some(step) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
-                step.flagged_misclick = false;
-                step.check_note.clear();
+            if let Some(pos) = st.project.steps.iter().position(|s| s.id == step_id) {
+                st.push_undo();
+                st.project.steps[pos].flagged_misclick = false;
+                st.project.steps[pos].check_note.clear();
                 st.save_project();
             }
             Ok((None, Value::Null))
@@ -717,7 +838,7 @@ fn handle_dispatch(
                 p["description"].as_str().unwrap_or(""),
             );
             let new_id = note.id.clone();
-            if let Some(after_id) = p["after_step_id"].as_str() {
+            if let Some(after_id) = p["after_step_id"].as_str().filter(|s| !s.is_empty()) {
                 if let Some(pos) = st.project.steps.iter().position(|s| s.id == after_id) {
                     st.project.steps.insert(pos + 1, note);
                 } else {
@@ -780,6 +901,7 @@ fn handle_dispatch(
         "undo" => {
             let mut st = lock_state(engine)?;
             if let Some(prev) = st.undo_stack.pop() {
+                st.last_undo_coalesce = None;
                 let cur = std::mem::replace(&mut st.project, prev);
                 st.redo_stack.push(cur);
                 st.ensure_selected_valid();
@@ -790,6 +912,7 @@ fn handle_dispatch(
         "redo" => {
             let mut st = lock_state(engine)?;
             if let Some(next) = st.redo_stack.pop() {
+                st.last_undo_coalesce = None;
                 let cur = std::mem::replace(&mut st.project, next);
                 st.undo_stack.push(cur);
                 st.ensure_selected_valid();
@@ -821,6 +944,7 @@ fn handle_dispatch(
         }
         "append_recorded_step" => {
             let mut st = lock_state(engine)?;
+            st.push_undo();
             let kind = p["kind"]
                 .as_str()
                 .and_then(parse_step_kind)
@@ -841,13 +965,25 @@ fn handle_dispatch(
             if let Ok(er) = serde_json::from_value::<NormRect>(p["element_rect"].clone()) {
                 ui_info.element_rect = Some(er);
             }
+            if let Ok(wr) = serde_json::from_value::<NormRect>(p["window_rect"].clone()) {
+                ui_info.window_rect = Some(wr);
+            }
 
             let typed_text = p["typed_text"].as_str().map(str::to_string);
             let clipboard_text = p["clipboard_text"].as_str().map(str::to_string);
             let mask_typed = p["is_password"].as_bool().unwrap_or(false);
+            ui_info.is_password = mask_typed;
 
-            let (auto_title, auto_desc) =
-                Step::build_auto_text_nl(kind, &ui_info, typed_text.as_deref(), mask_typed);
+            let (auto_title, auto_desc) = if kind == StepKind::Shortcut {
+                Step::build_shortcut_text_nl(
+                    typed_text.as_deref().unwrap_or(""),
+                    &ui_info,
+                    clipboard_text.as_deref(),
+                    mask_typed,
+                )
+            } else {
+                Step::build_auto_text_nl(kind, &ui_info, typed_text.as_deref(), mask_typed)
+            };
             let title = p["title"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
@@ -876,7 +1012,8 @@ fn handle_dispatch(
             if let Some(arr) = p["click_pos"].as_array() {
                 if arr.len() == 2 {
                     if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
-                        step.click_pos = Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
+                        step.click_pos =
+                            Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
                     }
                 }
             }
@@ -893,15 +1030,22 @@ fn handle_dispatch(
             }
 
             let step_id = step.id.clone();
+            let title_out = step.title.clone();
             st.project.steps.push(step);
             st.selected_step_id = Some(step_id.clone());
             st.save_project();
-            Ok((None, json!({ "step_id": step_id })))
+            Ok((None, json!({ "step_id": step_id, "title": title_out })))
         }
         "upgrade_last_double_click" => {
             let mut st = lock_state(engine)?;
-            if let Some(last) = st.project.steps.last_mut() {
-                if last.kind == StepKind::LeftClick {
+            if st
+                .project
+                .steps
+                .last()
+                .is_some_and(|l| l.kind == StepKind::LeftClick)
+            {
+                st.push_undo();
+                if let Some(last) = st.project.steps.last_mut() {
                     last.kind = StepKind::DoubleClick;
                     let (t, d) = Step::build_auto_text_nl(
                         StepKind::DoubleClick,
@@ -911,8 +1055,8 @@ fn handle_dispatch(
                     );
                     last.title = t;
                     last.description = d;
-                    st.save_project();
                 }
+                st.save_project();
             }
             Ok((None, Value::Null))
         }
@@ -921,31 +1065,72 @@ fn handle_dispatch(
             let typed = p["typed_text"].as_str().unwrap_or("").to_string();
             let is_pwd = p["is_password"].as_bool().unwrap_or(false);
             let dir = st.project_dir.clone();
-            if let Some(last) = st.project.steps.last_mut() {
-                last.kind = StepKind::TypeText;
-                last.typed_text = Some(typed.clone());
-                last.mask_typed_text = is_pwd;
-                last.show_click_indicator = false;
-                last.show_field_highlight = Some(true);
-                let (t, d) = Step::build_auto_text_nl(
-                    StepKind::TypeText,
-                    &last.ui_info,
-                    Some(&typed),
-                    is_pwd,
-                );
-                last.title = t;
-                last.description = d;
-                if let Some(b64) = p["image_png_base64"].as_str() {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        if let Ok((rel, w, h)) = save_step_image_bytes(&dir, &last.id, &bytes) {
-                            last.screenshot_file = Some(rel);
-                            last.image_width = w;
-                            last.image_height = h;
+
+            let can_upgrade_last = st
+                .project
+                .steps
+                .last()
+                .is_some_and(|l| l.kind == StepKind::LeftClick);
+
+            st.push_undo();
+            if can_upgrade_last {
+                if let Some(last) = st.project.steps.last_mut() {
+                    last.kind = StepKind::TypeText;
+                    last.typed_text = Some(typed.clone());
+                    last.mask_typed_text = is_pwd;
+                    last.ui_info.is_password = is_pwd;
+                    last.show_click_indicator = false;
+                    last.show_field_highlight = Some(true);
+                    let (t, d) = Step::build_auto_text_nl(
+                        StepKind::TypeText,
+                        &last.ui_info,
+                        Some(&typed),
+                        is_pwd,
+                    );
+                    last.title = t;
+                    last.description = d;
+                    if let Some(b64) = p["image_png_base64"].as_str() {
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            if let Ok((rel, w, h)) = save_step_image_bytes(&dir, &last.id, &bytes) {
+                                last.screenshot_file = Some(rel);
+                                last.image_width = w;
+                                last.image_height = h;
+                            }
                         }
                     }
                 }
-                st.save_project();
+            } else {
+                // Append a clean standalone TypeText step instead of clobbering a prior TypeText/Shortcut!
+                let mut ui_info = UiElementInfo::default();
+                if let Some(s) = p["app_name"].as_str() {
+                    ui_info.app_name = s.to_string();
+                }
+                ui_info.is_password = is_pwd;
+                let (t, d) =
+                    Step::build_auto_text_nl(StepKind::TypeText, &ui_info, Some(&typed), is_pwd);
+                let mut step = Step::new_manual(t, d);
+                step.kind = StepKind::TypeText;
+                step.ui_info = ui_info;
+                step.typed_text = Some(typed);
+                step.mask_typed_text = is_pwd;
+                step.crop_mode = st.settings.default_crop_mode;
+                step.zoom_level = 1.55;
+                step.show_click_indicator = false;
+                step.show_field_highlight = Some(true);
+                if let Some(b64) = p["image_png_base64"].as_str() {
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                        if let Ok((rel, w, h)) = save_step_image_bytes(&dir, &step.id, &bytes) {
+                            step.screenshot_file = Some(rel);
+                            step.image_width = w;
+                            step.image_height = h;
+                        }
+                    }
+                }
+                let sid = step.id.clone();
+                st.project.steps.push(step);
+                st.selected_step_id = Some(sid);
             }
+            st.save_project();
             Ok((None, Value::Null))
         }
         "update_settings" => {
@@ -991,6 +1176,11 @@ fn handle_dispatch(
                     prof.branding.font_name = font.to_string();
                 }
             }
+            if let Some(sn) = p["show_step_numbers"].as_bool() {
+                if let Some(prof) = st.settings.profile_by_id_mut(&active_pid) {
+                    prof.branding.show_step_numbers = sn;
+                }
+            }
             if let Some(arr) = p["accent_color"].as_array() {
                 if arr.len() == 3 {
                     let c = [
@@ -1014,7 +1204,7 @@ fn handle_dispatch(
             st.settings.ensure_profiles_consistent();
             st.project.branding = st.settings.branding.clone();
             st.settings.save()?;
-            Ok((None, Value::Null))
+            Ok((Some("Instellingen opgeslagen.".to_string()), Value::Null))
         }
         "create_profile" => {
             let mut st = lock_state(engine)?;
@@ -1027,8 +1217,11 @@ fn handle_dispatch(
             let id = format!("prof_{}", &uuid::Uuid::new_v4().to_string()[..8]);
             let mut branding = st.settings.branding.clone();
             branding.logo_path = None;
+            branding.logo_source_name = None;
             branding.docx_template_path = None;
+            branding.docx_source_name = None;
             branding.pptx_template_path = None;
+            branding.pptx_source_name = None;
             st.settings.profiles.push(StyleProfile {
                 id: id.clone(),
                 name,
@@ -1104,7 +1297,7 @@ fn handle_dispatch(
             st.settings.ensure_profiles_consistent();
             st.project.branding = st.settings.branding.clone();
             st.settings.save()?;
-            Ok((Some("Huisstijl bijgewerkt.".to_string()), Value::Null))
+            Ok((Some("Sjabloon bijgewerkt.".to_string()), Value::Null))
         }
         "export_settings_bundle" => {
             let out = p["output_path"].as_str().ok_or("output_path ontbreekt")?;
@@ -1115,7 +1308,7 @@ fn handle_dispatch(
                 + summary.pptx_templates_count;
             Ok((
                 Some(format!(
-                    "Sjablonen opgeslagen ({} sjabloon(en), {} bestand(en)).",
+                    "Instellingen opgeslagen ({} sjabloon(en), {} bestand(en)).",
                     summary.profiles_count, assets
                 )),
                 Value::Null,
@@ -1144,7 +1337,7 @@ fn handle_dispatch(
                 manual_bundle::export_manual_bundle(&st.project, &st.project_dir, Path::new(out))?;
             Ok((
                 Some(format!(
-                    "Handleiding opgeslagen ({} dia's, {} afbeeldingen) — werkt op zowel macOS als Windows!",
+                    "Handleiding opgeslagen ({} dia's, {} afbeeldingen) — werkt op Mac én Windows.",
                     summary.steps_count, summary.screenshots_count
                 )),
                 Value::Null,
@@ -1153,14 +1346,17 @@ fn handle_dispatch(
         "import_manual_bundle" => {
             let inp = p["input_path"].as_str().ok_or("input_path ontbreekt")?;
             let branding = lock_state(engine)?.settings.branding.clone();
-            let (proj, dir, summary) = manual_bundle::import_manual_bundle(Path::new(inp), branding)?;
+            let (proj, dir, summary) =
+                manual_bundle::import_manual_bundle(Path::new(inp), branding)?;
             let mut st = lock_state(engine)?;
             st.project = proj;
             st.project_dir = dir;
             st.selected_step_id = st.project.steps.first().map(|s| s.id.clone());
             st.undo_stack.clear();
             st.redo_stack.clear();
-            st.raw_cache.clear();
+            st.last_undo_coalesce = None;
+            st.invalidate_raw_cache_all();
+            st.refresh_library_cache();
             Ok((
                 Some(format!(
                     "'{}' geïmporteerd ({} dia's) — klaar om verder te bewerken!",
@@ -1171,20 +1367,30 @@ fn handle_dispatch(
         }
         "open_external_file" => {
             let path_str = p["path"].as_str().ok_or("path ontbreekt")?;
+            let append_as_new = p["append_as_new"].as_bool().unwrap_or(false);
             let lower = path_str.to_ascii_lowercase();
             if lower.ends_with(".guideslide") {
-                return handle_dispatch(engine, "import_manual_bundle", &json!({ "input_path": path_str }));
+                return handle_dispatch(
+                    engine,
+                    "import_manual_bundle",
+                    &json!({ "input_path": path_str }),
+                );
             } else if lower.ends_with(".gsconfig") {
-                return handle_dispatch(engine, "import_settings_bundle", &json!({ "input_path": path_str }));
+                return handle_dispatch(
+                    engine,
+                    "import_settings_bundle",
+                    &json!({ "input_path": path_str }),
+                );
             } else if lower.ends_with(".png")
                 || lower.ends_with(".jpg")
                 || lower.ends_with(".jpeg")
                 || lower.ends_with(".webp")
                 || lower.ends_with(".bmp")
             {
-                let step_id = {
-                    let st = lock_state(engine)?;
-                    st.selected_step_id.clone()
+                let step_id = if append_as_new {
+                    None
+                } else {
+                    lock_state(engine)?.selected_step_id.clone()
                 };
                 if let Some(sid) = step_id {
                     return handle_dispatch(
@@ -1206,15 +1412,24 @@ fn handle_dispatch(
                     st.project.steps.push(note);
                     st.selected_step_id = Some(sid);
                     st.save_project();
-                    return Ok((Some("Afbeelding toegevoegd als nieuwe dia.".to_string()), Value::Null));
+                    return Ok((
+                        Some("Afbeelding toegevoegd als nieuwe dia.".to_string()),
+                        Value::Null,
+                    ));
                 }
             }
-            Err("Onbekend bestandstype. Sleep een .guideslide, .gsconfig of afbeelding in het venster.".to_string())
+            Err(
+                "Onbekend bestandstype. Sleep een .guideslide, .gsconfig of afbeelding in het venster."
+                    .to_string(),
+            )
         }
         "delete_builtin_ai" => {
-            let preset = parse_preset(p["preset"].as_str().unwrap_or("Balanced15B"));
+            let preset = parse_preset(p["preset"].as_str().unwrap_or("Qwen15B"));
             ai::delete_builtin_ai(preset)?;
-            Ok((Some("Model verwijderd.".to_string()), Value::Null))
+            if let Ok(mut st) = lock_state(engine) {
+                st.refresh_ai_installed_cache();
+            }
+            Ok((Some("Taalbestand verwijderd.".to_string()), Value::Null))
         }
         "list_project_screenshot_paths" => {
             let st = lock_state(engine)?;
@@ -1233,6 +1448,7 @@ fn handle_dispatch(
                         "kind": s.kind,
                         "click_pos": s.click_pos,
                         "element_rect": s.ui_info.element_rect,
+                        "blur_rects": s.blur_rects,
                         "typed_text": s.typed_text,
                         "app_name": s.ui_info.app_name,
                         "element_name": s.ui_info.name,
@@ -1261,14 +1477,164 @@ fn apply_step_image_bytes(
     step.image_width = w;
     step.image_height = h;
     step.blur_rects.clear();
-    st.raw_cache.clear();
+    st.invalidate_raw_cache_all();
     st.save_project();
     Ok(())
 }
 
+/// Direct raw-bytes image replacement (avoids Base64 + JSON overhead for pasted/dropped/recorded images).
+#[no_mangle]
+pub unsafe extern "C" fn gs_engine_replace_step_image_raw(
+    engine: *mut GsEngine,
+    step_id: *const c_char,
+    bytes_ptr: *const u8,
+    bytes_len: usize,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if bytes_ptr.is_null() || bytes_len == 0 {
+            return err_json("Geen afbeeldingsgegevens ontvangen.");
+        }
+        let Some(sid) = cstr_to_opt_string(step_id) else {
+            return err_json("step_id ontbreekt.");
+        };
+        let slice = std::slice::from_raw_parts(bytes_ptr, bytes_len);
+        match apply_step_image_bytes(engine, &sid, slice) {
+            Ok(()) => match snapshot_value_for(engine) {
+                Ok(snap) => ok_json(json!({
+                    "snapshot": snap,
+                    "message": "Afbeelding bijgewerkt."
+                })),
+                Err(e) => err_json(e),
+            },
+            Err(e) => err_json(e),
+        }
+    }));
+    res.unwrap_or_else(|_| err_json("Onverwachte fout bij opslaan van afbeelding."))
+}
+
 // ---------------------------------------------------------------------------
-// Fast Native Image Rendering (zero base64 overhead)
+// Fast Native Image Rendering (zero-PNG raw RGBA8888 + PNG fallback)
 // ---------------------------------------------------------------------------
+
+fn load_and_prepare_step_rgba(
+    engine: *mut GsEngine,
+    sid: &str,
+    thumb: bool,
+    include_blur: bool,
+) -> Option<RgbaImage> {
+    let (step, shot_path, branding, idx_one_based) = {
+        let Ok(st) = lock_state(engine) else {
+            return None;
+        };
+        let pos = st.project.steps.iter().position(|s| s.id == sid)?;
+        let step = st.project.steps[pos].clone();
+        let path = Project::resolve_screenshot_path(&st.project_dir, &step)?;
+        (step, path, st.settings.branding.clone(), pos + 1)
+    };
+
+    let key = shot_path.to_string_lossy().to_string();
+    let mtime = fs::metadata(&shot_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let cached = lock_state(engine).ok().and_then(|st| {
+        st.raw_cache
+            .get(&key)
+            .and_then(|(mt, img)| (*mt == mtime).then(|| Arc::clone(img)))
+    });
+
+    let raw_img = match cached {
+        Some(arc) => arc,
+        None => {
+            let img = image::open(&shot_path).ok()?.to_rgba8();
+            let arc = Arc::new(img);
+            if let Ok(mut st) = lock_state(engine) {
+                if !st.raw_cache.contains_key(&key) {
+                    if st.raw_cache_order.len() >= MAX_RAW_CACHE {
+                        if let Some(oldest) = st.raw_cache_order.pop_front() {
+                            st.raw_cache.remove(&oldest);
+                        }
+                    }
+                    st.raw_cache_order.push_back(key.clone());
+                }
+                st.raw_cache.insert(key, (mtime, Arc::clone(&arc)));
+            }
+            arc
+        }
+    };
+
+    if thumb {
+        let rendered = render::render_step_image(
+            &raw_img,
+            &step,
+            idx_one_based,
+            &branding,
+            render::FontSet::global(),
+            true,
+        );
+        Some(
+            image::DynamicImage::ImageRgba8(rendered.image)
+                .thumbnail(240, 156)
+                .to_rgba8(),
+        )
+    } else if include_blur && !step.blur_rects.is_empty() {
+        let mut copy = (*raw_img).clone();
+        let (ow, oh) = copy.dimensions();
+        for br in &step.blur_rects {
+            render::apply_privacy_blur(
+                &mut copy,
+                (br.x * ow as f32).round() as u32,
+                (br.y * oh as f32).round() as u32,
+                (br.w * ow as f32).round() as u32,
+                (br.h * oh as f32).round() as u32,
+            );
+        }
+        Some(copy)
+    } else {
+        Some((*raw_img).clone())
+    }
+}
+
+/// Ultra-fast raw RGBA8888 step renderer for macOS SwiftUI (`CGImage` direct wrap, zero PNG roundtrip!).
+#[no_mangle]
+pub unsafe extern "C" fn gs_engine_render_step_rgba(
+    engine: *mut GsEngine,
+    step_id: *const c_char,
+    thumb: bool,
+    include_blur: bool,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_w.is_null() {
+            *out_w = 0;
+        }
+        if !out_h.is_null() {
+            *out_h = 0;
+        }
+        if !out_len.is_null() {
+            *out_len = 0;
+        }
+        let Some(sid) = cstr_to_opt_string(step_id) else {
+            return std::ptr::null_mut();
+        };
+        let Some(img) = load_and_prepare_step_rgba(engine, &sid, thumb, include_blur) else {
+            return std::ptr::null_mut();
+        };
+        if !out_w.is_null() {
+            *out_w = img.width();
+        }
+        if !out_h.is_null() {
+            *out_h = img.height();
+        }
+        vec_into_raw_bytes(img.into_raw(), out_len)
+    }));
+    res.unwrap_or(std::ptr::null_mut())
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn gs_engine_render_step_png(
@@ -1280,96 +1646,13 @@ pub unsafe extern "C" fn gs_engine_render_step_png(
 ) -> *mut u8 {
     let res = catch_unwind(AssertUnwindSafe(|| {
         if !out_len.is_null() {
-            unsafe {
-                *out_len = 0;
-            }
+            *out_len = 0;
         }
         let Some(sid) = cstr_to_opt_string(step_id) else {
             return std::ptr::null_mut();
         };
-
-        let (step, shot_path, branding, cached_raw) = {
-            let Ok(st) = lock_state(engine) else {
-                return std::ptr::null_mut();
-            };
-            let Some(step) = st.project.steps.iter().find(|s| s.id == sid).cloned() else {
-                return std::ptr::null_mut();
-            };
-            let Some(path) = Project::resolve_screenshot_path(&st.project_dir, &step) else {
-                return std::ptr::null_mut();
-            };
-            let key = path.to_string_lossy().to_string();
-            let mtime = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let cached = st
-                .raw_cache
-                .get(&key)
-                .and_then(|(mt, img)| (*mt == mtime).then(|| Arc::clone(img)));
-            (step, path, st.settings.branding.clone(), cached)
-        };
-
-        let raw_img = match cached_raw {
-            Some(arc) => arc,
-            None => {
-                let Ok(img) = image::open(&shot_path).map(|i| i.to_rgba8()) else {
-                    return std::ptr::null_mut();
-                };
-                let arc = Arc::new(img);
-                if let Ok(mut st) = lock_state(engine) {
-                    if st.raw_cache.len() >= MAX_RAW_CACHE {
-                        if let Some(first_k) = st.raw_cache.keys().next().cloned() {
-                            st.raw_cache.remove(&first_k);
-                        }
-                    }
-                    let mtime = fs::metadata(&shot_path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    st.raw_cache
-                        .insert(shot_path.to_string_lossy().to_string(), (mtime, Arc::clone(&arc)));
-                }
-                arc
-            }
-        };
-
-        let out_img: RgbaImage = if thumb {
-            let idx = lock_state(engine)
-                .ok()
-                .and_then(|st| st.project.steps.iter().position(|s| s.id == sid))
-                .unwrap_or(0)
-                + 1;
-            let rendered = render::render_step_image(
-                &raw_img,
-                &step,
-                idx,
-                &branding,
-                render::FontSet::global(),
-                true,
-            );
-            image::DynamicImage::ImageRgba8(rendered.image)
-                .thumbnail(360, 240)
-                .to_rgba8()
-        } else if include_blur && !step.blur_rects.is_empty() {
-            let mut copy = (*raw_img).clone();
-            let (ow, oh) = copy.dimensions();
-            for br in &step.blur_rects {
-                render::apply_privacy_blur(
-                    &mut copy,
-                    (br.x * ow as f32).round() as u32,
-                    (br.y * oh as f32).round() as u32,
-                    (br.w * ow as f32).round() as u32,
-                    (br.h * oh as f32).round() as u32,
-                );
-            }
-            copy
-        } else {
-            (*raw_img).clone()
+        let Some(out_img) = load_and_prepare_step_rgba(engine, &sid, thumb, include_blur) else {
+            return std::ptr::null_mut();
         };
 
         let mut buf = Vec::with_capacity((out_img.width() * out_img.height()) as usize / 2);
@@ -1402,9 +1685,7 @@ pub unsafe extern "C" fn gs_engine_render_cover_jpeg(
 ) -> *mut u8 {
     let res = catch_unwind(AssertUnwindSafe(|| {
         if !out_len.is_null() {
-            unsafe {
-                *out_len = 0;
-            }
+            *out_len = 0;
         }
         let Some(dn) = cstr_to_opt_string(dir_name) else {
             return std::ptr::null_mut();
@@ -1458,7 +1739,10 @@ pub extern "C" fn gs_engine_export_document(
             let Ok(st) = lock_state(engine) else {
                 return err_json("Kan projectstatus niet lezen.");
             };
-            (st.project_with_profile(prof_id.as_deref()), st.project_dir.clone())
+            (
+                st.project_with_profile(prof_id.as_deref()),
+                st.project_dir.clone(),
+            )
         };
 
         let out_path = Path::new(&out);
@@ -1526,10 +1810,17 @@ pub extern "C" fn gs_engine_render_mp4_frames(
             let Ok(st) = lock_state(engine) else {
                 return err_json("Kan projectstatus niet lezen.");
             };
-            (st.project_with_profile(prof_id.as_deref()), st.project_dir.clone())
+            (
+                st.project_with_profile(prof_id.as_deref()),
+                st.project_dir.clone(),
+            )
         };
 
-        let pace = if pace_secs > 0.5 { Some(pace_secs) } else { None };
+        let pace = if pace_secs > 0.5 {
+            Some(pace_secs)
+        } else {
+            None
+        };
 
         let r = mp4::render_mp4_frames(
             &project,
@@ -1548,7 +1839,7 @@ pub extern "C" fn gs_engine_render_mp4_frames(
                 if keep_going {
                     Ok(())
                 } else {
-                    Err("Video-export geannuleerd.".to_string())
+                    Err(ai::CANCELLED_ERR.to_string())
                 }
             },
             |frac, msg| {
@@ -1565,16 +1856,26 @@ pub extern "C" fn gs_engine_render_mp4_frames(
             Err(e) => err_json(e),
         }
     }));
-    res.unwrap_or_else(|_| err_json("Onverwachte fout tijdens video-rendering."))
+    res.unwrap_or_else(|_| err_json("Onverwachte fout tijdens video maken."))
 }
 
 // ---------------------------------------------------------------------------
-// Built-in Local AI (Apple Silicon Metal GPU via Candle!) + Photo Check
+// Built-in Local AI (Apple Silicon Metal GPU via Candle) + Photo Check
 // ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn gs_ai_reset_cancel() {
+    ai::reset_cancel_flag();
+}
 
 #[no_mangle]
 pub extern "C" fn gs_ai_cancel() {
     ai::cancel_active_ai_task();
+}
+
+#[no_mangle]
+pub extern "C" fn gs_ai_is_cancelled() -> bool {
+    local_llm::is_cancelled()
 }
 
 #[no_mangle]
@@ -1585,7 +1886,11 @@ pub extern "C" fn gs_ai_install(
 ) -> *mut c_char {
     let res = catch_unwind(AssertUnwindSafe(|| {
         ai::reset_cancel_flag();
-        let pr = parse_preset(cstr_to_opt_string(preset).as_deref().unwrap_or("Balanced15B"));
+        let pr = parse_preset(
+            cstr_to_opt_string(preset)
+                .as_deref()
+                .unwrap_or("Qwen15B"),
+        );
         let r = ai::install_builtin_ai(pr, |frac, msg| {
             if let Some(cb) = progress_cb {
                 if let Ok(cmsg) = CString::new(msg.replace('\0', "")) {
@@ -1594,7 +1899,7 @@ pub extern "C" fn gs_ai_install(
             }
         });
         match r {
-            Ok(msg) => ok_json(json!({ "message": msg })),
+            Ok(()) => ok_json(json!({ "message": "Schrijfhulp staat klaar op je Mac." })),
             Err(e) => err_json(e),
         }
     }));
@@ -1611,7 +1916,9 @@ pub extern "C" fn gs_engine_ai_polish(
     ctx: *mut c_void,
 ) -> *mut c_char {
     let res = catch_unwind(AssertUnwindSafe(|| {
-        ai::reset_cancel_flag();
+        if local_llm::is_cancelled() {
+            return err_json(ai::CANCELLED_ERR);
+        }
         let single_id = cstr_to_opt_string(single_step_id).filter(|s| !s.trim().is_empty());
         let analyses: Vec<ScreenshotAnalysis> = cstr_to_opt_string(analyses_json)
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -1652,7 +1959,6 @@ pub extern "C" fn gs_engine_ai_polish(
             Err(e) => return err_json(e),
         };
 
-        // Apply polished texts back onto engine's active project cleanly with Undo support
         let mut steps_changed = 0usize;
         if let Ok(mut st) = lock_state(engine) {
             if result.project_id.is_empty() || st.project.id == result.project_id {
@@ -1670,7 +1976,11 @@ pub extern "C" fn gs_engine_ai_polish(
                         changed = true;
                     }
                 }
-                if let Some(intro) = result.introduction.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Some(intro) = result
+                    .introduction
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
                     if st.project.introduction != intro {
                         st.project.introduction = intro.to_string();
                         changed = true;
@@ -1710,6 +2020,7 @@ pub extern "C" fn gs_engine_ai_polish(
                     }
                 }
                 if changed {
+                    st.last_undo_coalesce = None;
                     st.undo_stack.push(prev);
                     if st.undo_stack.len() > MAX_UNDO_HISTORY {
                         st.undo_stack.remove(0);
@@ -1796,13 +2107,19 @@ mod tests {
     fn ffi_metadata_and_i18n_json_are_valid() {
         let ver_ptr = gs_app_version();
         assert!(!ver_ptr.is_null());
-        let ver = unsafe { CStr::from_ptr(ver_ptr) }.to_str().unwrap().to_string();
+        let ver = unsafe { CStr::from_ptr(ver_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
         unsafe { gs_free_string(ver_ptr) };
         assert_eq!(ver, env!("CARGO_PKG_VERSION"));
 
         let dict_ptr = gs_i18n_dictionary_json();
         assert!(!dict_ptr.is_null());
-        let dict_str = unsafe { CStr::from_ptr(dict_ptr) }.to_str().unwrap().to_string();
+        let dict_str = unsafe { CStr::from_ptr(dict_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
         unsafe { gs_free_string(dict_ptr) };
         let parsed: Value = serde_json::from_str(&dict_str).unwrap();
         assert_eq!(parsed["languages"].as_array().unwrap().len(), 20);
@@ -1811,7 +2128,10 @@ mod tests {
 
         let q_c = CString::new("FullHd1080p").unwrap();
         let spec_ptr = gs_mp4_quality_spec_json(q_c.as_ptr());
-        let spec_str = unsafe { CStr::from_ptr(spec_ptr) }.to_str().unwrap().to_string();
+        let spec_str = unsafe { CStr::from_ptr(spec_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
         unsafe { gs_free_string(spec_ptr) };
         let spec: Value = serde_json::from_str(&spec_str).unwrap();
         assert_eq!(spec["width"].as_u64(), Some(1920));

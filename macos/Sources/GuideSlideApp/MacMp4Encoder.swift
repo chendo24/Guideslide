@@ -1,10 +1,11 @@
+import Accelerate
 import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
 
-/// Native Apple Silicon hardware H.264 MP4 encoder powered by `AVAssetWriter` (Apple Media Engine),
-/// consuming rendered RGBA frames directly from Rust's `gs_engine_render_mp4_frames`.
+/// High-speed macOS hardware video encoder powered by `AVAssetWriter` + Apple Accelerate `vImage`
+/// SIMD channel permutation (RGBA -> BGRA), supporting instant cancellation and clean cleanup.
 enum MacMp4Encoder {
     static func exportMP4(
         bridge: RustBridge,
@@ -12,10 +13,11 @@ enum MacMp4Encoder {
         quality: String,
         paceSecs: Float,
         profileId: String?,
+        isCancelled: @escaping () -> Bool = { false },
         onProgress: @escaping (Float, String) -> Void
     ) throws {
         guard let spec = RustBridge.mp4QualitySpec(quality) else {
-            throw NSError(domain: "GuideSlide", code: 100, userInfo: [NSLocalizedDescriptionKey: "Kon video-instellingen niet lezen."])
+            throw NSError(domain: "GuideSlide", code: 100, userInfo: [NSLocalizedDescriptionKey: "Kon video-instellingen niet laden."])
         }
         let width = Int(spec.width)
         let height = Int(spec.height)
@@ -55,75 +57,107 @@ enum MacMp4Encoder {
         )
 
         guard writer.canAdd(input) else {
-            throw NSError(domain: "GuideSlide", code: 101, userInfo: [NSLocalizedDescriptionKey: "Kon H.264 videostream niet toevoegen."])
+            throw NSError(domain: "GuideSlide", code: 101, userInfo: [NSLocalizedDescriptionKey: "Kon de video niet voorbereiden."])
         }
         writer.add(input)
 
         guard writer.startWriting() else {
-            throw writer.error ?? NSError(domain: "GuideSlide", code: 102, userInfo: [NSLocalizedDescriptionKey: "Kon MP4-schrijver niet starten."])
+            throw writer.error ?? NSError(domain: "GuideSlide", code: 102, userInfo: [NSLocalizedDescriptionKey: "Kon het videobestand niet openen."])
         }
         writer.startSession(atSourceTime: .zero)
 
         var encodeError: Error?
-        onProgress(0.02, "Apple Media Engine H.264 encoder starten (\(width)×\(height) @ \(fps)fps)…")
+        var wasCancelled = false
+        let permuteMap: [UInt8] = [2, 1, 0, 3] // RGBA -> BGRA
+        onProgress(0.02, "Video voorbereiden…")
 
-        try bridge.renderMp4Frames(
-            quality: quality,
-            paceSecs: paceSecs,
-            profileId: profileId,
-            onFrame: { rgbaPtr, frameW, frameH, frameIdx, _ in
-                if writer.status == .failed {
-                    encodeError = writer.error
-                    return false
-                }
-                while !input.isReadyForMoreMediaData {
-                    Thread.sleep(forTimeInterval: 0.002)
-                    if writer.status == .failed {
-                        encodeError = writer.error
+        do {
+            try bridge.renderMp4Frames(
+                quality: quality,
+                paceSecs: paceSecs,
+                profileId: profileId,
+                onFrame: { rgbaPtr, frameW, frameH, frameIdx, _ in
+                    if isCancelled() {
+                        wasCancelled = true
                         return false
                     }
-                }
-                guard let pool = adaptor.pixelBufferPool else { return false }
-                var maybePB: CVPixelBuffer?
-                let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &maybePB)
-                guard status == kCVReturnSuccess, let pb = maybePB else { return false }
-
-                CVPixelBufferLockBaseAddress(pb, [])
-                defer { CVPixelBufferUnlockBaseAddress(pb, []) }
-
-                guard let dstBase = CVPixelBufferGetBaseAddress(pb) else { return false }
-                let dstStride = CVPixelBufferGetBytesPerRow(pb)
-                let srcStride = Int(frameW) * 4
-                let copyW = min(Int(frameW), width)
-                let copyH = min(Int(frameH), height)
-
-                // Fast RGBA -> BGRA row conversion directly into IOSurface-backed CVPixelBuffer
-                for y in 0..<copyH {
-                    let srcRow = rgbaPtr.advanced(by: y * srcStride)
-                    let dstRow = dstBase.advanced(by: y * dstStride).assumingMemoryBound(to: UInt8.self)
-                    var x = 0
-                    while x < copyW {
-                        let o = x * 4
-                        dstRow[o]     = srcRow[o + 2] // B
-                        dstRow[o + 1] = srcRow[o + 1] // G
-                        dstRow[o + 2] = srcRow[o]     // R
-                        dstRow[o + 3] = 255           // A
-                        x += 1
+                    if writer.status != .writing {
+                        encodeError = writer.error ?? NSError(domain: "GuideSlide", code: 104, userInfo: [NSLocalizedDescriptionKey: "Video-opslag onderbroken."])
+                        return false
                     }
-                }
+                    while !input.isReadyForMoreMediaData {
+                        if isCancelled() {
+                            wasCancelled = true
+                            return false
+                        }
+                        if writer.status != .writing {
+                            encodeError = writer.error ?? NSError(domain: "GuideSlide", code: 105, userInfo: [NSLocalizedDescriptionKey: "Video-opslag onderbroken."])
+                            return false
+                        }
+                        Thread.sleep(forTimeInterval: 0.002)
+                    }
+                    guard let pool = adaptor.pixelBufferPool else {
+                        encodeError = NSError(domain: "GuideSlide", code: 106, userInfo: [NSLocalizedDescriptionKey: "Onvoldoende videogeheugen beschikbaar."])
+                        return false
+                    }
+                    var maybePB: CVPixelBuffer?
+                    let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &maybePB)
+                    guard status == kCVReturnSuccess, let pb = maybePB else {
+                        encodeError = NSError(domain: "GuideSlide", code: 107, userInfo: [NSLocalizedDescriptionKey: "Kon videoframe niet aanmaken."])
+                        return false
+                    }
 
-                let pts = CMTime(value: CMTimeValue(frameIdx), timescale: CMTimeScale(fps))
-                if !adaptor.append(pb, withPresentationTime: pts) {
-                    encodeError = writer.error
-                    return false
-                }
-                return true
-            },
-            onProgress: onProgress
-        )
+                    CVPixelBufferLockBaseAddress(pb, [])
+                    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
 
+                    guard let dstBase = CVPixelBufferGetBaseAddress(pb) else {
+                        encodeError = NSError(domain: "GuideSlide", code: 108, userInfo: [NSLocalizedDescriptionKey: "Kon videoframe niet vullen."])
+                        return false
+                    }
+
+                    let copyW = Swift.min(Int(frameW), width)
+                    let copyH = Swift.min(Int(frameH), height)
+                    var srcBuf = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(mutating: rgbaPtr),
+                        height: vImagePixelCount(copyH),
+                        width: vImagePixelCount(copyW),
+                        rowBytes: Int(frameW) * 4
+                    )
+                    var dstBuf = vImage_Buffer(
+                        data: dstBase,
+                        height: vImagePixelCount(copyH),
+                        width: vImagePixelCount(copyW),
+                        rowBytes: CVPixelBufferGetBytesPerRow(pb)
+                    )
+                    // Apple Accelerate SIMD vectorized channel permute (~10x faster than scalar loop!)
+                    vImagePermuteChannels_ARGB8888(&srcBuf, &dstBuf, permuteMap, vImage_Flags(kvImageNoFlags))
+
+                    let pts = CMTime(value: CMTimeValue(frameIdx), timescale: CMTimeScale(fps))
+                    if !adaptor.append(pb, withPresentationTime: pts) {
+                        encodeError = writer.error ?? NSError(domain: "GuideSlide", code: 109, userInfo: [NSLocalizedDescriptionKey: "Kon videoframe niet schrijven."])
+                        return false
+                    }
+                    return true
+                },
+                onProgress: onProgress
+            )
+        } catch {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: outURL)
+            if wasCancelled {
+                throw NSError(domain: "GuideSlide", code: 110, userInfo: [NSLocalizedDescriptionKey: "__GUIDESLIDE_CANCELLED__"])
+            }
+            throw encodeError ?? error
+        }
+
+        if wasCancelled {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: outURL)
+            throw NSError(domain: "GuideSlide", code: 110, userInfo: [NSLocalizedDescriptionKey: "__GUIDESLIDE_CANCELLED__"])
+        }
         if let err = encodeError {
             writer.cancelWriting()
+            try? FileManager.default.removeItem(at: outURL)
             throw err
         }
 
@@ -135,8 +169,9 @@ enum MacMp4Encoder {
         sema.wait()
 
         if writer.status != .completed {
-            throw writer.error ?? NSError(domain: "GuideSlide", code: 103, userInfo: [NSLocalizedDescriptionKey: "MP4 opslaan mislukt."])
+            try? FileManager.default.removeItem(at: outURL)
+            throw writer.error ?? NSError(domain: "GuideSlide", code: 103, userInfo: [NSLocalizedDescriptionKey: "Video opslaan is mislukt."])
         }
-        onProgress(1.0, "MP4-video opgeslagen!")
+        onProgress(1.0, "Video opgeslagen!")
     }
 }

@@ -1963,7 +1963,7 @@ function syncUpdatesTab() {
     badgeEl.textContent = `Update v${info.latest_version} beschikbaar`;
     if (textEl) {
       textEl.textContent = info.uses_installer
-        ? `Versie v${info.latest_version} staat klaar. GuideSlide downloadt de update, controleert het SHA-256 controlegetal en start daarna automatisch opnieuw op.`
+        ? `Versie v${info.latest_version} staat klaar. GuideSlide downloadt de update, controleert het bestand op veiligheid en start daarna automatisch opnieuw op.`
         : `Versie v${info.latest_version} staat klaar. GuideSlide werkt je draagbare versie veilig bij en start direct opnieuw op.`;
     }
     if (installBtn) {

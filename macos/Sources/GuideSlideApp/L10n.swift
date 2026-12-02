@@ -16,10 +16,11 @@ private struct GSI18nBundle: Codable {
 
 /// Shared 20-language localization store powered directly by Rust's embedded `i18n_translations.json`
 /// so Windows and macOS stay 100% in sync across all 20 languages (including Arabic RTL).
+/// Static tables are `@ObservationIgnored` so reading `t(...)` only tracks `activeCode`.
 @Observable
 final class L10n {
-    private(set) var languages: [GSLanguageMeta] = []
-    private var dict: [String: [String: String]] = [:]
+    @ObservationIgnored private(set) var languages: [GSLanguageMeta] = []
+    @ObservationIgnored private var dict: [String: [String: String]] = [:]
     var activeCode: String = "nl"
     var detectedSystemCode: String = "en"
 
@@ -44,16 +45,22 @@ final class L10n {
     }
 
     func t(_ key: String, fallback: String? = nil) -> String {
+        let raw: String
         if let v = dict[activeCode]?[key], !v.isEmpty {
-            return v
+            raw = v
+        } else if let v = dict["en"]?[key], !v.isEmpty {
+            raw = v
+        } else if let v = dict["nl"]?[key], !v.isEmpty {
+            raw = v
+        } else {
+            raw = fallback ?? key
         }
-        if let v = dict["en"]?[key], !v.isEmpty {
-            return v
-        }
-        if let v = dict["nl"]?[key], !v.isEmpty {
-            return v
-        }
-        return fallback ?? key
+        // Automatically adapt Windows keyboard/OS labels for macOS while sharing 1 dictionary
+        return raw
+            .replacingOccurrences(of: "Ctrl+V", with: "⌘V")
+            .replacingOccurrences(of: "Ctrl+S", with: "⌘S")
+            .replacingOccurrences(of: "Ctrl+C", with: "⌘C")
+            .replacingOccurrences(of: "Windows", with: "macOS")
     }
 
     static var preferredOSLocale: String {

@@ -23,12 +23,17 @@ struct GuideSlideApp: App {
     @NSApplicationDelegateAdaptor(GuideSlideAppDelegate.self) var appDelegate
     @State private var store = GuideSlideStore()
 
+    private var isEditingTextField: Bool {
+        NSApp.keyWindow?.firstResponder is NSTextView
+    }
+
     var body: some Scene {
-        WindowGroup("GuideSlide") {
+        WindowGroup {
             MainStudioView(store: store)
-                .frame(minWidth: 980, minHeight: 660)
+                .frame(minWidth: 1020, minHeight: 660)
                 .environment(\.layoutDirection, store.l10n.layoutDirection)
                 .preferredColorScheme(store.snapshot.settings.dark_mode ? .dark : .light)
+                .tint(store.appTint)
                 .onAppear {
                     appDelegate.onOpenURLs = { urls in
                         Task { @MainActor in
@@ -42,70 +47,105 @@ struct GuideSlideApp: App {
                     }
                 }
         }
+        .defaultSize(width: 1280, height: 820)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Nieuwe opname") {
+                Button(store.l10n.t("new_recording", fallback: "Nieuwe opname")) {
                     store.startRecording(freshManual: true)
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
 
-                Button("Handleiding importeren (.guideslide)…") {
+                Button(store.l10n.t("import_manual", fallback: "Handleiding importeren…")) {
                     store.pickManualImport()
                 }
                 .keyboardShortcut("o", modifiers: .command)
 
-                Button("Exporteren…") {
+                Button(store.l10n.t("export", fallback: "Exporteren") + "…") {
+                    store.flushPendingTextEdits()
+                    store.lastExportResult = nil
                     store.showExportSheet = true
                 }
                 .keyboardShortcut("e", modifiers: .command)
             }
 
             CommandGroup(replacing: .saveItem) {
-                Button("Opslaan") {
+                Button(store.l10n.t("saved", fallback: "Opslaan")) {
+                    store.flushPendingTextEdits()
                     store.dispatch("save_now", showMessageToast: true)
                 }
                 .keyboardShortcut("s", modifiers: .command)
             }
 
+            // Respect native NSTextView undo/redo when typing inside a text field!
             CommandGroup(replacing: .undoRedo) {
                 Button("Ongedaan maken") {
-                    store.dispatch("undo", refreshImages: true)
+                    if isEditingTextField {
+                        NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+                    } else {
+                        store.flushPendingTextEdits()
+                        store.dispatch("undo", invalidateAllImages: true)
+                    }
                 }
                 .keyboardShortcut("z", modifiers: .command)
-                .disabled(!store.snapshot.can_undo)
 
                 Button("Opnieuw uitvoeren") {
-                    store.dispatch("redo", refreshImages: true)
+                    if isEditingTextField {
+                        NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
+                    } else {
+                        store.flushPendingTextEdits()
+                        store.dispatch("redo", invalidateAllImages: true)
+                    }
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(!store.snapshot.can_redo)
             }
 
-            CommandGroup(after: .pasteboard) {
+            CommandGroup(replacing: .pasteboard) {
+                Button("Knippen") {
+                    NSApp.sendAction(Selector(("cut:")), to: nil, from: nil)
+                }
+                .keyboardShortcut("x", modifiers: .command)
+
+                Button("Kopiëren") {
+                    NSApp.sendAction(Selector(("copy:")), to: nil, from: nil)
+                }
+                .keyboardShortcut("c", modifiers: .command)
+
+                Button("Plakken") {
+                    if isEditingTextField {
+                        NSApp.sendAction(Selector(("paste:")), to: nil, from: nil)
+                    } else if !store.pasteImageFromClipboard() {
+                        NSApp.sendAction(Selector(("paste:")), to: nil, from: nil)
+                    }
+                }
+                .keyboardShortcut("v", modifiers: .command)
+
                 Button("Afbeelding op dia plakken") {
                     _ = store.pasteImageFromClipboard()
                 }
                 .keyboardShortcut("v", modifiers: [.command, .shift])
             }
 
-            CommandGroup(replacing: .appSettings) {
-                Button("Instellingen…") {
-                    store.showSettingsSheet = true
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
-
+            // Safe slide navigation shortcuts that NEVER hijack macOS Option+Arrow word navigation!
             CommandMenu("Navigatie") {
-                Button("Vorige dia") {
+                Button(store.l10n.t("prev", fallback: "Vorige dia")) {
                     store.selectStepRelative(-1)
                 }
-                .keyboardShortcut(.leftArrow, modifiers: .option)
+                .keyboardShortcut("[", modifiers: .command)
 
-                Button("Volgende dia") {
+                Button(store.l10n.t("next", fallback: "Volgende dia")) {
                     store.selectStepRelative(1)
                 }
-                .keyboardShortcut(.rightArrow, modifiers: .option)
+                .keyboardShortcut("]", modifiers: .command)
             }
+        }
+
+        // True native non-modal Apple HIG Settings window (Cmd+, or Sidebar -> Instellingen)
+        Settings {
+            SettingsView(store: store)
+                .environment(\.layoutDirection, store.l10n.layoutDirection)
+                .preferredColorScheme(store.snapshot.settings.dark_mode ? .dark : .light)
+                .tint(store.appTint)
         }
     }
 }

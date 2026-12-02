@@ -729,14 +729,18 @@ fn preferred_inference_device() -> Device {
     Device::Cpu
 }
 
+static BACKEND_LABEL_CACHE: OnceLock<&'static str> = OnceLock::new();
+
 pub fn active_backend_label() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        if Device::new_metal(0).is_ok() {
-            return "Apple Silicon Metal GPU";
+    *BACKEND_LABEL_CACHE.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            if Device::new_metal(0).is_ok() {
+                return "Apple Silicon Metal GPU";
+            }
         }
-    }
-    "CPU (SIMD)"
+        "CPU (SIMD)"
+    })
 }
 
 static LOCAL_LLM: OnceLock<Mutex<Option<LoadedLocalLlm>>> = OnceLock::new();
@@ -826,13 +830,33 @@ pub fn ensure_model_loaded(preset: BuiltInModelPreset, model_path: &Path) -> Res
             return Err(CANCELLED_ERR.to_string());
         }
 
-        // Pre-warm Q4_K_M / Metal kernels once during startup (2 tokens trigger both prefill & decode paths)
-        if let Ok(warm) = Tensor::new(&[tokenizer.im_start_id, tokenizer.eos_id], &device)
+        // Pre-warm Q4_K_M / Metal kernels once during startup (2 tokens + logits).
+        // If Metal runtime forward fails on a specific macOS/chip, transparently reload on CPU!
+        let warm_ok = Tensor::new(&[tokenizer.im_start_id, tokenizer.eos_id], &device)
             .and_then(|t| t.unsqueeze(0))
-        {
-            let _ = model.forward(&warm, 0, false);
+            .and_then(|w| model.forward(&w, 0, true))
+            .is_ok();
+        let (device, mut model) = if !warm_ok && !matches!(device, Device::Cpu) {
+            let file_retry = File::open(model_path)
+                .map_err(|_| "Kon het bestand van de schrijfhulp niet openen.".to_string())?;
+            let mut reader_retry = BufReader::with_capacity(256 * 1024, file_retry);
+            let ct_retry = gguf_file::Content::read(&mut reader_retry).map_err(|_| {
+                "Het bestand van de schrijfhulp lijkt beschadigd. Download het even opnieuw via Instellingen."
+                    .to_string()
+            })?;
+            let mut m = LocalQwen2Weights::from_gguf(&ct_retry, &mut reader_retry, &Device::Cpu)?;
+            if let Ok(warm) = Tensor::new(&[tokenizer.im_start_id, tokenizer.eos_id], &Device::Cpu)
+                .and_then(|t| t.unsqueeze(0))
+            {
+                let _ = m.forward(&warm, 0, false);
+                m.clear_kv_cache();
+            }
+            (Device::Cpu, m)
+        } else {
             model.clear_kv_cache();
-        }
+            (device, model)
+        };
+        model.clear_kv_cache();
 
         *guard = Some(LoadedLocalLlm {
             preset,

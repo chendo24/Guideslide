@@ -358,70 +358,72 @@ impl Step {
             None
         };
 
-        if k_low == "ctrl + c" {
+        let combo_label = if k_low.starts_with("cmd") { "Cmd" } else { "Ctrl" };
+
+        if k_low == "ctrl + c" || k_low == "cmd + c" {
             if let Some(txt) = clip_clean {
                 return (
                     format!("Kopieer '{}'", truncate_str(&txt, 36)),
                     format!(
-                        "Selecteer '{}' en druk op Ctrl + C{} om deze tekst te kopiëren.",
+                        "Selecteer '{}' en druk op {combo_label} + C{} om deze tekst te kopiëren.",
                         txt, app_suffix
                     ),
                 );
             }
             return (
-                "Kopieer de geselecteerde tekst (Ctrl + C)".to_string(),
+                format!("Kopieer de geselecteerde tekst ({combo_label} + C)"),
                 format!(
-                    "Selecteer de gewenste tekst en druk op Ctrl + C{} om deze te kopiëren.",
+                    "Selecteer de gewenste tekst en druk op {combo_label} + C{} om deze te kopiëren.",
                     app_suffix
                 ),
             );
         }
 
-        if k_low == "ctrl + x" {
+        if k_low == "ctrl + x" || k_low == "cmd + x" {
             if let Some(txt) = clip_clean {
                 return (
                     format!("Knip '{}'", truncate_str(&txt, 38)),
                     format!(
-                        "Selecteer '{}' en druk op Ctrl + X{} om deze tekst te knippen.",
+                        "Selecteer '{}' en druk op {combo_label} + X{} om deze tekst te knippen.",
                         txt, app_suffix
                     ),
                 );
             }
             return (
-                "Knip de geselecteerde tekst (Ctrl + X)".to_string(),
+                format!("Knip de geselecteerde tekst ({combo_label} + X)"),
                 format!(
-                    "Selecteer de gewenste tekst en druk op Ctrl + X{} om deze te knippen.",
+                    "Selecteer de gewenste tekst en druk op {combo_label} + X{} om deze te knippen.",
                     app_suffix
                 ),
             );
         }
 
-        if k_low == "ctrl + v" {
+        if k_low == "ctrl + v" || k_low == "cmd + v" {
             return match (clip_clean, field_clean) {
                 (Some(txt), Some(fld)) => (
                     format!("Plak '{}' in '{}'", truncate_str(&txt, 26), truncate_str(&fld, 22)),
                     format!(
-                        "Plak '{}' in het veld '{}' met Ctrl + V{}.",
+                        "Plak '{}' in het veld '{}' met {combo_label} + V{}.",
                         txt, fld, app_suffix
                     ),
                 ),
                 (Some(txt), None) => (
                     format!("Plak '{}'", truncate_str(&txt, 38)),
                     format!(
-                        "Plak de gekopieerde tekst '{}' met Ctrl + V{}.",
+                        "Plak de gekopieerde tekst '{}' met {combo_label} + V{}.",
                         txt, app_suffix
                     ),
                 ),
                 (None, Some(fld)) => (
                     format!("Plak in '{}'", truncate_str(&fld, 34)),
                     format!(
-                        "Plak de gekopieerde gegevens in het veld '{}' met Ctrl + V{}.",
+                        "Plak de gekopieerde gegevens in het veld '{}' met {combo_label} + V{}.",
                         fld, app_suffix
                     ),
                 ),
                 (None, None) => (
-                    "Plak de gekopieerde tekst (Ctrl + V)".to_string(),
-                    format!("Plak de gekopieerde tekst met Ctrl + V{}.", app_suffix),
+                    format!("Plak de gekopieerde tekst ({combo_label} + V)"),
+                    format!("Plak de gekopieerde tekst met {combo_label} + V{}.", app_suffix),
                 ),
             };
         }

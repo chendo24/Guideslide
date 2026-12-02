@@ -17,33 +17,67 @@ struct MacRecordedStepEvent {
     let elementName: String
     let controlType: String
     let elementRect: GSNormRect?
+    let windowRect: GSNormRect?
     let typedText: String?
     let clipboardText: String?
     let isPassword: Bool
 }
 
-/// Native macOS step recorder using:
-/// - `ScreenCaptureKit` (`SCScreenshotManager` macOS 14+) for zero-latency Retina screenshots
-/// - `CGEventTap` for global clicks, double-clicks, typing & Cmd+C/X/V shortcuts
-/// - `AXUIElement` Accessibility API for clicked button/field titles, bounding rects & password detection
+/// Thread-safe, non-blocking macOS step recorder:
+/// - `handleCGEvent` NEVER blocks the Main Thread (zero `DispatchSemaphore` on Main RunLoop!)
+/// - All clicks, double-clicks, typing flushes, shortcuts, and manual shots execute strictly FIFO
+///   on a single serial `workQueue` so upgrades are guaranteed ordered after Click 1.
+/// - Filters macOS system permission/auth prompts (`universalAccessAuthWarn`, `SecurityAgent`, etc.)
+///   from BOTH events AND screenshots.
+/// - Captures `windowRect` for native `ActiveWindow` (`Venster`) cropping + exact per-display Retina scaling.
 final class MacRecorderService {
     var onNewStep: ((MacRecordedStepEvent) -> Void)?
     var onUpgradeDoubleClick: (() -> Void)?
-    var onUpgradeTypedText: ((String, Bool, Data?) -> Void)?
+    var onUpgradeTypedText: ((String, Bool, String, Data?) -> Void)?
     var captureShortcuts: Bool = true
     var isPaused: Bool = false
 
     private(set) var isRecording: Bool = false
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var recordingArmedAt: TimeInterval = 0
 
+    // All mutable typing & click-tracking state is confined strictly to `workQueue`!
+    private let workQueue = DispatchQueue(label: "nl.guideslide.recorder.serial", qos: .userInitiated)
     private var typingBuffer: String = ""
     private var typingIsPassword: Bool = false
+    private var typingAppName: String = ""
     private var typingTimer: DispatchSourceTimer?
     private var lastClickTime: TimeInterval = 0
     private var lastClickPoint: CGPoint = .zero
     private let ownPID = ProcessInfo.processInfo.processIdentifier
-    private let workQueue = DispatchQueue(label: "nl.guideslide.recorder", qos: .userInitiated)
+
+    private static let ignoredBundleIDs: Set<String> = [
+        "com.apple.universalaccessAuthWarn",
+        "com.apple.UserNotificationCenter",
+        "com.apple.SecurityAgent",
+        "com.apple.coreservices.uiagent",
+        "com.apple.LocalAuthentication.UIAgent",
+        "com.apple.OSDUIHelper",
+        "com.apple.screencaptureui",
+        "com.apple.ScreenCaptureKit.ui",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui"
+    ]
+
+    private static let ignoredProcessNames: Set<String> = [
+        "universalAccessAuthWarn",
+        "SecurityAgent",
+        "UserNotificationCenter",
+        "CoreServicesUIAgent",
+        "LocalAuthenticationUIAgent",
+        "OSDUIHelper",
+        "screencaptureui"
+    ]
+
+    deinit {
+        stop()
+    }
 
     // MARK: - Permissions
 
@@ -57,11 +91,6 @@ final class MacRecorderService {
 
     static func hasAccessibilityPermission() -> Bool {
         AXIsProcessTrusted()
-    }
-
-    static func requestAccessibilityPermission() {
-        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(opts)
     }
 
     // MARK: - Start / Stop
@@ -82,7 +111,7 @@ final class MacRecorderService {
             callback: { _, type, event, refcon in
                 guard let refcon else { return Unmanaged.passUnretained(event) }
                 let recorder = Unmanaged<MacRecorderService>.fromOpaque(refcon).takeUnretainedValue()
-                recorder.handleCGEvent(type: type, event: event)
+                recorder.handleCGEventOnMain(type: type, event: event)
                 return Unmanaged.passUnretained(event)
             },
             userInfo: userInfo
@@ -98,13 +127,20 @@ final class MacRecorderService {
         self.runLoopSource = source
         self.isRecording = true
         self.isPaused = false
-        self.typingBuffer = ""
+        // 350ms arming grace period so clicking "Start opname" / window hide never leaks into Dia 1!
+        self.recordingArmedAt = Date().timeIntervalSince1970 + 0.35
+
+        workQueue.async { [weak self] in
+            self?.typingBuffer = ""
+            self?.typingIsPassword = false
+            self?.typingAppName = ""
+            self?.lastClickTime = 0
+        }
         return true
     }
 
     func stop() {
         guard isRecording else { return }
-        flushTypingBufferSync()
         isRecording = false
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -114,22 +150,35 @@ final class MacRecorderService {
         }
         eventTap = nil
         runLoopSource = nil
+
+        // Flush any remaining typing cleanly on `workQueue` without ever blocking Main Thread!
+        workQueue.async { [weak self] in
+            self?.flushTypingBufferOnWorkQueue()
+        }
     }
 
     func captureManualShot() {
         guard isRecording else { return }
-        flushTypingBufferSync()
         let mouseLoc = NSEvent.mouseLocation
         let screenH = NSScreen.screens.first?.frame.height ?? 1080
         let cgPt = CGPoint(x: mouseLoc.x, y: screenH - mouseLoc.y)
         workQueue.async { [weak self] in
-            self?.captureAndEmit(kind: "ManualNote", cgPoint: cgPt, typedText: nil, clipboardText: nil, isPassword: false, includeClickPos: false)
+            guard let self else { return }
+            self.flushTypingBufferOnWorkQueue()
+            self.captureAndEmitOnWorkQueue(
+                kind: "ManualNote",
+                cgPoint: cgPt,
+                typedText: nil,
+                clipboardText: nil,
+                isPassword: false,
+                includeClickPos: false
+            )
         }
     }
 
-    // MARK: - Event Handling
+    // MARK: - Main-Thread Non-Blocking Event Ingestion
 
-    private func handleCGEvent(type: CGEventType, event: CGEvent) {
+    private func handleCGEventOnMain(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap, isRecording {
                 CGEvent.tapEnable(tap: tap, enable: true)
@@ -137,57 +186,44 @@ final class MacRecorderService {
             return
         }
         guard isRecording && !isPaused else { return }
+        let now = Date().timeIntervalSince1970
+        guard now >= recordingArmedAt else { return }
 
         if type == .leftMouseDown || type == .rightMouseDown {
             let pt = event.location
-            // Ignore clicks on GuideSlide's own windows (including the floating recording bar!)
-            if isPointInsideOwnApp(pt) {
-                return
-            }
-
-            flushTypingBufferSync()
-
-            let now = Date().timeIntervalSince1970
+            if isPointInsideOwnApp(pt) { return }
             let clickState = event.getIntegerValueField(.mouseEventClickState)
-            let dist = hypot(pt.x - lastClickPoint.x, pt.y - lastClickPoint.y)
-
-            if type == .leftMouseDown && (clickState >= 2 || (now - lastClickTime < 0.42 && dist < 8)) {
-                lastClickTime = 0
-                DispatchQueue.main.async { [weak self] in
-                    self?.onUpgradeDoubleClick?()
-                }
-                return
-            }
-
-            lastClickTime = now
-            lastClickPoint = pt
-            let kind = (type == .rightMouseDown) ? "RightClick" : "LeftClick"
+            let isRight = (type == .rightMouseDown)
 
             workQueue.async { [weak self] in
-                self?.captureAndEmit(kind: kind, cgPoint: pt, typedText: nil, clipboardText: nil, isPassword: false, includeClickPos: true)
+                self?.processClickOnWorkQueue(point: pt, isRight: isRight, clickState: clickState, timestamp: now)
             }
         } else if type == .keyDown {
-            if isFrontmostAppOwn() { return }
+            if isFrontmostAppOwnOrIgnored() { return }
             let flags = event.flags
             let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
-            // Shortcuts: Cmd + C / X / V / S / Z / A / etc.
-            if flags.contains(.maskCommand) && captureShortcuts {
-                if let combo = shortcutName(keyCode: keyCode, flags: flags) {
-                    flushTypingBufferSync()
-                    let clipText: String? = (combo == "Cmd + C" || combo == "Cmd + X" || combo == "Cmd + V")
-                        ? NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        : nil
+            // Always intercept Cmd / Ctrl combos BEFORE printable text (so disabled shortcuts never append letters!)
+            if flags.contains(.maskCommand) || flags.contains(.maskControl) {
+                if flags.contains(.maskCommand) && captureShortcuts,
+                   let combo = shortcutName(keyCode: keyCode, flags: flags) {
                     let pt = event.location
-                    workQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                        let finalClip = (combo == "Cmd + C" || combo == "Cmd + X")
-                            ? NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                            : clipText
-                        self?.captureAndEmit(
+                    let preClip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    workQueue.asyncAfter(deadline: .now() + 0.09) { [weak self] in
+                        guard let self else { return }
+                        self.flushTypingBufferOnWorkQueue()
+                        var finalClip = preClip
+                        if combo == "Cmd + C" || combo == "Cmd + X" {
+                            let postClip = DispatchQueue.main.sync {
+                                NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                            if let p = postClip, !p.isEmpty { finalClip = p }
+                        }
+                        self.captureAndEmitOnWorkQueue(
                             kind: "Shortcut",
                             cgPoint: pt,
                             typedText: combo,
-                            clipboardText: finalClip,
+                            clipboardText: (combo == "Cmd + C" || combo == "Cmd + X" || combo == "Cmd + V") ? finalClip : nil,
                             isPassword: false,
                             includeClickPos: false
                         )
@@ -196,66 +232,111 @@ final class MacRecorderService {
                 return
             }
 
-            // Enter / Tab flushes current typing buffer
-            if keyCode == 36 || keyCode == 76 || keyCode == 48 {
-                flushTypingBufferSync()
+            // Enter / Return / Tab / Escape -> flush current typing buffer cleanly
+            if keyCode == 36 || keyCode == 76 || keyCode == 48 || keyCode == 53 {
+                workQueue.async { [weak self] in
+                    self?.flushTypingBufferOnWorkQueue()
+                }
                 return
             }
-            // Backspace removes last character
+            // Backspace
             if keyCode == 51 {
-                if !typingBuffer.isEmpty { typingBuffer.removeLast() }
-                scheduleTypingFlush()
+                workQueue.async { [weak self] in
+                    guard let self else { return }
+                    if !self.typingBuffer.isEmpty { self.typingBuffer.removeLast() }
+                    self.scheduleTypingFlushOnWorkQueue()
+                }
                 return
             }
-            // Regular printable text
+            // Forward Delete
+            if keyCode == 117 { return }
+
+            // Printable Unicode text only (strictly filter DEL 0x7F & macOS PUA arrow/F-keys 0xE000...0xF8FF!)
             var length: Int = 0
             var chars = [UniChar](repeating: 0, count: 8)
             event.keyboardGetUnicodeString(maxStringLength: 8, actualStringLength: &length, unicodeString: &chars)
             if length > 0 {
-                let s = String(utf16CodeUnits: chars, count: length)
-                let printable = s.filter { !$0.isNewline && $0 != "\t" && $0.asciiValue.map({ $0 >= 32 }) ?? true }
+                let raw = String(utf16CodeUnits: chars, count: length)
+                let cleanScalars = raw.unicodeScalars.filter { s in
+                    let v = s.value
+                    return v >= 0x20 && v != 0x7F && !(v >= 0xE000 && v <= 0xF8FF)
+                }
+                let printable = String(String.UnicodeScalarView(cleanScalars))
                 if !printable.isEmpty {
-                    if typingBuffer.isEmpty {
-                        typingIsPassword = isFocusedElementSecureField()
+                    let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+                    workQueue.async { [weak self] in
+                        guard let self else { return }
+                        if self.typingBuffer.isEmpty {
+                            self.typingIsPassword = self.isFocusedElementSecureField()
+                            self.typingAppName = frontApp
+                        }
+                        self.typingBuffer.append(printable)
+                        self.scheduleTypingFlushOnWorkQueue()
                     }
-                    typingBuffer.append(printable)
-                    scheduleTypingFlush()
                 }
             }
         }
     }
 
-    private func scheduleTypingFlush() {
+    // MARK: - Serial Work-Queue Processing (Strict FIFO Ordering)
+
+    private func processClickOnWorkQueue(point pt: CGPoint, isRight: Bool, clickState: Int64, timestamp now: TimeInterval) {
+        flushTypingBufferOnWorkQueue()
+
+        let dist = hypot(pt.x - lastClickPoint.x, pt.y - lastClickPoint.y)
+        if !isRight && (clickState >= 2 || (now - lastClickTime < 0.42 && dist < 8)) {
+            lastClickTime = 0
+            DispatchQueue.main.async { [weak self] in
+                self?.onUpgradeDoubleClick?()
+            }
+            return
+        }
+
+        lastClickTime = now
+        lastClickPoint = pt
+        let kind = isRight ? "RightClick" : "LeftClick"
+        captureAndEmitOnWorkQueue(
+            kind: kind,
+            cgPoint: pt,
+            typedText: nil,
+            clipboardText: nil,
+            isPassword: false,
+            includeClickPos: true
+        )
+    }
+
+    private func scheduleTypingFlushOnWorkQueue() {
         typingTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: workQueue)
         timer.schedule(deadline: .now() + 1.35)
         timer.setEventHandler { [weak self] in
-            self?.flushTypingBufferSync()
+            self?.flushTypingBufferOnWorkQueue()
         }
         typingTimer = timer
         timer.resume()
     }
 
-    private func flushTypingBufferSync() {
+    private func flushTypingBufferOnWorkQueue() {
         typingTimer?.cancel()
         typingTimer = nil
         let text = typingBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
         let isPwd = typingIsPassword
+        let appName = typingAppName
         typingBuffer = ""
         typingIsPassword = false
+        typingAppName = ""
         guard !text.isEmpty else { return }
 
-        // Capture refreshed screenshot showing the typed text
         let pt = lastClickPoint
-        let (png, _, _, _) = captureScreenSync(near: pt)
+        let (png, _, _, _) = captureScreenOnWorkQueue(near: pt)
         DispatchQueue.main.async { [weak self] in
-            self?.onUpgradeTypedText?(text, isPwd, png)
+            self?.onUpgradeTypedText?(text, isPwd, appName, png)
         }
     }
 
-    // MARK: - ScreenCaptureKit & Accessibility
+    // MARK: - ScreenCaptureKit & Accessibility (Serial Background Execution)
 
-    private func captureAndEmit(
+    private func captureAndEmitOnWorkQueue(
         kind: String,
         cgPoint: CGPoint,
         typedText: String?,
@@ -264,7 +345,15 @@ final class MacRecorderService {
         includeClickPos: Bool
     ) {
         let ax = inspectAccessibilityElement(at: cgPoint)
-        let (pngData, imgW, imgH, displayFrame) = captureScreenSync(near: cgPoint)
+        // Drop clicks on GuideSlide itself or macOS privacy/auth system dialogs!
+        if ax.pid == ownPID
+            || Self.ignoredBundleIDs.contains(ax.bundleIdentifier)
+            || Self.ignoredProcessNames.contains(ax.processName)
+            || Self.ignoredProcessNames.contains(ax.appName) {
+            return
+        }
+
+        let (pngData, imgW, imgH, displayFrame) = captureScreenOnWorkQueue(near: cgPoint)
 
         let normClick: (Float, Float)?
         if includeClickPos && displayFrame.width > 0 && displayFrame.height > 0 {
@@ -286,6 +375,15 @@ final class MacRecorderService {
             }
         }
 
+        var normWinRect: GSNormRect?
+        if let rawWin = ax.windowFrame, displayFrame.width > 0 && displayFrame.height > 0 {
+            let wx = Float((rawWin.minX - displayFrame.minX) / displayFrame.width).clamped(to: 0...1)
+            let wy = Float((rawWin.minY - displayFrame.minY) / displayFrame.height).clamped(to: 0...1)
+            let ww = Float(rawWin.width / displayFrame.width).clamped(to: 0.08...1)
+            let wh = Float(rawWin.height / displayFrame.height).clamped(to: 0.08...1)
+            normWinRect = GSNormRect(x: wx, y: wy, w: Swift.min(ww, 1.0 - wx), h: Swift.min(wh, 1.0 - wy))
+        }
+
         let evt = MacRecordedStepEvent(
             kind: kind,
             imagePNG: pngData,
@@ -297,6 +395,7 @@ final class MacRecorderService {
             elementName: ax.elementName,
             controlType: ax.controlType,
             elementRect: normRect,
+            windowRect: normWinRect,
             typedText: typedText,
             clipboardText: clipboardText,
             isPassword: isPassword || ax.isPassword
@@ -307,44 +406,88 @@ final class MacRecorderService {
         }
     }
 
-    private func captureScreenSync(near cgPoint: CGPoint) -> (Data?, Int, Int, CGRect) {
-        let sema = DispatchSemaphore(value: 0)
-        var outData: Data?
-        var outW = 0
-        var outH = 0
-        var outFrame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    private final class CaptureResultBox: @unchecked Sendable {
+        let lock = NSLock()
+        var data: Data?
+        var width: Int = 0
+        var height: Int = 0
+        var frame: CGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    }
 
-        Task {
+    private func captureScreenOnWorkQueue(near cgPoint: CGPoint) -> (Data?, Int, Int, CGRect) {
+        let sema = DispatchSemaphore(value: 0)
+        let box = CaptureResultBox()
+        let pid = self.ownPID
+
+        Task.detached(priority: .userInitiated) {
             defer { sema.signal() }
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                let chosenDisplay = content.displays.first(where: { $0.frame.contains(cgPoint) }) ?? content.displays.first
-                guard let display = chosenDisplay else { return }
-                outFrame = display.frame
+                guard !content.displays.isEmpty else { return }
 
-                let ownWindows = content.windows.filter { $0.owningApplication?.processID == self.ownPID }
-                let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
+                // Exact contains check + nearest-display fallback (fixes right/bottom edge clicks on multi-monitor!)
+                let display = content.displays.first(where: { $0.frame.contains(cgPoint) })
+                    ?? content.displays.min(by: { d1, d2 in
+                        let c1 = CGPoint(x: d1.frame.midX, y: d1.frame.midY)
+                        let c2 = CGPoint(x: d2.frame.midX, y: d2.frame.midY)
+                        return hypot(c1.x - cgPoint.x, c1.y - cgPoint.y) < hypot(c2.x - cgPoint.x, c2.y - cgPoint.y)
+                    })
+                    ?? content.displays[0]
+
+                // Exclude GuideSlide's own windows AND macOS system auth dialogs!
+                let excluded = content.windows.filter { w in
+                    if w.owningApplication?.processID == pid { return true }
+                    if let bid = w.owningApplication?.bundleIdentifier, Self.ignoredBundleIDs.contains(bid) { return true }
+                    return false
+                }
+                let filter = SCContentFilter(display: display, excludingWindows: excluded)
+
+                // Exact backingScaleFactor for this physical display (no blurry upscaling on 1x external monitors!)
+                let scaleFactor = Self.backingScaleFactor(for: display.displayID)
+                let pixelW = Int((Double(display.width) * scaleFactor).rounded())
+                let pixelH = Int((Double(display.height) * scaleFactor).rounded())
+                let maxDim = 2560.0
+                let downscale = Swift.min(1.0, maxDim / Double(Swift.max(1, pixelW)))
 
                 let cfg = SCStreamConfiguration()
-                let scale = display.width <= 1920 ? 2 : 1
-                cfg.width = min(display.width * scale, 2560)
-                cfg.height = Int(Double(cfg.width) * (Double(display.height) / Double(max(1, display.width))))
+                cfg.width = Swift.max(1, Int((Double(pixelW) * downscale).rounded()))
+                cfg.height = Swift.max(1, Int((Double(pixelH) * downscale).rounded()))
+                cfg.scalesToFit = true
                 cfg.showsCursor = false
                 cfg.capturesAudio = false
 
                 let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-                outW = cgImg.width
-                outH = cgImg.height
-                outData = encodeCGImagePNG(cgImg)
+                let png = Self.encodeCGImagePNG(cgImg)
+
+                box.lock.lock()
+                box.data = png
+                box.width = cgImg.width
+                box.height = cgImg.height
+                box.frame = display.frame
+                box.lock.unlock()
             } catch {
-                outData = nil
+                // Keep defaults cleanly
             }
         }
+
         _ = sema.wait(timeout: .now() + 2.5)
-        return (outData, outW, outH, outFrame)
+        box.lock.lock()
+        let out = (box.data, box.width, box.height, box.frame)
+        box.lock.unlock()
+        return out
     }
 
-    private func encodeCGImagePNG(_ image: CGImage) -> Data? {
+    private static func backingScaleFactor(for displayID: CGDirectDisplayID) -> Double {
+        for screen in NSScreen.screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               CGDirectDisplayID(num.uint32Value) == displayID {
+                return Double(screen.backingScaleFactor)
+            }
+        }
+        return 2.0
+    }
+
+    private static func encodeCGImagePNG(_ image: CGImage) -> Data? {
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
             return nil
@@ -354,19 +497,29 @@ final class MacRecorderService {
         return data as Data
     }
 
+    // MARK: - Accessibility Inspection
+
     private struct AXInfo {
+        var pid: pid_t = 0
+        var bundleIdentifier: String = ""
+        var processName: String = ""
         var appName: String = ""
         var windowTitle: String = ""
         var elementName: String = ""
         var controlType: String = ""
         var frame: CGRect?
+        var windowFrame: CGRect?
         var isPassword: Bool = false
     }
 
     private func inspectAccessibilityElement(at pt: CGPoint) -> AXInfo {
         var info = AXInfo()
-        let front = NSWorkspace.shared.frontmostApplication
-        info.appName = front?.localizedName ?? ""
+        if let front = NSWorkspace.shared.frontmostApplication {
+            info.pid = front.processIdentifier
+            info.bundleIdentifier = front.bundleIdentifier ?? ""
+            info.appName = front.localizedName ?? ""
+            info.processName = front.executableURL?.lastPathComponent ?? info.appName
+        }
 
         let sysWide = AXUIElementCreateSystemWide()
         var elRef: AXUIElement?
@@ -374,10 +527,13 @@ final class MacRecorderService {
         guard err == .success, let el = elRef else { return info }
 
         var pid: pid_t = 0
-        if AXUIElementGetPid(el, &pid) == .success,
-           let app = NSRunningApplication(processIdentifier: pid),
-           let name = app.localizedName {
-            info.appName = name
+        if AXUIElementGetPid(el, &pid) == .success {
+            info.pid = pid
+            if let app = NSRunningApplication(processIdentifier: pid) {
+                info.bundleIdentifier = app.bundleIdentifier ?? ""
+                info.appName = app.localizedName ?? ""
+                info.processName = app.executableURL?.lastPathComponent ?? info.appName
+            }
         }
 
         let role = axString(el, kAXRoleAttribute) ?? ""
@@ -393,18 +549,23 @@ final class MacRecorderService {
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty && $0.count <= 80 }) ?? ""
 
-        // Bounding rect
-        if let pos = axPoint(el, kAXPositionAttribute), let sz = axSize(el, kAXSizeAttribute), sz.width > 4, sz.height > 4 {
+        if let pos = axPoint(el, kAXPositionAttribute),
+           let sz = axSize(el, kAXSizeAttribute),
+           sz.width > 4, sz.height > 4 {
             info.frame = CGRect(origin: pos, size: sz)
         }
 
-        // Window title
         var winRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &winRef) == .success,
            let wRef = winRef,
            CFGetTypeID(wRef) == AXUIElementGetTypeID() {
             let winEl = wRef as! AXUIElement
             info.windowTitle = axString(winEl, kAXTitleAttribute) ?? ""
+            if let wPos = axPoint(winEl, kAXPositionAttribute),
+               let wSz = axSize(winEl, kAXSizeAttribute),
+               wSz.width > 80, wSz.height > 60 {
+                info.windowFrame = CGRect(origin: wPos, size: wSz)
+            }
         }
 
         return info
@@ -462,14 +623,17 @@ final class MacRecorderService {
         }
     }
 
-    private func isFrontmostAppOwn() -> Bool {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID
+    private func isFrontmostAppOwnOrIgnored() -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        if front.processIdentifier == ownPID { return true }
+        if let bid = front.bundleIdentifier, Self.ignoredBundleIDs.contains(bid) { return true }
+        return false
     }
 
     private func isPointInsideOwnApp(_ cgPt: CGPoint) -> Bool {
         let primaryH = NSScreen.screens.first?.frame.height ?? 1080
         let nsPt = NSPoint(x: cgPt.x, y: primaryH - cgPt.y)
-        for win in NSApp.windows where win.isVisible {
+        for win in NSApp.windows where win.isVisible && !win.isMiniaturized {
             if win.frame.contains(nsPt) {
                 return true
             }

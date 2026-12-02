@@ -44,8 +44,23 @@ GsEngine *gs_engine_create(const char *os_locale);
 void gs_engine_destroy(GsEngine *engine);
 char *gs_engine_snapshot_json(GsEngine *engine);
 char *gs_engine_dispatch_json(GsEngine *engine, const char *cmd_json);
+char *gs_engine_replace_step_image_raw(
+    GsEngine *engine,
+    const char *step_id,
+    const uint8_t *bytes_ptr,
+    size_t bytes_len
+);
 
-// High-speed native image rendering (PNG / JPEG byte buffers)
+// High-speed native image rendering (raw RGBA8888 zero-PNG-roundtrip + PNG/JPEG)
+uint8_t *gs_engine_render_step_rgba(
+    GsEngine *engine,
+    const char *step_id,
+    bool thumb,
+    bool include_blur,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    size_t *out_len
+);
 uint8_t *gs_engine_render_step_png(
     GsEngine *engine,
     const char *step_id,
@@ -79,8 +94,10 @@ char *gs_engine_render_mp4_frames(
     void *ctx
 );
 
-// Built-in local AI (Apple Silicon Metal GPU via Candle) & offline photo check
+// Built-in local AI & offline photo check
+void gs_ai_reset_cancel(void);
 void gs_ai_cancel(void);
+bool gs_ai_is_cancelled(void);
 char *gs_ai_install(
     const char *preset,
     GsProgressCallback progress_cb,
