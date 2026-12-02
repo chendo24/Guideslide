@@ -41,6 +41,7 @@ pub struct RecorderConfig {
     pub project_dir: PathBuf,
     pub default_crop_mode: CropMode,
     pub capture_shortcuts: bool,
+    pub capture_typing: bool,
 }
 
 #[derive(Debug)]
@@ -94,11 +95,13 @@ impl RecorderSession {
         let worker_tx_err = event_tx.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
-        // Thread 1: Windows Low-Level Mouse & Keyboard Hook Pump
+        let capture_typing = config.capture_typing;
+
+        // Thread 1: Windows Low-Level Mouse Hook (plus optional Keyboard Hook only when user opted in!)
         let hook_join = thread::Builder::new()
             .name("guideslide-hooks".to_string())
             .spawn(move || {
-                run_windows_hook_loop(tid_clone, ready_tx, worker_tx_err);
+                run_windows_hook_loop(tid_clone, ready_tx, worker_tx_err, capture_typing);
             })
             .map_err(|e| format!("Kon hook-thread niet starten: {e}"))?;
 
@@ -876,6 +879,7 @@ fn run_windows_hook_loop(
     tid_out: Arc<AtomicU32>,
     ready_tx: mpsc::SyncSender<()>,
     event_tx: mpsc::Sender<RecorderEvent>,
+    capture_typing: bool,
 ) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -895,7 +899,17 @@ fn run_windows_hook_loop(
 
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0);
-        let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0);
+        // Only register WH_KEYBOARD_LL when the user explicitly consented to typing/shortcut recognition!
+        let kb_hook = if capture_typing {
+            Some(SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(low_level_keyboard_proc),
+                hmod,
+                0,
+            ))
+        } else {
+            None
+        };
         let _ = ready_tx.try_send(());
 
         if mouse_hook.is_err() {
@@ -909,7 +923,7 @@ fn run_windows_hook_loop(
         if let Ok(h) = mouse_hook {
             let _ = UnhookWindowsHookEx(h);
         }
-        if let Ok(h) = kb_hook {
+        if let Some(Ok(h)) = kb_hook {
             let _ = UnhookWindowsHookEx(h);
         }
     }

@@ -659,6 +659,12 @@ pub struct AppSettings {
     pub default_crop_mode: CropMode,
     #[serde(default = "default_capture_shortcuts")]
     pub capture_shortcuts: bool,
+    /// Explicit user permission for screen/click recording (required before installing Windows hooks).
+    #[serde(default)]
+    pub recording_consent_given: bool,
+    /// Optional keyboard/typing recognition during recording (when false, zero keyboard hook is registered).
+    #[serde(default = "default_capture_typing")]
+    pub capture_typing: bool,
     pub dark_mode: bool,
     #[serde(default)]
     pub ui_theme_v3: bool,
@@ -674,6 +680,10 @@ pub struct AppSettings {
 }
 
 fn default_capture_shortcuts() -> bool {
+    true
+}
+
+fn default_capture_typing() -> bool {
     true
 }
 
@@ -700,6 +710,8 @@ impl Default for AppSettings {
             ai: AiConfig::default(),
             default_crop_mode: CropMode::SmartZoom,
             capture_shortcuts: true,
+            recording_consent_given: false,
+            capture_typing: true,
             dark_mode: false,
             ui_theme_v3: true,
             mp4_quality: Mp4Quality::FullHd1080p,

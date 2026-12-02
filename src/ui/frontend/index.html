@@ -107,20 +107,20 @@
           <span id="railUpdateLabel" data-i18n="update_avail_short">Update beschikbaar</span>
         </button>
 
-        <button type="button" class="rail-util-btn" id="btnOpenSettings">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          <span data-i18n="settings">Instellingen</span>
-        </button>
+        <div class="rail-util-row">
+          <button type="button" class="rail-util-btn" id="btnOpenSettings">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span data-i18n="settings">Instellingen</span>
+          </button>
 
-        <div class="theme-seg" role="group" aria-label="Thema">
-          <button type="button" class="theme-seg-btn active" id="btnThemeLight" title="Lichte modus">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-            <span data-i18n="light">Licht</span>
-          </button>
-          <button type="button" class="theme-seg-btn" id="btnThemeDark" title="Donkere modus">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
-            <span data-i18n="dark">Donker</span>
-          </button>
+          <div class="theme-seg theme-seg-icons" role="group" aria-label="Thema">
+            <button type="button" class="theme-seg-btn active" id="btnThemeLight" title="Lichte weergave" aria-label="Lichte weergave">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            </button>
+            <button type="button" class="theme-seg-btn" id="btnThemeDark" title="Donkere weergave" aria-label="Donkere weergave">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+            </button>
+          </div>
         </div>
       </div>
     </aside>
@@ -856,8 +856,18 @@
           </div>
 
           <label class="toggle-row">
+            <input type="checkbox" id="setCaptureTyping">
+            <span>Typen tijdens opname ook als dia herkennen (zet uit voor alleen klik-opnames)</span>
+          </label>
+
+          <label class="toggle-row">
             <input type="checkbox" id="setCaptureShortcuts">
             <span data-i18n="capture_shortcuts">Sneltoetsen (zoals Ctrl+S en Ctrl+C) ook als dia opnemen</span>
+          </label>
+
+          <label class="toggle-row">
+            <input type="checkbox" id="setRecordingConsent">
+            <span>Toestemming gegeven voor scherm- en klikopname (zet uit om opnieuw te vragen)</span>
           </label>
 
           <div class="privacy-note-pill">
@@ -871,7 +881,7 @@
           <div class="update-card">
             <div class="update-card-head">
               <div>
-                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.6.1</strong>
+                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.6.2</strong>
                 <span class="update-mode-sub" id="updateInstallMode">Geïnstalleerde app</span>
               </div>
               <span class="ai-pill-status" id="updateStatusBadge">Nog niet gecontroleerd</span>
@@ -934,6 +944,52 @@
           <button type="button" class="btn btn-quiet" id="btnCancelSettings" data-i18n="cancel">Annuleren</button>
           <button type="button" class="btn btn-ink-pill" id="btnSaveSettings" data-i18n="save_close">Opslaan &amp; Sluiten</button>
         </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- WINDOWS EXPLICIT RECORDING CONSENT DIALOG (1:1 parity with macOS PermissionsSheetView) -->
+  <dialog id="consentDialog" closedby="any" aria-labelledby="consentTitle">
+    <div class="modal-shell modal-md">
+      <div class="modal-head">
+        <div class="consent-head-title">
+          <span class="consent-shield" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+          </span>
+          <div>
+            <h2 id="consentTitle">Klaarzetten voor opnemen</h2>
+            <p class="muted-text">Geef eerst toestemming — alles blijft 100% lokaal op je eigen pc.</p>
+          </div>
+        </div>
+        <button type="button" class="icon-btn" data-close-dialog="consentDialog" aria-label="Sluiten">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body consent-body">
+        <label class="consent-card">
+          <input type="checkbox" id="consentScreenClicks">
+          <div class="consent-card-copy">
+            <strong>Scherm- en klikopname <span class="consent-req">(vereist)</span></strong>
+            <span>Maakt alleen tijdens een actieve opname een afbeelding van je scherm en herkent op welke knop je klikt.</span>
+          </div>
+        </label>
+
+        <label class="consent-card">
+          <input type="checkbox" id="consentTyping" checked>
+          <div class="consent-card-copy">
+            <strong>Typen &amp; sneltoetsen herkennen <span class="consent-opt">(optioneel)</span></strong>
+            <span>Legt getypte tekst tijdens de opname vast. Wachtwoordvelden worden altijd overgeslagen. Zet uit om alleen muisklikken op te nemen.</span>
+          </div>
+        </label>
+
+        <div class="privacy-note-pill">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>Zodra je op Stop klikt stopt de opname volledig. Buiten een opname kijkt of luistert GuideSlide nooit mee. Je kunt dit altijd weer uitzetten bij Instellingen.</span>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-quiet" data-close-dialog="consentDialog" data-i18n="cancel">Annuleren</button>
+        <button type="button" class="btn btn-ink-pill" id="btnConsentAllow" disabled>Toestemming geven &amp; starten</button>
       </div>
     </div>
   </dialog>

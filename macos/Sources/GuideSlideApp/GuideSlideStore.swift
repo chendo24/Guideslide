@@ -350,6 +350,9 @@ final class GuideSlideStore {
         screen = .editor
         showCoverEditor = false
         editorMode = .slide
+        if let sid = selectedStep?.id {
+            prefetchAdjacentSteps(around: sid)
+        }
     }
 
     func selectCover() {
@@ -368,6 +371,64 @@ final class GuideSlideStore {
         // Optimistic immediate UI switch (0ms lag!)
         snapshot.selected_step_id = id
         dispatch("select_step", payload: ["step_id": id])
+        prefetchAdjacentSteps(around: id)
+    }
+
+    /// Warms adjacent steps in NSCache off-main-thread so switching Dia 1 -> Dia 2 has 0ms flash & 0px jump.
+    func prefetchAdjacentSteps(around stepId: String) {
+        let steps = snapshot.project.steps
+        guard let idx = steps.firstIndex(where: { $0.id == stepId }) else { return }
+        var neighborIds: [String] = []
+        if idx > 0, steps[idx - 1].hasScreenshot { neighborIds.append(steps[idx - 1].id) }
+        if idx + 1 < steps.count, steps[idx + 1].hasScreenshot { neighborIds.append(steps[idx + 1].id) }
+        for nid in neighborIds {
+            if cachedStepImage(stepId: nid, thumb: false, includeBlur: true) == nil {
+                Task { [weak self] in
+                    _ = await self?.loadStepImageAsync(stepId: nid, thumb: false, includeBlur: true)
+                }
+            }
+        }
+    }
+
+    /// Cleanly relaunches GuideSlide so macOS picks up newly toggled Screen Recording permissions.
+    func relaunchApp() {
+        flushPendingTextEdits()
+        dispatch("save_now")
+        let bundlePath = Bundle.main.bundlePath
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let script = """
+        while kill -0 \(pid) 2>/dev/null; do sleep 0.1; done
+        open -n "\(bundlePath.replacingOccurrences(of: "\"", with: "\\\""))"
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", script]
+        try? proc.run()
+        NSApp.terminate(nil)
+    }
+
+    /// Clears stale ad-hoc macOS TCC permission entries (after an app update) for GuideSlide's own bundle ID
+    /// and cleanly relaunches GuideSlide so macOS binds the fresh permission cleanly.
+    func resetPermissionsAndRelaunch() {
+        flushPendingTextEdits()
+        dispatch("save_now")
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.guideslide.desktop"
+        let bundlePath = Bundle.main.bundlePath
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let safeBundlePath = bundlePath.replacingOccurrences(of: "\"", with: "\\\"")
+        let safeBundleId = bundleId.replacingOccurrences(of: "\"", with: "\\\"")
+        let script = """
+        while kill -0 \(pid) 2>/dev/null; do sleep 0.1; done
+        /usr/bin/tccutil reset ScreenCapture "\(safeBundleId)" 2>/dev/null || true
+        /usr/bin/tccutil reset Accessibility "\(safeBundleId)" 2>/dev/null || true
+        sleep 0.25
+        open -n "\(safeBundlePath)"
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", script]
+        try? proc.run()
+        NSApp.terminate(nil)
     }
 
     func selectStepRelative(_ delta: Int) {

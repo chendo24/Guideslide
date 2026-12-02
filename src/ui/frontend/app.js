@@ -494,11 +494,27 @@ window.__gs_receive = function (msg) {
       if (data.clear_progress !== false) hideProgress();
       showToast('error', 'Melding', data.message || 'Er ging iets mis.');
       break;
+    case 'require_recording_consent':
+      openRecordingConsentDialog(Boolean(data.new_guide));
+      break;
     case 'settings_bundle_done':
       handleSettingsBundleDone(data);
       break;
   }
 };
+
+function openRecordingConsentDialog(newGuide) {
+  const dlg = document.getElementById('consentDialog');
+  if (!dlg) return;
+  dlg.dataset.newGuide = newGuide ? '1' : '0';
+  const cbScreen = document.getElementById('consentScreenClicks');
+  const cbTyping = document.getElementById('consentTyping');
+  const btnAllow = document.getElementById('btnConsentAllow');
+  if (cbScreen) cbScreen.checked = false;
+  if (cbTyping) cbTyping.checked = state.settings?.capture_typing !== false;
+  if (btnAllow) btnAllow.disabled = true;
+  if (!dlg.open) dlg.showModal();
+}
 
 function getProfilesList(s) {
   if (!s) return [];
@@ -1786,13 +1802,17 @@ function collectSettingsDraftFromDom() {
   const instrEl = document.getElementById('setAiInstructions');
   const langEl = document.getElementById('setLanguage');
   const cropEl = document.getElementById('setDefCrop');
+  const typingEl = document.getElementById('setCaptureTyping');
   const scEl = document.getElementById('setCaptureShortcuts');
+  const consentEl = document.getElementById('setRecordingConsent');
   const updEl = document.getElementById('setAutoCheckUpdates');
   if (toneEl) s.ai.tone = toneEl.value;
   if (instrEl) s.ai.custom_instructions = instrEl.value.trim();
   if (langEl) s.language = langEl.value || 'auto';
   if (cropEl) s.default_crop_mode = cropEl.value;
+  if (typingEl) s.capture_typing = typingEl.checked;
   if (scEl) s.capture_shortcuts = scEl.checked;
+  if (consentEl) s.recording_consent_given = consentEl.checked;
   if (updEl) s.auto_check_updates = updEl.checked;
   return s;
 }
@@ -1914,7 +1934,16 @@ function syncSettingsDialogValues() {
     langSel.value = s.language || 'auto';
   }
   document.getElementById('setDefCrop').value = s.default_crop_mode || 'SmartZoom';
-  document.getElementById('setCaptureShortcuts').checked = Boolean(s.capture_shortcuts);
+  const typingEl = document.getElementById('setCaptureTyping');
+  const scEl = document.getElementById('setCaptureShortcuts');
+  const consentEl = document.getElementById('setRecordingConsent');
+  const typingOn = s.capture_typing !== false;
+  if (typingEl) typingEl.checked = typingOn;
+  if (scEl) {
+    scEl.checked = Boolean(s.capture_shortcuts);
+    scEl.disabled = !typingOn;
+  }
+  if (consentEl) consentEl.checked = Boolean(s.recording_consent_given);
 
   // Tab 4: Updates
   const autoUpd = document.getElementById('setAutoCheckUpdates');
@@ -3154,8 +3183,36 @@ function wireEvents() {
     if (state.settingsDraft) state.settingsDraft.default_crop_mode = e.target.value;
   });
 
+  document.getElementById('setCaptureTyping')?.addEventListener('change', (e) => {
+    if (state.settingsDraft) state.settingsDraft.capture_typing = e.target.checked;
+    const sc = document.getElementById('setCaptureShortcuts');
+    if (sc) sc.disabled = !e.target.checked;
+  });
+
   document.getElementById('setCaptureShortcuts').addEventListener('change', (e) => {
     if (state.settingsDraft) state.settingsDraft.capture_shortcuts = e.target.checked;
+  });
+
+  document.getElementById('setRecordingConsent')?.addEventListener('change', (e) => {
+    if (state.settingsDraft) state.settingsDraft.recording_consent_given = e.target.checked;
+  });
+
+  // Explicit Windows Recording Consent Dialog wiring
+  const consentScreenCb = document.getElementById('consentScreenClicks');
+  const consentTypingCb = document.getElementById('consentTyping');
+  const btnConsentAllow = document.getElementById('btnConsentAllow');
+  consentScreenCb?.addEventListener('change', () => {
+    if (btnConsentAllow) btnConsentAllow.disabled = !consentScreenCb.checked;
+  });
+  btnConsentAllow?.addEventListener('click', () => {
+    const dlg = document.getElementById('consentDialog');
+    const newGuide = dlg?.dataset.newGuide === '1';
+    closeDialogAnimated(dlg);
+    sendIpc('grant_recording_consent', {
+      capture_typing: consentTypingCb ? Boolean(consentTypingCb.checked) : true,
+      new_guide: newGuide,
+      start_immediately: true,
+    });
   });
 
   document.getElementById('setAutoCheckUpdates').addEventListener('change', (e) => {

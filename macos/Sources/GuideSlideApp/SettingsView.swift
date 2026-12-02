@@ -2,9 +2,11 @@ import AppKit
 import SwiftUI
 
 /// Native Apple-HIG macOS Settings window:
-/// - 208pt translucent System Settings sidebar (NEVER truncates labels into `Sj... | S...`!)
-/// - Native `.formStyle(.grouped)` detail panes with exact 1-to-1 Windows choices & order
+/// - 236pt translucent System Settings sidebar with 26×26 icon badges (zero truncation across 20 languages!)
+/// - Comfortable `.controlSize(.regular)` controls & readable macOS `.body`/`.callout` typography
+/// - Zero layout shifts on EVERY click (template delete, brand clear, AI activate, Check Updates spinner)
 /// - Inline per-row download progress bar + percentage + MB + Cancel directly inside Schrijfhulp & Updates
+/// - 1-click macOS TCC permission refresh & relaunch for seamless updates
 /// - 100% everyday user-friendly language (zero ICT jargon)
 struct SettingsView: View {
     @Bindable var store: GuideSlideStore
@@ -12,7 +14,7 @@ struct SettingsView: View {
     @State private var profileName: String = ""
     @State private var companyName: String = ""
     @State private var customInstructions: String = ""
-    @State private var customColor: Color = Color(red: 43/255, green: 89/255, blue: 240/255)
+    @State private var customColor: Color = Color(red: 43 / 255, green: 89 / 255, blue: 240 / 255)
     @State private var newProfileName: String = ""
     @State private var showNewProfilePrompt: Bool = false
     @State private var confirmDeleteProfile: Bool = false
@@ -25,7 +27,7 @@ struct SettingsView: View {
     @State private var hasAccessPerm: Bool = MacRecorderService.hasAccessibilityPermission()
     @State private var permTimer: Timer?
 
-    // Exact same 6 accent presets as Windows (`index.html:693-698`)
+    // Exact same 6 accent presets as Windows (`index.html`)
     private let accentPresets: [(String, [UInt8])] = [
         ("Inktzwart", [28, 25, 23]),
         ("GuideSlide Blauw", [43, 89, 240]),
@@ -38,7 +40,7 @@ struct SettingsView: View {
     var body: some View {
         HStack(spacing: 0) {
             settingsSidebar
-                .frame(width: 216)
+                .frame(width: 236)
                 .background(.ultraThinMaterial)
 
             Divider()
@@ -57,7 +59,7 @@ struct SettingsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 760, height: 540)
+        .frame(width: 820, height: 600)
         .onAppear {
             syncDrafts()
             refreshPermissions()
@@ -135,29 +137,31 @@ struct SettingsView: View {
             Divider()
 
             // Exact Windows Settings footer actions (`.gsconfig` export & import)
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 Button {
                     flushDraftsNow()
                     store.exportSettingsBundleWithPanel()
                 } label: {
                     Label(store.l10n.t("export_settings", fallback: "Instellingen exporteren"), systemImage: "square.and.arrow.up")
-                        .font(.caption)
+                        .font(.callout)
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.regular)
 
                 Button {
                     store.pickSettingsBundleImport()
                 } label: {
                     Label(store.l10n.t("import_settings", fallback: "Importeren…"), systemImage: "square.and.arrow.down")
-                        .font(.caption)
+                        .font(.callout)
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.regular)
             }
-            .padding(10)
+            .padding(12)
         }
     }
 
@@ -179,55 +183,68 @@ struct SettingsView: View {
         }()
         let hasUpdate = store.updateInfo?.update_available ?? false
 
-        return HStack(spacing: 9) {
+        return HStack(spacing: 10) {
             Image(systemName: icon)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 22, height: 22)
-                .background(badgeColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .frame(width: 26, height: 26)
+                .background(badgeColor, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             Text(title)
-                .font(.subheadline)
+                .font(.body.weight(.medium))
                 .lineLimit(1)
             Spacer(minLength: 0)
             if section == .ai && isDownloadingAI {
-                ProgressView().controlSize(.mini)
+                ProgressView().controlSize(.small)
             }
             if section == .updates && hasUpdate {
-                Circle().fill(.blue).frame(width: 7, height: 7)
+                Circle().fill(.blue).frame(width: 8, height: 8)
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 4)
         .contentShape(Rectangle())
     }
 
-    // MARK: - Pane 1: Sjablonen (100% Windows Parity)
+    // MARK: - Pane 1: Sjablonen (100% Windows Parity, Zero Layout Shift)
 
     private var templatesPane: some View {
         Form {
             Section("Actief sjabloon") {
-                HStack(spacing: 8) {
-                    Picker("Sjabloon", selection: Binding(
-                        get: { store.snapshot.settings.active_profile_id },
-                        set: {
-                            flushDraftsNow()
-                            store.dispatch("select_profile", payload: ["profile_id": $0], invalidateAllImages: true)
+                LabeledContent("Sjabloon") {
+                    HStack(spacing: 8) {
+                        Picker("", selection: Binding(
+                            get: { store.snapshot.settings.active_profile_id },
+                            set: {
+                                flushDraftsNow()
+                                store.dispatch("select_profile", payload: ["profile_id": $0], invalidateAllImages: true)
+                            }
+                        )) {
+                            ForEach(store.snapshot.settings.profiles) { p in
+                                Text(p.name).tag(p.id)
+                            }
                         }
-                    )) {
-                        ForEach(store.snapshot.settings.profiles) { p in
-                            Text(p.name).tag(p.id)
-                        }
-                    }
+                        .labelsHidden()
+                        .controlSize(.regular)
 
-                    Button("+ Nieuw") { showNewProfilePrompt = true }
+                        Button {
+                            showNewProfilePrompt = true
+                        } label: {
+                            Label("Nieuw", systemImage: "plus")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.regular)
 
-                    if store.snapshot.settings.profiles.count > 1 {
-                        Button(store.l10n.t("delete", fallback: "Verwijderen"), role: .destructive) {
+                        // Always mounted so Picker & Nieuw NEVER jump horizontally!
+                        Button(role: .destructive) {
                             confirmDeleteProfile = true
+                        } label: {
+                            Image(systemName: "trash")
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.regular)
+                        .disabled(store.snapshot.settings.profiles.count <= 1)
+                        .help("Sjabloon verwijderen")
                     }
                 }
 
@@ -240,25 +257,32 @@ struct SettingsView: View {
                     .onSubmit { flushDraftsNow() }
 
                 LabeledContent("Accentkleur") {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 9) {
                         ForEach(accentPresets, id: \.0) { name, rgb in
                             let isSel = store.snapshot.settings.branding.accent_color == rgb
                             Button {
                                 applyAccentRGB(rgb)
                             } label: {
-                                Circle()
-                                    .fill(Color(red: Double(rgb[0]) / 255, green: Double(rgb[1]) / 255, blue: Double(rgb[2]) / 255))
-                                    .frame(width: 20, height: 20)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(isSel ? Color.primary : Color.primary.opacity(0.18), lineWidth: isSel ? 2.5 : 1)
-                                    )
+                                ZStack {
+                                    Circle()
+                                        .fill(Color(red: Double(rgb[0]) / 255, green: Double(rgb[1]) / 255, blue: Double(rgb[2]) / 255))
+                                        .frame(width: 24, height: 24)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(isSel ? Color.primary : Color.primary.opacity(0.18), lineWidth: isSel ? 2 : 1)
+                                        )
+                                    if isSel {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 10.5, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
                             }
                             .buttonStyle(.plain)
                             .help(name)
                         }
 
-                        Divider().frame(height: 16)
+                        Divider().frame(height: 18)
 
                         ColorPicker("", selection: $customColor, supportsOpacity: false)
                             .labelsHidden()
@@ -288,14 +312,16 @@ struct SettingsView: View {
             Section("Logo & gekoppelde bestanden") {
                 brandFileRow(
                     title: "Logo",
+                    icon: "photo",
                     filename: store.snapshot.settings.branding.logo_source_name,
                     emptyText: "Geen logo ingesteld",
-                    pickLabel: "Logo kiezen…",
+                    pickLabel: "Kiezen…",
                     filter: "logo",
                     clearTarget: "logo"
                 )
                 brandFileRow(
                     title: "Word-sjabloon",
+                    icon: "doc.text",
                     filename: store.snapshot.settings.branding.docx_source_name,
                     emptyText: "Standaard opmaak",
                     pickLabel: "Kies .dotx/.docx…",
@@ -304,6 +330,7 @@ struct SettingsView: View {
                 )
                 brandFileRow(
                     title: "PowerPoint-sjabloon",
+                    icon: "play.rectangle.on.rectangle",
                     filename: store.snapshot.settings.branding.pptx_source_name,
                     emptyText: "Standaard thema",
                     pickLabel: "Kies .potx/.pptx…",
@@ -317,35 +344,46 @@ struct SettingsView: View {
 
     private func brandFileRow(
         title: String,
+        icon: String,
         filename: String?,
         emptyText: String,
         pickLabel: String,
         filter: String,
         clearTarget: String
     ) -> some View {
-        LabeledContent(title) {
+        LabeledContent {
             HStack(spacing: 8) {
                 Text(filename ?? emptyText)
-                    .font(.caption)
+                    .font(.callout)
                     .foregroundStyle(filename != nil ? .primary : .secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: 165, alignment: .trailing)
 
-                Button(pickLabel) {
+                Button {
                     store.importBrandFileWithPanel(filter: filter)
+                } label: {
+                    Label(pickLabel, systemImage: "folder")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.regular)
 
-                if filename != nil {
-                    Button(store.l10n.t("delete", fallback: "Verwijderen"), role: .destructive) {
-                        store.dispatch("clear_brand", payload: ["target": clearTarget], invalidateAllImages: true)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                // Always mounted so attaching/removing a file causes ZERO horizontal shift!
+                Button(role: .destructive) {
+                    store.dispatch("clear_brand", payload: ["target": clearTarget], invalidateAllImages: true)
+                } label: {
+                    Image(systemName: "trash")
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .opacity(filename != nil ? 1.0 : 0.0)
+                .disabled(filename == nil)
+                .help("Verwijderen")
             }
+        } label: {
+            Label(title, systemImage: icon)
         }
     }
 
@@ -358,11 +396,13 @@ struct SettingsView: View {
                     store.l10n.t("ai_local_note", fallback: "100% lokaal op je eigen Mac — er gaat niets naar internet."),
                     systemImage: "lock.fill"
                 )
-                .font(.caption)
+                .font(.callout)
                 .foregroundStyle(.secondary)
 
                 aiModelRow(
                     id: "Qwen05B",
+                    icon: "bolt.fill",
+                    iconTint: .orange,
                     title: store.l10n.t("preset_fast", fallback: "Snel & licht"),
                     detail: store.l10n.t("preset_fast_sub", fallback: "~400 MB · Razendsnel, geschikt voor elke Mac"),
                     recommended: false
@@ -370,6 +410,8 @@ struct SettingsView: View {
 
                 aiModelRow(
                     id: "Qwen15B",
+                    icon: "sparkles",
+                    iconTint: .purple,
                     title: store.l10n.t("preset_rec", fallback: "Aanbevolen · Mooi Nederlands"),
                     detail: store.l10n.t("preset_rec_sub", fallback: "~1,1 GB · Natuurlijk Nederlands en sterke tips"),
                     recommended: true
@@ -377,6 +419,8 @@ struct SettingsView: View {
 
                 aiModelRow(
                     id: "Qwen3B",
+                    icon: "brain.head.profile",
+                    iconTint: .indigo,
                     title: store.l10n.t("preset_smart", fallback: "Extra slim & grondig"),
                     detail: store.l10n.t("preset_smart_sub", fallback: "~2,0 GB · Hoogste schrijfkwaliteit"),
                     recommended: false
@@ -386,7 +430,7 @@ struct SettingsView: View {
             }
 
             Section(store.l10n.t("writing_style", fallback: "Schrijfstijl")) {
-                // Exact same 3 tags as Windows (`index.html:824-826` & `src/ai.rs`)!
+                // Exact same 3 tags as Windows (`index.html` & `src/ai.rs`)!
                 Picker(store.l10n.t("writing_style", fallback: "Schrijfstijl"), selection: Binding(
                     get: { store.snapshot.settings.ai.tone },
                     set: { store.dispatch("update_settings", payload: ["ai_tone": $0]) }
@@ -397,14 +441,18 @@ struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(store.l10n.t("global_ai_instr", fallback: "Vaste schrijfinstructies voor alle handleidingen (optioneel)"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Label(
+                        store.l10n.t("global_ai_instr", fallback: "Vaste schrijfinstructies voor alle handleidingen (optioneel)"),
+                        systemImage: "text.quote"
+                    )
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                     TextField(
                         store.l10n.t("global_ai_instr_ph", fallback: "Bijv. schrijf voor beginners zonder vakjargon, gebruik altijd de term 'klantportaal'…"),
                         text: $customInstructions,
                         axis: .vertical
                     )
+                    .font(.body)
                     .lineLimit(2...4)
                     .onChange(of: customInstructions) { _, _ in scheduleDraftSave() }
                     .onSubmit { flushDraftsNow() }
@@ -415,7 +463,14 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private func aiModelRow(id: String, title: String, detail: String, recommended: Bool) -> some View {
+    private func aiModelRow(
+        id: String,
+        icon: String,
+        iconTint: Color,
+        title: String,
+        detail: String,
+        recommended: Bool
+    ) -> some View {
         let installed = store.snapshot.ai_installed[id] ?? false
         let selected = store.snapshot.settings.ai.builtin_preset == id
         let downloadingThis: (Double, String)? = {
@@ -428,99 +483,144 @@ struct SettingsView: View {
 
         if let (frac, msg) = downloadingThis {
             // Inline HIG progress bar directly inside the active row!
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(title).font(.subheadline.weight(.semibold))
-                    Spacer()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Image(systemName: icon)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(iconTint)
+                        .frame(width: 32, height: 32)
+                        .background(iconTint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    Text(title)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
                     Text("\(Int((frac * 100).rounded()))%")
-                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .font(.callout.weight(.semibold).monospacedDigit())
                         .foregroundStyle(store.appTint)
-                    Button(store.l10n.t("cancel", fallback: "Annuleren")) {
+                        .frame(minWidth: 38, alignment: .trailing)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Button {
                         store.cancelActiveTask()
+                    } label: {
+                        Label(store.l10n.t("cancel", fallback: "Annuleren"), systemImage: "xmark")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.regular)
                 }
                 ProgressView(value: frac, total: 1.0)
                     .progressViewStyle(.linear)
                     .tint(store.appTint)
                 Text(msg)
-                    .font(.caption.monospacedDigit())
+                    .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
             .padding(.vertical, 4)
         } else {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(iconTint)
+                    .frame(width: 32, height: 32)
+                    .background(iconTint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .fixedSize()
+
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(title).font(.subheadline.weight(.semibold))
+                    HStack(spacing: 7) {
+                        Text(title)
+                            .font(.headline)
+                            .lineLimit(1)
                         if installed {
                             Text("Klaar")
-                                .font(.caption2.weight(.semibold))
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.green)
-                                .padding(.horizontal, 6)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 1.5)
                                 .background(.green.opacity(0.14), in: Capsule())
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     Text(detail)
-                        .font(.caption)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 if installed {
-                    if selected {
-                        Label("Actief", systemImage: "checkmark.circle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.green)
-                    } else {
-                        Button("Gebruiken") {
-                            store.dispatch("update_settings", payload: ["builtin_preset": id])
+                    // Fixed minWidth slot keeps the trailing trash icon 100% locked in place!
+                    Group {
+                        if selected {
+                            Label("Actief", systemImage: "checkmark.circle.fill")
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.green)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        } else {
+                            Button {
+                                store.dispatch("update_settings", payload: ["builtin_preset": id])
+                            } label: {
+                                Label("Gebruiken", systemImage: "checkmark")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
+                    .frame(minWidth: 108, alignment: .trailing)
+
                     Button {
                         pendingDeletePreset = id
                     } label: {
                         Image(systemName: "trash")
                             .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
                     .help("Verwijderen")
                 } else {
                     if recommended {
-                        Button("Downloaden") {
+                        Button {
                             store.dispatch("update_settings", payload: ["builtin_preset": id])
                             store.installAIModel(preset: id)
+                        } label: {
+                            Label("Downloaden", systemImage: "arrow.down.circle")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(store.appTint)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                         .disabled(anyTaskActive)
                     } else {
-                        Button("Downloaden") {
+                        Button {
                             store.dispatch("update_settings", payload: ["builtin_preset": id])
                             store.installAIModel(preset: id)
+                        } label: {
+                            Label("Downloaden", systemImage: "arrow.down.circle")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                         .disabled(anyTaskActive)
                     }
                 }
             }
-            .padding(.vertical, 2)
+            .padding(.vertical, 3)
         }
     }
 
-    // MARK: - Pane 3: Algemeen & Opnemen (100% Windows Parity + Plain Dutch Permissions)
+    // MARK: - Pane 3: Algemeen & Opnemen (100% Windows Parity + 1-Click macOS TCC Refresh!)
 
     private var generalPane: some View {
         Form {
             Section(store.l10n.t("language_label", fallback: "Taal van de app")) {
-                Picker(store.l10n.t("language_label", fallback: "Taal van de app"), selection: Binding(
+                Picker(selection: Binding(
                     get: { store.snapshot.settings.language },
                     set: { store.dispatch("update_settings", payload: ["language": $0]) }
                 )) {
@@ -530,47 +630,77 @@ struct SettingsView: View {
                     ForEach(store.l10n.languages) { lang in
                         Text(lang.native).tag(lang.code)
                     }
+                } label: {
+                    Label(store.l10n.t("language_label", fallback: "Taal van de app"), systemImage: "globe")
                 }
             }
 
             Section("Opnamevoorkeuren") {
-                Picker(store.l10n.t("default_crop", fallback: "Standaard uitsnede van afbeeldingen"), selection: Binding(
+                Picker(selection: Binding(
                     get: { store.snapshot.settings.default_crop_mode },
                     set: { m in store.dispatch("update_settings", payload: ["default_crop_mode": m.jsonValue]) }
                 )) {
                     Text(store.l10n.t("crop_smart_opt", fallback: "Zoom op klik (aanbevolen)")).tag(GSCropMode.smartZoom)
                     Text(store.l10n.t("crop_window_opt", fallback: "Actief venster")).tag(GSCropMode.activeWindow)
                     Text(store.l10n.t("crop_full_opt", fallback: "Volledig scherm")).tag(GSCropMode.fullScreen)
+                } label: {
+                    Label(store.l10n.t("default_crop", fallback: "Standaard uitsnede"), systemImage: "crop")
                 }
 
-                Toggle(store.l10n.t("capture_shortcuts", fallback: "Sneltoetsen (zoals ⌘S en ⌘C) ook als dia opnemen"), isOn: Binding(
+                Toggle(isOn: Binding(
                     get: { store.snapshot.settings.capture_shortcuts },
                     set: { store.dispatch("update_settings", payload: ["capture_shortcuts": $0]) }
-                ))
+                )) {
+                    Label(
+                        store.l10n.t("capture_shortcuts", fallback: "Sneltoetsen (zoals ⌘S en ⌘C) ook als dia opnemen"),
+                        systemImage: "command"
+                    )
+                }
 
-                Toggle("Donkere modus", isOn: Binding(
+                Toggle(isOn: Binding(
                     get: { store.snapshot.settings.dark_mode },
                     set: { store.dispatch("update_settings", payload: ["dark_mode": $0]) }
-                ))
+                )) {
+                    Label("Donkere weergave", systemImage: "moon.fill")
+                }
 
                 Label(
                     store.l10n.t("password_privacy_note", fallback: "Wachtwoordvelden worden altijd automatisch onleesbaar gemaakt en nooit opgeslagen."),
                     systemImage: "lock.fill"
                 )
-                .font(.caption)
+                .font(.callout)
                 .foregroundStyle(.secondary)
             }
 
             Section("Toestemming om op te nemen") {
-                permissionRow(title: "Schermopname", granted: hasScreenPerm) {
+                permissionRow(title: "Schermopname", icon: "rectangle.dashed.badge.record", granted: hasScreenPerm) {
                     MacRecorderService.requestScreenRecordingPermission()
                     if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
                         NSWorkspace.shared.open(u)
                     }
                 }
-                permissionRow(title: "Toegankelijkheid", granted: hasAccessPerm) {
+                permissionRow(title: "Toegankelijkheid", icon: "hand.tap.fill", granted: hasAccessPerm) {
                     if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                         NSWorkspace.shared.open(u)
+                    }
+                }
+
+                if !hasScreenPerm || !hasAccessPerm {
+                    HStack(spacing: 10) {
+                        Text("Staat het vinkje al aan na een update? Vernieuw de koppeling met één klik.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button {
+                            store.resetPermissionsAndRelaunch()
+                        } label: {
+                            Label("Vernieuw & herstart", systemImage: "arrow.triangle.2.circlepath")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
                     }
                 }
             }
@@ -578,67 +708,106 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
-    private func permissionRow(title: String, granted: Bool, action: @escaping () -> Void) -> some View {
-        LabeledContent(title) {
-            if granted {
-                Label("Toegestaan", systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.green)
-            } else {
-                Button("Open instellingen", action: action)
+    private func permissionRow(title: String, icon: String, granted: Bool, action: @escaping () -> Void) -> some View {
+        LabeledContent {
+            Group {
+                if granted {
+                    Label("Toegestaan", systemImage: "checkmark.circle.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Button(action: action) {
+                        Label("Open instellingen", systemImage: "arrow.up.forward.app")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.regular)
+                }
             }
+            .frame(minWidth: 162, alignment: .trailing)
+        } label: {
+            Label(title, systemImage: icon)
         }
     }
 
-    // MARK: - Pane 4: Updates (Inline Progress + Zero ICT Jargon!)
+    // MARK: - Pane 4: Updates (Inline Progress, Zero Spinner Shift, Zero Jargon!)
 
     private var updatesPane: some View {
         Form {
             Section("Huidige versie") {
-                LabeledContent("GuideSlide") {
-                    HStack(spacing: 10) {
+                LabeledContent {
+                    HStack(spacing: 12) {
                         Text("v\(store.snapshot.app_version)")
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                        if store.isCheckingUpdates {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Button(store.l10n.t("check_updates", fallback: "Controleren op updates")) {
+                            .font(.body.weight(.semibold).monospacedDigit())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        // Button stays mounted inside ZStack so checking NEVER causes a 150pt jump!
+                        ZStack {
+                            Button {
                                 Task { await store.checkForUpdates(manual: true) }
+                            } label: {
+                                Label(store.l10n.t("check_updates", fallback: "Controleren op updates"), systemImage: "arrow.clockwise")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .opacity(store.isCheckingUpdates ? 0 : 1)
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .controlSize(.regular)
+                            .disabled(store.isCheckingUpdates)
+
+                            if store.isCheckingUpdates {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
                         }
+                        .fixedSize()
                     }
+                } label: {
+                    Label("GuideSlide", systemImage: "app.badge.checkmark")
                 }
 
-                Toggle(store.l10n.t("auto_check_updates", fallback: "Automatisch controleren op updates bij het opstarten"), isOn: Binding(
+                Toggle(isOn: Binding(
                     get: { store.snapshot.settings.auto_check_updates },
                     set: { store.dispatch("update_settings", payload: ["auto_check_updates": $0]) }
-                ))
+                )) {
+                    Label(
+                        store.l10n.t("auto_check_updates", fallback: "Automatisch controleren op updates bij het opstarten"),
+                        systemImage: "arrow.triangle.2.circlepath"
+                    )
+                }
             }
 
             if case .updateDownload(_, let ver, let frac, let msg) = store.activeTask {
                 Section("Bijwerken naar v\(ver)") {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text(msg).font(.subheadline)
-                            Spacer()
+                            Text(msg)
+                                .font(.body)
+                            Spacer(minLength: 8)
                             Text("\(Int((frac * 100).rounded()))%")
-                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .font(.callout.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(store.appTint)
+                                .frame(minWidth: 38, alignment: .trailing)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         ProgressView(value: frac, total: 1.0)
                             .progressViewStyle(.linear)
                             .tint(store.appTint)
                         HStack {
                             Spacer()
-                            Button(store.l10n.t("cancel", fallback: "Annuleren")) {
+                            Button {
                                 store.cancelActiveTask()
+                            } label: {
+                                Label(store.l10n.t("cancel", fallback: "Annuleren"), systemImage: "xmark")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .controlSize(.regular)
                         }
                     }
                     .padding(.vertical, 4)
@@ -646,41 +815,48 @@ struct SettingsView: View {
             } else if let info = store.updateInfo {
                 Section("Status") {
                     if info.update_available {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Nieuwe versie beschikbaar: v\(info.latest_version)")
-                                        .font(.subheadline.weight(.semibold))
-                                    if !info.notes.isEmpty {
-                                        Text(info.notes)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Nieuwe versie beschikbaar: v\(info.latest_version)")
+                                    .font(.headline)
+                                if !info.notes.isEmpty {
+                                    Text(info.notes)
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                                Spacer()
-                                Button("Nu bijwerken") {
-                                    store.downloadAndInstallUpdate()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(store.appTint)
                             }
+                            Spacer(minLength: 8)
+                            Button {
+                                store.downloadAndInstallUpdate()
+                            } label: {
+                                Label("Nu bijwerken", systemImage: "arrow.down.circle.fill")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(store.appTint)
+                            .controlSize(.regular)
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 3)
                     } else {
                         Label("Je gebruikt de nieuwste versie (v\(info.current_version)).", systemImage: "checkmark.seal.fill")
+                            .font(.body)
                             .foregroundStyle(.green)
                     }
                 }
             }
 
             Section {
-                Label("Elke update wordt automatisch op echtheid gecontroleerd voordat GuideSlide bijwerkt.", systemImage: "checkmark.shield")
-                    .font(.caption)
+                Label("Elke update wordt automatisch op veiligheid gecontroleerd voordat GuideSlide bijwerkt.", systemImage: "checkmark.shield")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
 
                 if let url = URL(string: "https://github.com/chendo24/Guideslide/releases") {
-                    Link(store.l10n.t("open_releases", fallback: "Bekijk releases op GitHub →"), destination: url)
-                        .font(.caption)
+                    Link(destination: url) {
+                        Label(store.l10n.t("open_releases", fallback: "Bekijk releases op GitHub"), systemImage: "arrow.up.right.square")
+                            .font(.callout)
+                    }
                 }
             }
         }
@@ -730,7 +906,7 @@ struct SettingsView: View {
             payload["company_name"] = companyName
         }
         if customInstructions != s.ai.custom_instructions {
-            payload["custom_instructions"] = customInstructions
+            payload["ai_custom_instructions"] = customInstructions
         }
         if !payload.isEmpty {
             store.dispatch("update_settings", payload: payload)

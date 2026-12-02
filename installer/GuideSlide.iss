@@ -5,7 +5,7 @@
 ; - Gives the user an explicit, crystal-clear Dutch choice to KEEP or DELETE their saved manuals
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.6.1"
+  #define MyAppVersion "0.6.2"
 #endif
 
 #ifndef AppExePath

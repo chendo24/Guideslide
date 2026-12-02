@@ -961,11 +961,49 @@ fn handle_ipc(
         "drag_window" => {
             let _ = window.drag_window();
         }
+        "grant_recording_consent" => {
+            let capture_typing = msg.payload["capture_typing"].as_bool().unwrap_or(true);
+            let new_guide = msg.payload["new_guide"].as_bool().unwrap_or(false);
+            if let Ok(mut st) = shared.lock() {
+                st.settings.recording_consent_given = true;
+                st.settings.capture_typing = capture_typing;
+                let _ = st.settings.save();
+            }
+            push_snapshot(shared, webview, recorder.as_ref());
+            if msg.payload["start_immediately"].as_bool().unwrap_or(true) {
+                let start_msg = IpcMessage {
+                    cmd: "start_recording".to_string(),
+                    payload: json!({ "new_guide": new_guide }),
+                };
+                handle_ipc(
+                    start_msg,
+                    shared,
+                    window,
+                    webview,
+                    proxy,
+                    recorder,
+                    pre_record_size,
+                    pre_record_maximized,
+                );
+            }
+        }
         "start_recording" => {
             if recorder.is_some() {
                 return;
             }
             let force_new = msg.payload["new_guide"].as_bool().unwrap_or(false);
+            let consent_ok = shared
+                .lock()
+                .map(|st| st.settings.recording_consent_given)
+                .unwrap_or(false);
+            if !consent_ok {
+                push_js(
+                    webview,
+                    "require_recording_consent",
+                    json!({ "new_guide": force_new }),
+                );
+                return;
+            }
             let cfg = {
                 let Ok(mut st) = shared.lock() else { return };
                 let is_demo = st
@@ -985,6 +1023,7 @@ fn handle_ipc(
                     project_dir: st.project_dir.clone(),
                     default_crop_mode: st.settings.default_crop_mode,
                     capture_shortcuts: st.settings.capture_shortcuts,
+                    capture_typing: st.settings.capture_typing,
                 }
             };
 

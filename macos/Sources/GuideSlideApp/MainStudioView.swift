@@ -58,7 +58,7 @@ struct MainStudioView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebarView
-                .navigationSplitViewColumnWidth(min: 240, ideal: 266, max: 310)
+                .navigationSplitViewColumnWidth(min: 256, ideal: 280, max: 330)
         } detail: {
             detailColumn
                 .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
@@ -150,20 +150,21 @@ struct MainStudioView: View {
         let stepIndices: [String: Int] = Dictionary(
             uniqueKeysWithValues: store.snapshot.project.steps.enumerated().map { ($0.element.id, $0.offset) }
         )
+        let rawAddNote = store.l10n.t("add_note", fallback: "+ Notitie")
+        let cleanAddNote = rawAddNote.hasPrefix("+ ") ? String(rawAddNote.dropFirst(2)) : rawAddNote
 
         return VStack(spacing: 0) {
             // Top Primary CTA + Bibliotheek (exact same order as Windows)
-            VStack(spacing: 8) {
+            VStack(spacing: 9) {
                 Button {
                     store.startRecording(freshManual: true)
                 } label: {
-                    HStack(spacing: 6) {
-                        Circle().fill(.red).frame(width: 8, height: 8)
-                        Text(store.l10n.t("new_recording", fallback: "Nieuwe opname"))
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 3)
+                    Label(store.l10n.t("new_recording", fallback: "Nieuwe opname"), systemImage: "record.circle.fill")
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 3)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(store.appTint)
@@ -173,26 +174,30 @@ struct MainStudioView: View {
                     store.flushPendingTextEdits()
                     store.screen = .library
                 } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "square.grid.2x2")
-                            .font(.subheadline)
-                            .foregroundStyle(store.screen == .library ? store.appTint : .secondary)
+                    HStack(spacing: 9) {
+                        Image(systemName: store.screen == .library ? "square.grid.2x2.fill" : "square.grid.2x2")
+                            .font(.body)
+                            .foregroundStyle(store.screen == .library ? store.appTint : Color.secondary)
+                            .fixedSize()
                         Text(store.l10n.t("library", fallback: "Bibliotheek"))
-                            .font(.subheadline.weight(store.screen == .library ? .semibold : .regular))
-                        Spacer()
+                            .font(.body.weight(store.screen == .library ? .semibold : .medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
                         Text("\(store.snapshot.library.count)")
-                            .font(.caption.monospacedDigit())
+                            .font(.callout.monospacedDigit())
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
+                            .padding(.horizontal, 7)
                             .padding(.vertical, 1.5)
-                            .background(.quaternary.opacity(0.6), in: Capsule())
+                            .background(.quaternary.opacity(0.65), in: Capsule())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         store.screen == .library ? store.appTint.opacity(0.14) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
                     .contentShape(Rectangle())
                 }
@@ -203,20 +208,23 @@ struct MainStudioView: View {
             Divider()
 
             // Section header: Deze handleiding + Notitie
-            HStack {
+            HStack(spacing: 6) {
                 Text(store.l10n.t("this_manual", fallback: "DEZE HANDLEIDING").uppercased())
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 4)
                 Button {
                     store.flushPendingTextEdits()
                     let afterId = store.selectedStep?.id ?? ""
                     store.dispatch("add_note_step", payload: ["after_step_id": afterId])
                     store.openEditorForCurrentGuide()
                 } label: {
-                    Text(store.l10n.t("add_note", fallback: "+ Notitie"))
-                        .font(.caption.weight(.semibold))
+                    Label(cleanAddNote, systemImage: "note.text.badge.plus")
+                        .font(.callout.weight(.semibold))
                         .foregroundStyle(store.appTint)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .contentShape(Rectangle())
@@ -224,24 +232,29 @@ struct MainStudioView: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.vertical, 8)
 
             // Native macOS selection List — full-row hit target, zero dropped clicks!
             List(selection: sidebarSelection) {
-                HStack(spacing: 8) {
-                    Image(systemName: "doc.plaintext")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24)
-                    VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 10) {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(store.appTint.opacity(0.14))
+                        .frame(width: 58, height: 36)
+                        .overlay {
+                            Image(systemName: "doc.richtext.fill")
+                                .font(.body)
+                                .foregroundStyle(store.appTint)
+                        }
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(store.snapshot.project.title.isEmpty
                              ? store.l10n.t("cover_page", fallback: "Voorblad")
                              : store.snapshot.project.title)
-                            .font(.subheadline.weight(.medium))
+                            .font(.body.weight(.medium))
                             .lineLimit(1)
                         Text("\(store.l10n.t("cover_page", fallback: "Voorblad")) · \(store.snapshot.project.steps.count) \(store.snapshot.project.steps.count == 1 ? store.l10n.t("dia_one", fallback: "dia") : store.l10n.t("dia_many", fallback: "dia's"))")
-                            .font(.caption2)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }
@@ -255,22 +268,30 @@ struct MainStudioView: View {
                     sidebarStepRow(step: step, idx: idx)
                         .tag(GSSidebarItem.step(step.id))
                         .contextMenu {
-                            Button(store.l10n.t("duplicate", fallback: "Dupliceren")) {
+                            Button {
                                 store.dispatch("duplicate_step", payload: ["step_id": step.id], invalidateAllImages: true)
+                            } label: {
+                                Label(store.l10n.t("duplicate", fallback: "Dupliceren"), systemImage: "plus.square.on.square")
                             }
                             if idx > 0 {
-                                Button("Omhoog") {
+                                Button {
                                     store.dispatch("reorder_steps", payload: ["from_index": idx, "to_index": idx - 1], invalidateAllImages: true)
+                                } label: {
+                                    Label("Omhoog", systemImage: "arrow.up")
                                 }
                             }
                             if idx + 1 < store.snapshot.project.steps.count {
-                                Button("Omlaag") {
+                                Button {
                                     store.dispatch("reorder_steps", payload: ["from_index": idx, "to_index": idx + 1], invalidateAllImages: true)
+                                } label: {
+                                    Label("Omlaag", systemImage: "arrow.down")
                                 }
                             }
                             Divider()
-                            Button(store.l10n.t("delete", fallback: "Verwijderen"), role: .destructive) {
+                            Button(role: .destructive) {
                                 store.dispatch("delete_step", payload: ["step_id": step.id], invalidateAllImages: true)
+                            } label: {
+                                Label(store.l10n.t("delete", fallback: "Verwijderen"), systemImage: "trash")
                             }
                         }
                 }
@@ -284,22 +305,26 @@ struct MainStudioView: View {
 
             Divider()
 
-            // Bottom utility dock (exact Windows order: Verder opnemen -> Instellingen -> Licht/Donker)
-            VStack(spacing: 8) {
+            // Bottom utility dock: Verder opnemen -> Update badge -> Single sleek row [⚙ Instellingen | ☀ 🌙]
+            VStack(spacing: 9) {
                 Button {
                     store.startRecording(freshManual: false)
                 } label: {
-                    HStack(spacing: 6) {
-                        Circle().fill(.red).frame(width: 7, height: 7)
+                    HStack(spacing: 7) {
+                        Image(systemName: "record.circle")
+                            .font(.body)
+                            .foregroundStyle(.red)
                         Text(store.l10n.t("continue_recording", fallback: "Verder opnemen"))
-                            .font(.caption.weight(.medium))
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-                    .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.vertical, 7)
+                    .padding(.horizontal, 10)
+                    .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(.secondary.opacity(0.32), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                     )
                     .contentShape(Rectangle())
                 }
@@ -311,48 +336,91 @@ struct MainStudioView: View {
                         openSettings()
                     } label: {
                         Label("Update v\(u.latest_version)", systemImage: "arrow.down.circle.fill")
-                            .font(.caption.weight(.semibold))
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(1)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(store.appTint)
-                    .controlSize(.small)
+                    .controlSize(.regular)
                 }
 
-                Button {
-                    openSettings()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "gearshape")
-                            .font(.subheadline)
-                        Text(store.l10n.t("settings", fallback: "Instellingen"))
-                            .font(.subheadline)
-                        Spacer()
+                // Sleek single-row Apple-HIG footer: Instellingen + Icon-only Sun/Moon appearance capsule!
+                HStack(spacing: 8) {
+                    Button {
+                        openSettings()
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "gearshape.fill")
+                                .font(.body)
+                                .foregroundStyle(.secondary)
+                            Text(store.l10n.t("settings", fallback: "Instellingen"))
+                                .font(.body.weight(.medium))
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
 
-                // Exact Windows Light / Dark segmented switcher
-                Picker("", selection: Binding(
-                    get: { store.snapshot.settings.dark_mode },
-                    set: { dark in store.dispatch("update_settings", payload: ["dark_mode": dark]) }
-                )) {
-                    Label(store.l10n.t("light", fallback: "Licht"), systemImage: "sun.max").tag(false)
-                    Label(store.l10n.t("dark", fallback: "Donker"), systemImage: "moon").tag(true)
+                    appearanceIconPill
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
             }
-            .padding(10)
+            .padding(12)
         }
     }
 
+    private var appearanceIconPill: some View {
+        let isDark = store.snapshot.settings.dark_mode
+        return HStack(spacing: 2) {
+            Button {
+                if isDark {
+                    store.dispatch("update_settings", payload: ["dark_mode": false])
+                }
+            } label: {
+                Image(systemName: "sun.max.fill")
+                    .font(.callout)
+                    .foregroundStyle(!isDark ? Color.orange : Color.secondary)
+                    .frame(width: 30, height: 26)
+                    .background(
+                        !isDark ? Color(nsColor: .controlBackgroundColor) : Color.clear,
+                        in: Capsule()
+                    )
+                    .shadow(color: !isDark ? .black.opacity(0.10) : .clear, radius: 1.5, y: 1)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(store.l10n.t("light", fallback: "Lichte weergave"))
+
+            Button {
+                if !isDark {
+                    store.dispatch("update_settings", payload: ["dark_mode": true])
+                }
+            } label: {
+                Image(systemName: "moon.fill")
+                    .font(.callout)
+                    .foregroundStyle(isDark ? store.appTint : Color.secondary)
+                    .frame(width: 30, height: 26)
+                    .background(
+                        isDark ? Color(nsColor: .controlBackgroundColor) : Color.clear,
+                        in: Capsule()
+                    )
+                    .shadow(color: isDark ? .black.opacity(0.14) : .clear, radius: 1.5, y: 1)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(store.l10n.t("dark", fallback: "Donkere weergave"))
+        }
+        .padding(3)
+        .background(.primary.opacity(0.07), in: Capsule())
+        .fixedSize()
+    }
+
     private func sidebarStepRow(step: GSStep, idx: Int) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             ZStack(alignment: .topLeading) {
                 if step.hasScreenshot {
                     AsyncStepImageView(
@@ -362,51 +430,56 @@ struct MainStudioView: View {
                         includeBlur: true,
                         revision: store.stepRevision(for: step.id)
                     )
-                    .frame(width: 50, height: 32)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .frame(width: 58, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .strokeBorder(.primary.opacity(0.12), lineWidth: 0.5)
                     )
                 } else {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(.quaternary.opacity(0.6))
-                        .frame(width: 50, height: 32)
+                        .frame(width: 58, height: 36)
                         .overlay {
                             Image(systemName: "note.text")
-                                .font(.caption)
+                                .font(.body)
                                 .foregroundStyle(.secondary)
                         }
                 }
 
                 Text("\(idx + 1)")
-                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                    .font(.system(size: 10.5, weight: .bold).monospacedDigit())
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 4.5)
+                    .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .background(Color.black.opacity(0.76), in: Capsule())
                     .padding(2)
             }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(step.title.isEmpty ? "Dia \(idx + 1)" : step.title)
-                    .font(.subheadline.weight(.medium))
+                    .font(.body.weight(.medium))
                     .lineLimit(1)
-                Text(stepKindLabel(step.kind))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Image(systemName: stepKindIcon(step.kind))
+                        .font(.caption)
+                    Text(stepKindLabel(step.kind))
+                        .font(.subheadline)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.secondary)
             }
 
             Spacer(minLength: 0)
 
             if step.flagged_misclick || !step.check_note.isEmpty {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption2)
+                    .font(.callout)
                     .foregroundStyle(.orange)
+                    .fixedSize()
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }
@@ -459,12 +532,22 @@ struct MainStudioView: View {
 
         ToolbarItem(placement: .principal) {
             if store.screen == .editor && !store.showCoverEditor {
-                Picker("", selection: $store.editorMode) {
-                    Text(store.l10n.t("mode_slide", fallback: "Dia")).tag(GSEditorMode.slide)
-                    Text(store.l10n.t("mode_document", fallback: "Document")).tag(GSEditorMode.document)
+                // Custom icon+label mode capsule: zero truncation on macOS 26 Tahoe!
+                HStack(spacing: 2) {
+                    toolbarModePill(
+                        mode: .slide,
+                        icon: "rectangle.on.rectangle",
+                        title: store.l10n.t("mode_slide", fallback: "Dia")
+                    )
+                    toolbarModePill(
+                        mode: .document,
+                        icon: "doc.richtext",
+                        title: store.l10n.t("mode_document", fallback: "Document")
+                    )
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 174)
+                .padding(3)
+                .background(.primary.opacity(0.06), in: Capsule())
+                .fixedSize()
             }
         }
 
@@ -483,13 +566,15 @@ struct MainStudioView: View {
                                 .stroke(store.appTint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                                 .rotationEffect(.degrees(-90))
                         }
-                        .frame(width: 14, height: 14)
+                        .frame(width: 15, height: 15)
 
                         Text("\(Int((task.progress * 100).rounded()))%")
-                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .font(.callout.weight(.semibold).monospacedDigit())
+                            .lineLimit(1)
+                            .frame(minWidth: 36, alignment: .trailing)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 6)
                 }
                 .buttonStyle(.bordered)
                 .popover(isPresented: $showActivityPopover, arrowEdge: .bottom) {
@@ -502,19 +587,24 @@ struct MainStudioView: View {
                 let activePreset = store.snapshot.settings.ai.builtin_preset
                 let isAIReady = store.snapshot.ai_installed[activePreset] ?? false
 
-                // Explicit title + status dot pill (never collapses to bare mystery icon!)
+                // Explicit icon + title + status dot pill (never collapses to bare mystery icon!)
                 Button {
                     aiContextDraft = store.snapshot.project.ai_context
                     showAIPopover.toggle()
                 } label: {
                     HStack(spacing: 6) {
-                        Circle()
-                            .fill(isAIReady ? Color.green : Color.secondary.opacity(0.45))
-                            .frame(width: 7, height: 7)
+                        Image(systemName: "sparkles")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(isAIReady ? store.appTint : Color.secondary)
                         Text(store.l10n.t("ai_assistant", fallback: "Schrijfhulp"))
-                            .font(.subheadline.weight(.medium))
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Circle()
+                            .fill(isAIReady ? Color.green : Color.secondary.opacity(0.4))
+                            .frame(width: 6, height: 6)
                         Image(systemName: "chevron.down")
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 6)
@@ -531,13 +621,11 @@ struct MainStudioView: View {
                     store.lastExportResult = nil
                     store.showExportSheet = true
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.subheadline.weight(.semibold))
-                        Text(store.l10n.t("export", fallback: "Exporteren"))
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .padding(.horizontal, 6)
+                    Label(store.l10n.t("export", fallback: "Exporteren"), systemImage: "square.and.arrow.up")
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(store.appTint)
@@ -545,38 +633,73 @@ struct MainStudioView: View {
         }
     }
 
+    private func toolbarModePill(mode: GSEditorMode, icon: String, title: String) -> some View {
+        let active = (store.editorMode == mode)
+        return Button {
+            store.editorMode = mode
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.callout)
+                Text(title)
+                    .font(.callout.weight(active ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(active ? store.appTint : Color.primary.opacity(0.8))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                active ? Color(nsColor: .controlBackgroundColor) : Color.clear,
+                in: Capsule()
+            )
+            .shadow(color: active ? .black.opacity(0.09) : .clear, radius: 1.5, y: 1)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
     private func activityPopoverView(_ task: GSActiveTask) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Bezig…").font(.headline)
+                Text("Bezig…")
+                    .font(.headline)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Spacer()
                 Text("\(Int((task.progress * 100).rounded()))%")
-                    .font(.caption.weight(.bold).monospacedDigit())
+                    .font(.callout.weight(.bold).monospacedDigit())
                     .foregroundStyle(store.appTint)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             ProgressView(value: task.progress, total: 1.0)
                 .progressViewStyle(.linear)
                 .tint(store.appTint)
             Text(task.message)
-                .font(.caption)
+                .font(.callout)
                 .foregroundStyle(.secondary)
             if task.canCancel {
                 HStack {
                     Spacer()
-                    Button(store.l10n.t("cancel", fallback: "Annuleren")) {
+                    Button {
                         store.cancelActiveTask()
                         showActivityPopover = false
+                    } label: {
+                        Label(store.l10n.t("cancel", fallback: "Annuleren"), systemImage: "xmark")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.regular)
                 }
             }
         }
-        .padding(14)
-        .frame(width: 300)
+        .padding(16)
+        .frame(width: 330)
     }
 
-    // MARK: - Schrijfhulp Popover (100% Windows Parity, Zero Jargon!)
+    // MARK: - Schrijfhulp Popover (100% Windows Parity, Zero Jargon, Zero Wrapping!)
 
     private func aiPopoverContent(isAIReady: Bool, preset: String) -> some View {
         let sizeHint = switch preset {
@@ -585,23 +708,27 @@ struct MainStudioView: View {
         default: "~1,1 GB"
         }
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(store.l10n.t("ai_assistant", fallback: "Schrijfhulp"))
+                Label(store.l10n.t("ai_assistant", fallback: "Schrijfhulp"), systemImage: "sparkles")
                     .font(.headline)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Spacer()
                 Text(isAIReady ? "Klaar op deze Mac" : "Nog niet gedownload")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(isAIReady ? .green : .secondary)
-                    .padding(.horizontal, 8)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isAIReady ? Color.green : Color.secondary)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 3)
                     .background((isAIReady ? Color.green : Color.secondary).opacity(0.14), in: Capsule())
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             // Per-manual steering context (exact match with Windows!)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 Text(store.l10n.t("ai_ctx_label", fallback: "Context voor deze handleiding (optioneel)"))
-                    .font(.caption)
+                    .font(.callout.weight(.medium))
                     .foregroundStyle(.secondary)
                 TextField(
                     store.l10n.t("ai_ctx_ph", fallback: "Bijv. doelgroep, onderwerp of waar de nadruk op moet liggen…"),
@@ -609,7 +736,7 @@ struct MainStudioView: View {
                     axis: .vertical
                 )
                 .textFieldStyle(.roundedBorder)
-                .font(.caption)
+                .font(.body)
                 .lineLimit(2...3)
                 .onChange(of: aiContextDraft) { _, val in
                     if val != store.snapshot.project.ai_context {
@@ -620,7 +747,7 @@ struct MainStudioView: View {
 
             // Exact same 3 options in exact same order as Windows!
             popoverActionRow(
-                icon: "eye",
+                icon: "sparkle.magnifyingglass",
                 title: store.l10n.t("ai_quick_title", fallback: "Snelle foto-controle"),
                 badge: store.l10n.t("ai_quick_badge", fallback: "Direct · zonder AI"),
                 desc: store.l10n.t("ai_quick_desc", fallback: "Leest gemiste knopnamen uit je foto's en markeert dubbele klikken of foutjes."),
@@ -644,7 +771,7 @@ struct MainStudioView: View {
             }
 
             popoverActionRow(
-                icon: "pencil.line",
+                icon: "sparkles",
                 title: isAIReady
                     ? "Alles herschrijven met AI"
                     : "AI-schrijfhulp downloaden",
@@ -660,18 +787,22 @@ struct MainStudioView: View {
 
             HStack {
                 Spacer()
-                Button(store.l10n.t("ai_settings_link", fallback: "Taalmodel & schrijfstijl…")) {
+                Button {
                     showAIPopover = false
                     store.settingsSection = .ai
                     openSettings()
+                } label: {
+                    Label(store.l10n.t("ai_settings_link", fallback: "Taalmodel & schrijfstijl…"), systemImage: "slider.horizontal.3")
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.plain)
-                .font(.caption.weight(.medium))
                 .foregroundStyle(store.appTint)
             }
         }
-        .padding(14)
-        .frame(width: 344)
+        .padding(16)
+        .frame(width: 400)
     }
 
     private func popoverActionRow(
@@ -683,34 +814,40 @@ struct MainStudioView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .top, spacing: 11) {
                 Image(systemName: icon)
-                    .font(.subheadline)
-                    .foregroundStyle(accentBadge ? store.appTint : .secondary)
-                    .frame(width: 28, height: 28)
-                    .background((accentBadge ? store.appTint : Color.secondary).opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                    .font(.title3)
+                    .foregroundStyle(accentBadge ? store.appTint : Color.secondary)
+                    .frame(width: 34, height: 34)
+                    .background((accentBadge ? store.appTint : Color.secondary).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .fixedSize()
 
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack {
-                        Text(title).font(.subheadline.weight(.semibold))
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
                         Spacer(minLength: 4)
                         Text(badge)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(accentBadge ? store.appTint : .secondary)
-                            .padding(.horizontal, 6)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(accentBadge ? store.appTint : Color.secondary)
+                            .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background((accentBadge ? store.appTint : Color.secondary).opacity(0.12), in: Capsule())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     Text(desc)
-                        .font(.caption)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(9)
+            .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -723,12 +860,12 @@ struct MainStudioView: View {
             store.appTint.opacity(0.12).ignoresSafeArea()
             VStack(spacing: 10) {
                 Image(systemName: "arrow.down.doc.fill")
-                    .font(.system(size: 40))
+                    .font(.system(size: 42))
                     .foregroundStyle(store.appTint)
                 Text(store.l10n.t("drop_title", fallback: "Laat los om te openen in GuideSlide"))
                     .font(.title3.weight(.bold))
                 Text(store.l10n.t("drop_sub", fallback: "Ondersteunt .guideslide-handleidingen, .gsconfig-instellingen en afbeeldingen (.png / .jpg)"))
-                    .font(.subheadline)
+                    .font(.body)
                     .foregroundStyle(.secondary)
             }
             .padding(28)
@@ -742,47 +879,58 @@ struct MainStudioView: View {
     }
 
     private func toastPill(_ toast: GSToast) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 11) {
             Image(systemName: toast.kind == "error" ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(toast.kind == "error" ? .red : .green)
+                .font(.title3)
+                .foregroundStyle(toast.kind == "error" ? Color.red : Color.green)
+                .fixedSize()
             VStack(alignment: .leading, spacing: 2) {
-                Text(toast.title).font(.caption.weight(.bold))
-                Text(toast.message).font(.caption).foregroundStyle(.secondary)
+                Text(toast.title)
+                    .font(.callout.weight(.bold))
+                Text(toast.message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            Spacer(minLength: 4)
             Button {
                 store.toast = nil
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption2)
+                    .font(.callout)
                     .padding(4)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .fixedSize()
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(maxWidth: 380, alignment: .leading)
+        .padding(.vertical, 11)
+        .frame(maxWidth: 400, alignment: .leading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.1)))
         .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
     }
 
     private var emptyManualView: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 18) {
             Image(systemName: "sparkles.rectangle.stack")
-                .font(.system(size: 46))
+                .font(.system(size: 50))
                 .foregroundStyle(store.appTint)
             Text(store.l10n.t("start_new_manual", fallback: "Begin een nieuwe handleiding"))
                 .font(.title.weight(.bold))
             Text(store.l10n.t("empty_desc", fallback: "Klik op Start opname en doorloop rustig je stappen. GuideSlide legt elke klik en invoer automatisch vast als een kant-en-klare handleiding."))
+                .font(.body)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: 460)
+                .frame(maxWidth: 480)
             HStack(spacing: 12) {
                 Button {
                     store.startRecording(freshManual: false)
                 } label: {
                     Label(store.l10n.t("start_recording", fallback: "Start opname"), systemImage: "record.circle")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(store.appTint)
@@ -793,6 +941,8 @@ struct MainStudioView: View {
                     store.openEditorForCurrentGuide()
                 } label: {
                     Label(store.l10n.t("view_example", fallback: "Voorbeeld bekijken"), systemImage: "doc.richtext")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
@@ -801,6 +951,8 @@ struct MainStudioView: View {
                     store.pickManualImport()
                 } label: {
                     Label(store.l10n.t("import_manual", fallback: "Handleiding importeren…"), systemImage: "square.and.arrow.down")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
@@ -818,6 +970,17 @@ struct MainStudioView: View {
         case "TypeText": return store.l10n.t("kind_type", fallback: "Typen")
         case "Shortcut": return store.l10n.t("kind_shortcut", fallback: "Sneltoets")
         default: return store.l10n.t("kind_note", fallback: "Notitie")
+        }
+    }
+
+    private func stepKindIcon(_ kind: String) -> String {
+        switch kind {
+        case "LeftClick": return "cursorarrow.click"
+        case "RightClick": return "contextualmenu.and.cursorarrow"
+        case "DoubleClick": return "cursorarrow.click.2"
+        case "TypeText": return "keyboard"
+        case "Shortcut": return "command"
+        default: return "note.text"
         }
     }
 
@@ -862,14 +1025,17 @@ private struct StepDetailView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Band 1: Compact Step Header Strip (28pt)
-            HStack(spacing: 8) {
+            // Band 1: Comfortable Step Header Strip (regular controls, icons, zero shift!)
+            HStack(spacing: 10) {
                 Text("\(store.l10n.t("dia_badge", fallback: "DIA").uppercased()) \(index + 1)")
-                    .font(.caption.weight(.bold).monospacedDigit())
+                    .font(.callout.weight(.bold).monospacedDigit())
                     .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .frame(minWidth: 64)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(store.snapshot.settings.branding.swiftUIColor, in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
 
                 Picker("", selection: Binding(
                     get: { step.kind },
@@ -878,27 +1044,28 @@ private struct StepDetailView: View {
                         store.dispatch("update_step", payload: ["step_id": step.id, "kind": k])
                     }
                 )) {
-                    Text(store.l10n.t("kind_click", fallback: "Klik")).tag("LeftClick")
-                    Text(store.l10n.t("kind_right_click", fallback: "Rechtsklik")).tag("RightClick")
-                    Text(store.l10n.t("kind_double_click", fallback: "Dubbelklik")).tag("DoubleClick")
-                    Text(store.l10n.t("kind_type", fallback: "Typen")).tag("TypeText")
-                    Text(store.l10n.t("kind_shortcut", fallback: "Sneltoets")).tag("Shortcut")
-                    Text(store.l10n.t("kind_note", fallback: "Notitie")).tag("ManualNote")
+                    Label(store.l10n.t("kind_click", fallback: "Klik"), systemImage: "cursorarrow.click").tag("LeftClick")
+                    Label(store.l10n.t("kind_right_click", fallback: "Rechtsklik"), systemImage: "contextualmenu.and.cursorarrow").tag("RightClick")
+                    Label(store.l10n.t("kind_double_click", fallback: "Dubbelklik"), systemImage: "cursorarrow.click.2").tag("DoubleClick")
+                    Label(store.l10n.t("kind_type", fallback: "Typen"), systemImage: "keyboard").tag("TypeText")
+                    Label(store.l10n.t("kind_shortcut", fallback: "Sneltoets"), systemImage: "command").tag("Shortcut")
+                    Label(store.l10n.t("kind_note", fallback: "Notitie"), systemImage: "note.text").tag("ManualNote")
                 }
                 .labelsHidden()
-                .controlSize(.small)
-                .frame(width: 118)
+                .controlSize(.regular)
+                .frame(width: 156)
+                .fixedSize(horizontal: true, vertical: false)
 
                 if !step.ui_info.app_name.isEmpty {
-                    Text("in \(step.ui_info.app_name)")
-                        .font(.caption)
+                    Label(step.ui_info.app_name, systemImage: "macwindow")
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
 
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Button {
                         flushNow()
                         if index > 0 {
@@ -906,7 +1073,7 @@ private struct StepDetailView: View {
                         }
                     } label: { Image(systemName: "chevron.up") }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.regular)
                     .disabled(index == 0)
                     .help("Dia naar boven verplaatsen")
 
@@ -917,7 +1084,7 @@ private struct StepDetailView: View {
                         }
                     } label: { Image(systemName: "chevron.down") }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.regular)
                     .disabled(index + 1 >= store.snapshot.project.steps.count)
                     .help("Dia naar beneden verplaatsen")
 
@@ -926,7 +1093,7 @@ private struct StepDetailView: View {
                         store.dispatch("duplicate_step", payload: ["step_id": step.id], invalidateAllImages: true)
                     } label: { Image(systemName: "plus.square.on.square") }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.regular)
                     .help("Dia dupliceren")
 
                     Button(role: .destructive) {
@@ -934,44 +1101,51 @@ private struct StepDetailView: View {
                         store.dispatch("delete_step", payload: ["step_id": step.id], invalidateAllImages: true)
                     } label: { Image(systemName: "trash") }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.regular)
                     .help("Dia verwijderen")
                 }
+                .fixedSize()
             }
 
             // Band 2: Optional Photo-Check / Privacy Callout (shows for warnings AND privacy tips!)
             if !step.check_note.isEmpty || step.flagged_misclick {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption)
+                        .font(.callout)
                         .foregroundStyle(.orange)
+                        .fixedSize()
                     Text(step.check_note.isEmpty ? "Controleer deze dia even op juistheid." : step.check_note)
-                        .font(.caption)
+                        .font(.callout)
                         .lineLimit(2)
-                    Spacer()
-                    Button(store.l10n.t("ignore", fallback: "Negeer")) {
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button {
                         store.dispatch("dismiss_step_warning", payload: ["step_id": step.id])
+                    } label: {
+                        Label(store.l10n.t("ignore", fallback: "Negeer"), systemImage: "xmark")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .controlSize(.regular)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
 
-            // Band 3: Compact Editorial Title + Description (debounced save, zero lag!)
+            // Band 3: Readable Editorial Title + Invariant 2-Line Description (ZERO vertical canvas jump!)
             VStack(alignment: .leading, spacing: 3) {
                 TextField(store.l10n.t("slide_title_ph", fallback: "Titel van deze dia…"), text: $title)
                     .textFieldStyle(.plain)
-                    .font(.title3.weight(.bold))
+                    .font(.title2.weight(.bold))
                     .onChange(of: title) { _, _ in scheduleSave() }
 
                 TextField(store.l10n.t("slide_desc_ph", fallback: "Voeg een korte uitleg toe voor de lezer…"), text: $desc, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.callout)
+                    .font(.body)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1...2)
+                    .lineLimit(2...2)
                     .onChange(of: desc) { _, _ in scheduleSave() }
             }
 
@@ -980,39 +1154,44 @@ private struct StepDetailView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .layoutPriority(1)
 
-            // Band 5: Compact Tip Callout (30pt)
-            HStack(spacing: 8) {
+            // Band 5: Readable Tip Callout
+            HStack(spacing: 9) {
                 Image(systemName: "lightbulb.fill")
-                    .font(.caption)
+                    .font(.body)
                     .foregroundStyle(tip.isEmpty ? Color.secondary.opacity(0.55) : Color.orange)
+                    .fixedSize()
                 TextField(store.l10n.t("slide_tip_ph", fallback: "Tip of aandachtspunt toevoegen (optioneel)…"), text: $tip)
                     .textFieldStyle(.plain)
-                    .font(.caption)
+                    .font(.callout)
                     .onChange(of: tip) { _, _ in scheduleSave() }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
-            // Band 6: Pinned Bottom Stepper Footer (28pt — ALWAYS visible, NEVER scrolls away!)
+            // Band 6: Pinned Bottom Stepper Footer (regular controls, ALWAYS visible, NEVER scrolls away!)
             HStack {
                 Button {
                     flushNow()
                     store.selectStepRelative(-1)
                 } label: {
                     Label(store.l10n.t("prev", fallback: "Vorige"), systemImage: "chevron.left")
-                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.regular)
                 .disabled(index == 0)
                 .help("Vorige dia (⌘[)")
 
                 Spacer()
 
                 Text("\(index + 1) / \(store.snapshot.project.steps.count)")
-                    .font(.caption.weight(.medium).monospacedDigit())
+                    .font(.callout.weight(.medium).monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(minWidth: 68)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 Spacer()
 
@@ -1020,21 +1199,21 @@ private struct StepDetailView: View {
                     flushNow()
                     store.selectStepRelative(1)
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Text(store.l10n.t("next", fallback: "Volgende"))
-                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
                         Image(systemName: "chevron.right")
-                            .font(.caption2)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.regular)
                 .disabled(index + 1 >= store.snapshot.project.steps.count)
                 .help("Volgende dia (⌘])")
             }
         }
         .padding(.horizontal, 22)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: 1080, maxHeight: .infinity)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
@@ -1102,10 +1281,13 @@ private struct CoverEditorView: View {
     @State private var saveTask: Task<Void, Never>?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(store.l10n.t("cover_page", fallback: "Voorblad").uppercased())
-                    .font(.caption.weight(.bold))
+        let rawSlide1 = store.l10n.t("to_slide_1", fallback: "Naar dia 1")
+        let cleanSlide1 = rawSlide1.replacingOccurrences(of: " →", with: "")
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Label(store.l10n.t("cover_page", fallback: "Voorblad").uppercased(), systemImage: "doc.richtext.fill")
+                    .font(.callout.weight(.bold))
                     .foregroundStyle(.secondary)
 
                 TextField(store.l10n.t("cover_title_ph", fallback: "Titel van je handleiding…"), text: $title)
@@ -1121,22 +1303,23 @@ private struct CoverEditorView: View {
 
                 Divider()
 
-                Text("Inleiding")
-                    .font(.caption.weight(.semibold))
+                Label("Inleiding", systemImage: "text.alignleft")
+                    .font(.callout.weight(.semibold))
                     .foregroundStyle(.secondary)
                 TextEditor(text: $intro)
                     .font(.body)
-                    .frame(minHeight: 110)
-                    .padding(6)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.primary.opacity(0.1)))
+                    .frame(minHeight: 120)
+                    .padding(8)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.primary.opacity(0.1)))
                     .onChange(of: intro) { _, _ in scheduleSave() }
 
-                Text(store.l10n.t("ai_ctx_label", fallback: "Context voor deze handleiding (optioneel)"))
-                    .font(.caption.weight(.semibold))
+                Label(store.l10n.t("ai_ctx_label", fallback: "Context voor deze handleiding (optioneel)"), systemImage: "sparkles")
+                    .font(.callout.weight(.semibold))
                     .foregroundStyle(.secondary)
                 TextField(store.l10n.t("ai_ctx_ph", fallback: "Bijv. doelgroep, onderwerp of waar de nadruk op moet liggen…"), text: $aiCtx)
                     .textFieldStyle(.roundedBorder)
+                    .font(.body)
                     .onChange(of: aiCtx) { _, _ in scheduleSave() }
 
                 if let first = store.snapshot.project.steps.first {
@@ -1144,15 +1327,21 @@ private struct CoverEditorView: View {
                         flushNow()
                         store.selectStep(first.id)
                     } label: {
-                        Text(store.l10n.t("to_slide_1", fallback: "Naar dia 1 →"))
+                        HStack(spacing: 6) {
+                            Text(cleanSlide1)
+                                .lineLimit(1)
+                            Image(systemName: "arrow.right")
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(store.appTint)
-                    .padding(.top, 8)
+                    .controlSize(.large)
+                    .padding(.top, 6)
                 }
             }
             .padding(28)
-            .frame(maxWidth: 760)
+            .frame(maxWidth: 780)
             .frame(maxWidth: .infinity)
         }
         .onAppear {
@@ -1209,18 +1398,22 @@ private struct DocumentOverviewView: View {
             LazyVStack(alignment: .leading, spacing: 18) {
                 // Cover Card
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
+                    HStack(spacing: 10) {
                         RoundedRectangle(cornerRadius: 2)
                             .fill(store.snapshot.settings.branding.swiftUIColor)
-                            .frame(width: 4, height: 26)
+                            .frame(width: 4, height: 28)
                         Text(store.snapshot.project.title)
                             .font(.title.weight(.bold))
-                        Spacer()
-                        Button("Voorblad bewerken") {
+                        Spacer(minLength: 8)
+                        Button {
                             store.selectCover()
+                        } label: {
+                            Label("Voorblad bewerken", systemImage: "pencil")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                     }
                     if !store.snapshot.project.subtitle.isEmpty {
                         Text(store.snapshot.project.subtitle)
@@ -1233,27 +1426,33 @@ private struct DocumentOverviewView: View {
                             .padding(.top, 4)
                     }
                 }
-                .padding(18)
+                .padding(20)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
 
                 ForEach(Array(store.snapshot.project.steps.enumerated()), id: \.element.id) { idx, step in
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
+                    VStack(alignment: .leading, spacing: 11) {
+                        HStack(spacing: 10) {
                             Text("Dia \(idx + 1)")
-                                .font(.caption.weight(.bold))
+                                .font(.callout.weight(.bold).monospacedDigit())
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
+                                .lineLimit(1)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3.5)
                                 .background(store.snapshot.settings.branding.swiftUIColor, in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
                             Text(step.title)
-                                .font(.headline)
-                            Spacer()
-                            Button("Bewerken") {
+                                .font(.title3.weight(.semibold))
+                            Spacer(minLength: 8)
+                            Button {
                                 store.selectStep(step.id)
+                            } label: {
+                                Label("Bewerken", systemImage: "pencil")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .controlSize(.regular)
                         }
 
                         if !step.description.isEmpty {
@@ -1268,13 +1467,18 @@ private struct DocumentOverviewView: View {
                         }
 
                         if !step.tip.isEmpty {
-                            Label(step.tip, systemImage: "lightbulb.fill")
-                                .font(.subheadline)
-                                .padding(8)
-                                .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "lightbulb.fill")
+                                    .foregroundStyle(.orange)
+                                Text(step.tip)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .font(.callout)
+                            .padding(10)
+                            .background(.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 9))
                         }
                     }
-                    .padding(16)
+                    .padding(18)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
                 }
@@ -1286,7 +1490,7 @@ private struct DocumentOverviewView: View {
     }
 }
 
-// MARK: - Calm Apple-HIG Permission Onboarding Sheet (Zero Jargon + Live Polling!)
+// MARK: - Calm Apple-HIG Permission Onboarding Sheet (Zero Jargon + 1-Click TCC Refresh & Relaunch!)
 
 private struct PermissionsSheetView: View {
     @Bindable var store: GuideSlideStore
@@ -1300,20 +1504,23 @@ private struct PermissionsSheetView: View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 12) {
                 Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 32))
+                    .font(.system(size: 36))
                     .foregroundStyle(store.appTint)
-                VStack(alignment: .leading, spacing: 2) {
+                    .fixedSize()
+                VStack(alignment: .leading, spacing: 3) {
                     Text("Klaarzetten voor opnemen")
-                        .font(.title3.weight(.bold))
+                        .font(.title2.weight(.bold))
                     Text("Alles blijft veilig op je eigen Mac — er wordt niets verstuurd.")
-                        .font(.caption)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            VStack(spacing: 10) {
+            VStack(spacing: 12) {
                 permissionCard(
                     title: "Schermopname",
+                    icon: "rectangle.dashed.badge.record",
                     desc: "Maakt automatisch scherpe afbeeldingen van elke stap.",
                     granted: hasScreen
                 ) {
@@ -1325,7 +1532,8 @@ private struct PermissionsSheetView: View {
 
                 permissionCard(
                     title: "Toegankelijkheid",
-                    desc: "Herken automatisch op welke knop of veld je klikt voor duidelijke uitleg.",
+                    icon: "hand.tap.fill",
+                    desc: "Herkent automatisch op welke knop of veld je klikt voor duidelijke uitleg.",
                     granted: hasAccess
                 ) {
                     if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
@@ -1334,30 +1542,72 @@ private struct PermissionsSheetView: View {
                 }
             }
 
-            Text("Staat het vinkje al aan na een update? Zet de schakelaar kort uit en weer aan, of start GuideSlide opnieuw.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            // Clear 1-click recovery box for macOS's stale-signature-after-update TCC quirk!
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(store.appTint)
+                        .padding(.top, 1)
+                    Text("Staat GuideSlide al aan in Systeeminstellingen (bijv. na een update) of heb je net Schermopname aangezet? Gebruik een van de knoppen hieronder zodat macOS de toestemming direct oppakt.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
-            HStack {
+                HStack(spacing: 10) {
+                    Button {
+                        store.resetPermissionsAndRelaunch()
+                    } label: {
+                        Label("Vernieuw toestemming & herstart", systemImage: "arrow.triangle.2.circlepath")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+
+                    Button {
+                        store.relaunchApp()
+                    } label: {
+                        Label("GuideSlide herstarten", systemImage: "arrow.clockwise")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+            HStack(spacing: 12) {
                 Button(store.l10n.t("cancel", fallback: "Annuleren")) {
                     dismiss()
                 }
+                .controlSize(.regular)
+                .fixedSize(horizontal: true, vertical: false)
                 .keyboardShortcut(.cancelAction)
 
                 Spacer()
 
-                Button(store.l10n.t("start_recording", fallback: "Start opname")) {
+                Button {
                     let fresh = store.pendingRecordFreshManual
                     dismiss()
                     store.startRecording(freshManual: fresh)
+                } label: {
+                    Label(store.l10n.t("start_recording", fallback: "Start opname"), systemImage: "record.circle.fill")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(store.appTint)
+                .controlSize(.large)
                 .disabled(!(hasScreen && hasAccess))
             }
         }
-        .padding(22)
-        .frame(width: 490)
+        .padding(24)
+        .frame(width: 560)
         .onAppear {
             refreshPermissions()
             pollTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { _ in
@@ -1378,28 +1628,45 @@ private struct PermissionsSheetView: View {
         hasAccess = MacRecorderService.hasAccessibilityPermission()
     }
 
-    private func permissionCard(title: String, desc: String, granted: Bool, action: @escaping () -> Void) -> some View {
+    private func permissionCard(title: String, icon: String, desc: String, granted: Bool, action: @escaping () -> Void) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: granted ? "checkmark.circle.fill" : "circle.dashed")
-                .font(.title3)
-                .foregroundStyle(granted ? .green : .orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.semibold))
-                Text(desc).font(.caption).foregroundStyle(.secondary)
+            Image(systemName: granted ? "checkmark.circle.fill" : icon)
+                .font(.title2)
+                .foregroundStyle(granted ? Color.green : Color.orange)
+                .frame(width: 34, height: 34)
+                .background((granted ? Color.green : Color.orange).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .fixedSize()
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.headline)
+                Text(desc)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer()
-            if granted {
-                Text("Toegestaan")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.green)
-            } else {
-                Button("Open instellingen", action: action)
+            Spacer(minLength: 8)
+            Group {
+                if granted {
+                    Label("Toegestaan", systemImage: "checkmark.circle.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Button(action: action) {
+                        Label("Open instellingen", systemImage: "arrow.up.forward.app")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.regular)
+                }
             }
+            .frame(minWidth: 162, alignment: .trailing)
         }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.08)))
+        .padding(14)
+        .frame(minHeight: 68)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(.primary.opacity(0.08)))
     }
 }

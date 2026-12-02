@@ -30,7 +30,7 @@ struct GuideSlideApp: App {
     var body: some Scene {
         WindowGroup {
             MainStudioView(store: store)
-                .frame(minWidth: 1020, minHeight: 660)
+                .frame(minWidth: 1080, minHeight: 680)
                 .environment(\.layoutDirection, store.l10n.layoutDirection)
                 .preferredColorScheme(store.snapshot.settings.dark_mode ? .dark : .light)
                 .tint(store.appTint)
@@ -47,94 +47,118 @@ struct GuideSlideApp: App {
                     }
                 }
         }
-        .defaultSize(width: 1280, height: 820)
+        .defaultSize(width: 1320, height: 840)
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button(store.l10n.t("new_recording", fallback: "Nieuwe opname")) {
+                Button {
                     store.startRecording(freshManual: true)
+                } label: {
+                    Label(store.l10n.t("new_recording", fallback: "Nieuwe opname"), systemImage: "record.circle")
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
 
-                Button(store.l10n.t("import_manual", fallback: "Handleiding importeren…")) {
+                Button {
                     store.pickManualImport()
+                } label: {
+                    Label(store.l10n.t("import_manual", fallback: "Handleiding importeren…"), systemImage: "square.and.arrow.down")
                 }
                 .keyboardShortcut("o", modifiers: .command)
 
-                Button(store.l10n.t("export", fallback: "Exporteren") + "…") {
+                Button {
                     store.flushPendingTextEdits()
                     store.lastExportResult = nil
                     store.showExportSheet = true
+                } label: {
+                    Label(store.l10n.t("export", fallback: "Exporteren") + "…", systemImage: "square.and.arrow.up")
                 }
                 .keyboardShortcut("e", modifiers: .command)
             }
 
             CommandGroup(replacing: .saveItem) {
-                Button(store.l10n.t("saved", fallback: "Opslaan")) {
+                Button {
                     store.flushPendingTextEdits()
                     store.dispatch("save_now", showMessageToast: true)
+                } label: {
+                    Label(store.l10n.t("saved", fallback: "Opslaan"), systemImage: "square.and.arrow.down.on.square")
                 }
                 .keyboardShortcut("s", modifiers: .command)
             }
 
             // Respect native NSTextView undo/redo when typing inside a text field!
             CommandGroup(replacing: .undoRedo) {
-                Button("Ongedaan maken") {
+                Button {
                     if isEditingTextField {
                         NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
                     } else {
                         store.flushPendingTextEdits()
                         store.dispatch("undo", invalidateAllImages: true)
                     }
+                } label: {
+                    Label("Ongedaan maken", systemImage: "arrow.uturn.backward")
                 }
                 .keyboardShortcut("z", modifiers: .command)
 
-                Button("Opnieuw uitvoeren") {
+                Button {
                     if isEditingTextField {
                         NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
                     } else {
                         store.flushPendingTextEdits()
                         store.dispatch("redo", invalidateAllImages: true)
                     }
+                } label: {
+                    Label("Opnieuw uitvoeren", systemImage: "arrow.uturn.forward")
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
             }
 
             CommandGroup(replacing: .pasteboard) {
-                Button("Knippen") {
+                Button {
                     NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil)
+                } label: {
+                    Label("Knippen", systemImage: "scissors")
                 }
                 .keyboardShortcut("x", modifiers: .command)
 
-                Button("Kopiëren") {
+                Button {
                     NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
+                } label: {
+                    Label("Kopiëren", systemImage: "doc.on.doc")
                 }
                 .keyboardShortcut("c", modifiers: .command)
 
-                Button("Plakken") {
+                Button {
                     if isEditingTextField {
                         NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
                     } else if !store.pasteImageFromClipboard() {
                         NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
                     }
+                } label: {
+                    Label("Plakken", systemImage: "doc.on.clipboard")
                 }
                 .keyboardShortcut("v", modifiers: .command)
 
-                Button("Afbeelding op dia plakken") {
+                Button {
                     _ = store.pasteImageFromClipboard()
+                } label: {
+                    Label("Afbeelding op dia plakken", systemImage: "photo.on.rectangle")
                 }
                 .keyboardShortcut("v", modifiers: [.command, .shift])
             }
 
             // Safe slide navigation shortcuts that NEVER hijack macOS Option+Arrow word navigation!
             CommandMenu("Navigatie") {
-                Button(store.l10n.t("prev", fallback: "Vorige dia")) {
+                Button {
                     store.selectStepRelative(-1)
+                } label: {
+                    Label(store.l10n.t("prev", fallback: "Vorige dia"), systemImage: "chevron.left")
                 }
                 .keyboardShortcut("[", modifiers: .command)
 
-                Button(store.l10n.t("next", fallback: "Volgende dia")) {
+                Button {
                     store.selectStepRelative(1)
+                } label: {
+                    Label(store.l10n.t("next", fallback: "Volgende dia"), systemImage: "chevron.right")
                 }
                 .keyboardShortcut("]", modifiers: .command)
             }

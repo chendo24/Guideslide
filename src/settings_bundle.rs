@@ -410,6 +410,8 @@ pub fn import_settings_bundle_into(
         "De instellingen in dit bestand zijn beschadigd of onvolledig.".to_string()
     })?;
     settings.ensure_profiles_consistent();
+    // Never import another user's personal recording consent from a shared .gsconfig bundle!
+    settings.recording_consent_given = false;
 
     // 3. Sanitize & deduplicate every profile ID case-insensitively (safe on Windows NTFS & APFS!)
     let mut used_ids_lower: HashSet<String> = HashSet::new();
@@ -552,6 +554,8 @@ pub fn import_settings_bundle_into(
 
     settings.ui_theme_v3 = true;
     settings.ensure_profiles_consistent();
+    // Never import another user's personal recording consent from a shared .gsconfig bundle!
+    settings.recording_consent_given = false;
 
     Ok((settings, summary))
 }
@@ -623,6 +627,8 @@ mod tests {
             },
             default_crop_mode: CropMode::ActiveWindow,
             capture_shortcuts: false,
+            recording_consent_given: false,
+            capture_typing: true,
             dark_mode: true,
             ui_theme_v3: true,
             mp4_quality: Mp4Quality::Qhd1440p,
@@ -631,6 +637,8 @@ mod tests {
             language: "de".to_string(),
         };
         settings.ensure_profiles_consistent();
+    // Never import another user's personal recording consent from a shared .gsconfig bundle!
+    settings.recording_consent_given = false;
 
         assert_eq!(
             suggested_export_filename(&settings),

@@ -327,7 +327,7 @@ jobs:
             "version": "${VER}",
             "tag": "${TAG}",
             "published_at": "${PUBLISHED_AT}",
-            "notes": "GuideSlide ${TAG} voor Windows en macOS: verbeterde 1-scherm Mac-editor met vloeiende live zoom, overzichtelijke Instellingen met directe download-voortgang, gelijke indeling tussen Windows en macOS en vele bugfixes.",
+            "notes": "GuideSlide ${TAG} voor Windows en macOS: strak nieuw Apple-app-icoon zonder witte rand, grotere en stabielere UI zonder verspringende knoppen, meer iconen, 1-klik toestemming vernieuwen op macOS en expliciet toestemmingsscherm op Windows.",
             "release_url": "https://github.com/${REPO}/releases/tag/${TAG}",
             "installer": {
               "name": "${INST_FILE}",
@@ -373,11 +373,10 @@ jobs:
           - **macOS Apple Silicon (M1/M2/M3/M4):** \`${MAC_FILE}\` — native SwiftUI + Rust app met Metal GPU AI, ScreenCaptureKit, Apple Vision OCR & hardware H.264-video
 
           ### Nieuw in ${TAG}
-          - **1-scherm Mac-editor zonder scrollen**: De foto schaalt automatisch mee met het venster zodat titel, foto, zoombalk, tip en Vorige/Volgende altijd in één beeld passen.
-          - **Live vloeiende zoom & interactief canvas**: De zoom-slider (1,0×–5,0×), pinch-to-zoom, klikpunt, kader en privacy-vervaging werken direct live op de foto.
-          - **Native macOS Instellingen**: Vaste zijbalk (geen afgekorte tabs meer), duidelijke download-voortgang direct op de rij zelf met Annuleren-knop, en geen technisch jargon in de app.
-          - **100% gelijke indeling & keuzes op Windows en macOS**: Identieke zijbalk, schrijfhulp, export-kaarten en instellingen.
-          - **Stabiliteit & Mac-bugfixes**: Betrouwbaar wisselen tussen dia's, betere opname zonder systeemmeldingen, werkende macOS OTA-updater en snellere weergave.
+          - **Nieuw Apple-HIG app-icoon (macOS & Windows)**: Exact 824×824 squircle op 1024×1024 transparant canvas zonder witte rand, in precies dezelfde Dock-grootte als andere macOS-apps.
+          - **Volledig stabiele, grotere en icoonrijkere UI**: Geen verticaal afgebroken teksten (`Sjabloon:`) meer, geen verspringende knoppen of balken bij het klikken, strakke ☀/🌙 icoon-schakelaar naast Instellingen op zowel Mac als Windows, en goed leesbare macOS-knoppen.
+          - **1-klik toestemming vernieuwen op macOS**: Knop *Vernieuw toestemming & herstart* om verlopen macOS-toestemmingen na een update met één klik op te frissen.
+          - **Expliciet toestemmingsscherm op Windows**: Vraagt eerst netjes om toestemming vóórdat scherm- of klikopname start, met optionele keuze om typen/toetsenbord uit te schakelen voor alleen klik-opnames.
 
           ### Cross-platform & OTA
           - \`.guideslide\` handleidingen en \`.gsconfig\` sjablonen zijn 100% uitwisselbaar tussen Windows en macOS.

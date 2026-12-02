@@ -24,7 +24,7 @@ struct StepCanvasView: View {
     @State private var activeTool: GSCanvasTool = .focus
 
     // Live 60fps local interaction state (zero FFI round-trips while dragging!)
-    @State private var liveZoom: Double = 1.55
+    @State private var liveZoom: Double
     @State private var liveClickPos: CGPoint?
     @State private var dragStartStage: CGPoint?
     @State private var dragCurrentStage: CGPoint?
@@ -33,6 +33,17 @@ struct StepCanvasView: View {
     @State private var isPanning: Bool = false
     @State private var pinchBaseZoom: Double?
     @State private var zoomSaveTask: Task<Void, Never>?
+
+    init(store: GuideSlideStore, step: GSStep, stepNumber: Int) {
+        self.store = store
+        self.step = step
+        self.stepNumber = stepNumber
+        let initialImg = step.hasScreenshot
+            ? store.cachedStepImage(stepId: step.id, thumb: false, includeBlur: true)
+            : nil
+        _loadedImage = State(initialValue: initialImg)
+        _liveZoom = State(initialValue: Swift.min(Swift.max(Double(step.zoom_level), 1.0), 5.0))
+    }
 
     private var effectiveClickPos: CGPoint? {
         if let live = liveClickPos { return live }
@@ -247,9 +258,11 @@ struct StepCanvasView: View {
                                     removeBlur(at: idx)
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 15))
+                                        .font(.system(size: 17))
                                         .foregroundStyle(.white, .red)
                                         .shadow(radius: 2)
+                                        .padding(4)
+                                        .contentShape(Circle())
                                 }
                                 .buttonStyle(.plain)
                                 .help("Vervaging verwijderen")
@@ -279,185 +292,271 @@ struct StepCanvasView: View {
 
     private func stepBadge(number: Int, accent: Color) -> some View {
         Text("\(number)")
-            .font(.system(size: 11, weight: .bold).monospacedDigit())
+            .font(.system(size: 12, weight: .bold).monospacedDigit())
             .foregroundStyle(.white)
-            .padding(.horizontal, 6.5)
-            .padding(.vertical, 2)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
             .background(accent, in: Capsule())
             .overlay(Capsule().strokeBorder(.white, lineWidth: 1.5))
             .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
     }
 
-    // MARK: - ONE Unified Craft / Windows-Parity Media Dock Bar
+    // MARK: - ONE Unified Zero-Shift, Icon-Rich Craft / Windows-Parity Media Dock Bar
 
     private var unifiedMediaDock: some View {
         let isTyping = (step.kind == "TypeText")
-        let focusTitle = step.show_click_indicator
-            ? store.l10n.t("tool_clickpoint", fallback: "Klikpunt")
-            : store.l10n.t("tool_focus", fallback: "Focus")
+        let indicatorOn = isTyping ? step.effectiveFieldHighlight : step.show_click_indicator
+        let isZoomMode = (step.crop_mode == .smartZoom)
+        let hasBlurs = !step.blur_rects.isEmpty
+        let hasClearableBox = (!isTyping && step.effectiveFieldHighlight && step.ui_info.element_rect != nil)
+        let hasClearable = (hasBlurs || hasClearableBox)
 
-        return HStack(spacing: 6) {
-            // 1. Annotation tool segmented control (exact 3 tools like Windows: Klikpunt/Focus | Kader | Vervaag)
-            Picker("", selection: $activeTool) {
-                Text(focusTitle).tag(GSCanvasTool.focus)
-                Text(store.l10n.t("tool_box", fallback: "Kader")).tag(GSCanvasTool.fieldBox)
-                Text(store.l10n.t("tool_blur", fallback: "Vervaag")).tag(GSCanvasTool.blur)
+        return HStack(spacing: 8) {
+            // 1. Custom Icon + Label Tool Segmented Capsule (zero truncation on macOS Tahoe, zero shift!)
+            HStack(spacing: 2) {
+                dockToolPill(
+                    tool: .focus,
+                    icon: "scope",
+                    label: store.l10n.t("tool_clickpoint", fallback: "Klikpunt")
+                )
+                dockToolPill(
+                    tool: .fieldBox,
+                    icon: "rectangle.dashed",
+                    label: store.l10n.t("tool_box", fallback: "Kader")
+                )
+                dockToolPill(
+                    tool: .blur,
+                    icon: "eye.slash",
+                    label: store.l10n.t("tool_blur", fallback: "Vervaag")
+                )
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(width: 202)
+            .padding(3)
+            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .fixedSize()
 
-            // 2. Contextual indicator toggle (Cirkel aan/uit OR Kader aan/uit on TypeText, matching Windows!)
-            if isTyping {
-                Button {
+            // 2. Width-locked Indicator Toggle (Cirkel or Kader — invariant width, zero shift on click!)
+            Button {
+                if isTyping {
                     toggleFieldHighlight()
-                } label: {
-                    Label(
-                        step.effectiveFieldHighlight
-                            ? store.l10n.t("box_on", fallback: "Kader aan")
-                            : store.l10n.t("box_off", fallback: "Kader uit"),
-                        systemImage: step.effectiveFieldHighlight ? "rectangle.inset.filled" : "rectangle.dashed"
-                    )
-                    .font(.system(size: 11.5, weight: .medium))
-                    .lineLimit(1)
-                }
-                .buttonStyle(.bordered)
-                .tint(step.effectiveFieldHighlight ? store.appTint : .secondary)
-                .controlSize(.small)
-            } else {
-                Button {
+                } else {
                     toggleClickIndicator()
-                } label: {
-                    Label(
-                        step.show_click_indicator
-                            ? store.l10n.t("circle_on", fallback: "Cirkel aan")
-                            : store.l10n.t("circle_off", fallback: "Cirkel uit"),
-                        systemImage: step.show_click_indicator ? "circle.circle.fill" : "circle.dashed"
-                    )
-                    .font(.system(size: 11.5, weight: .medium))
-                    .lineLimit(1)
                 }
-                .buttonStyle(.bordered)
-                .tint(step.show_click_indicator ? store.appTint : .secondary)
-                .controlSize(.small)
-            }
-
-            Divider().frame(height: 18)
-
-            // 3. Framing 3-way control (Volledig | Venster | Zoom — exact match with Windows!)
-            Picker("", selection: Binding(
-                get: { step.crop_mode },
-                set: { nextMode in
-                    store.dispatch("update_step", payload: [
-                        "step_id": step.id,
-                        "crop_mode": nextMode.jsonValue
-                    ])
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: isTyping
+                          ? (indicatorOn ? "rectangle.inset.filled" : "rectangle.dashed")
+                          : (indicatorOn ? "circle.circle.fill" : "circle.dashed"))
+                        .font(.callout)
+                    Text(isTyping
+                         ? store.l10n.t("tool_box", fallback: "Kader")
+                         : "Cirkel")
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
                 }
-            )) {
-                Text(store.l10n.t("crop_full", fallback: "Volledig")).tag(GSCropMode.fullScreen)
-                Text(store.l10n.t("crop_window", fallback: "Venster")).tag(GSCropMode.activeWindow)
-                Text(store.l10n.t("crop_zoom", fallback: "Zoom")).tag(GSCropMode.smartZoom)
+                .frame(minWidth: 74)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(width: 180)
+            .buttonStyle(.bordered)
+            .tint(indicatorOn ? store.appTint : .secondary)
+            .controlSize(.regular)
+            .help(isTyping
+                  ? (indicatorOn ? "Kader uitschakelen" : "Kader inschakelen")
+                  : (indicatorOn ? "Klikcirkel verbergen" : "Klikcirkel tonen"))
 
-            // 4. Live 60fps Zoom slider (1.0x–5.0x, works on BOTH drag AND track click!)
-            if step.crop_mode == .smartZoom {
-                HStack(spacing: 4) {
-                    Slider(value: $liveZoom, in: 1.0...5.0, step: 0.05)
-                        .controlSize(.small)
-                        .frame(width: 92)
-                        .onChange(of: liveZoom) { _, newVal in
-                            if abs(Double(step.zoom_level) - newVal) > 0.01 {
-                                scheduleZoomCommit(newVal)
+            Divider().frame(height: 20)
+
+            // 3. Icon-rich 3-way Framing Capsule (Volledig | Venster | Zoom — invariant width, crisp icons!)
+            HStack(spacing: 2) {
+                dockCropIconPill(
+                    mode: .fullScreen,
+                    icon: "arrow.up.left.and.arrow.down.right",
+                    tooltip: store.l10n.t("crop_full_opt", fallback: "Volledig scherm")
+                )
+                dockCropIconPill(
+                    mode: .activeWindow,
+                    icon: "macwindow",
+                    tooltip: store.l10n.t("crop_window_opt", fallback: "Actief venster")
+                )
+                dockCropIconPill(
+                    mode: .smartZoom,
+                    icon: "plus.magnifyingglass",
+                    tooltip: store.l10n.t("crop_smart_opt", fallback: "Zoom op klik")
+                )
+            }
+            .padding(3)
+            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .fixedSize()
+
+            // 4. Always-Mounted Live 60fps Zoom Slider (ZERO 140pt jump when switching framing modes!)
+            HStack(spacing: 6) {
+                Slider(value: $liveZoom, in: 1.0...5.0, step: 0.05)
+                    .controlSize(.regular)
+                    .frame(width: 96)
+                    .onChange(of: liveZoom) { _, newVal in
+                        if abs(Double(step.zoom_level) - newVal) > 0.01 {
+                            if step.crop_mode != .smartZoom {
+                                store.dispatch("update_step", payload: [
+                                    "step_id": step.id,
+                                    "crop_mode": "SmartZoom"
+                                ])
                             }
+                            scheduleZoomCommit(newVal)
                         }
+                    }
 
-                    Text(String(format: "%.2f×", liveZoom))
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 38, alignment: .leading)
-                        .onTapGesture(count: 2) {
-                            liveZoom = 1.55
-                            commitZoom(1.55)
-                        }
-                        .help("Dubbelklik om zoom terug te zetten naar 1,55×")
-                }
+                Text(String(format: "%.2f×", liveZoom))
+                    .font(.callout.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(width: 46, alignment: .trailing)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .onTapGesture(count: 2) {
+                        liveZoom = 1.55
+                        commitZoom(1.55)
+                    }
+                    .help("Dubbelklik om zoom terug te zetten naar 1,55×")
             }
+            .opacity(isZoomMode ? 1.0 : 0.42)
+            .fixedSize()
 
             Spacer(minLength: 4)
 
-            // 5. Trailing quick actions (Andere foto + optional Wis kader / Wis vervaging)
-            if !step.blur_rects.isEmpty {
-                Button {
-                    store.dispatch("update_step", payload: [
-                        "step_id": step.id,
-                        "blur_rects": []
-                    ], invalidateStepId: step.id)
-                } label: {
-                    Text("Wis blur (\(step.blur_rects.count))")
-                        .font(.system(size: 11.5, weight: .medium))
+            // 5. Fixed-slot Clear Blurs / Clear Box Menu (ZERO horizontal jump when drawing or clearing!)
+            Menu {
+                if hasBlurs {
+                    Button(role: .destructive) {
+                        store.dispatch("update_step", payload: [
+                            "step_id": step.id,
+                            "blur_rects": []
+                        ], invalidateStepId: step.id)
+                    } label: {
+                        Label("Alle vervagingen wissen (\(step.blur_rects.count))", systemImage: "eye")
+                    }
                 }
-                .buttonStyle(.bordered)
-                .tint(.red)
-                .controlSize(.small)
-            }
-
-            if !isTyping && step.effectiveFieldHighlight && step.ui_info.element_rect != nil {
-                Button {
-                    store.dispatch("update_step", payload: [
-                        "step_id": step.id,
-                        "show_field_highlight": false
-                    ])
-                } label: {
-                    Text(store.l10n.t("clear_box", fallback: "Wis kader"))
-                        .font(.system(size: 11.5, weight: .medium))
+                if hasClearableBox {
+                    Button(role: .destructive) {
+                        store.dispatch("update_step", payload: [
+                            "step_id": step.id,
+                            "show_field_highlight": false
+                        ])
+                    } label: {
+                        Label(store.l10n.t("clear_box", fallback: "Kader wissen"), systemImage: "rectangle.dashed")
+                    }
                 }
-                .buttonStyle(.bordered)
-                .tint(.red)
-                .controlSize(.small)
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "eraser.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .frame(width: 28, height: 24)
+                    if step.blur_rects.count > 0 {
+                        Text("\(step.blur_rects.count)")
+                            .font(.system(size: 9, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4)
+                            .background(.red, in: Capsule())
+                            .offset(x: 4, y: -3)
+                    }
+                }
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 34, height: 28)
+            .background(.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .opacity(hasClearable ? 1.0 : 0.0)
+            .disabled(!hasClearable)
+            .help("Vervaging of kader wissen")
 
+            // 6. Replace Photo button
             Button {
                 store.pickReplacementPhoto(for: step.id)
             } label: {
-                Label(store.l10n.t("replace_photo", fallback: "Andere foto"), systemImage: "photo")
-                    .font(.system(size: 11.5, weight: .medium))
+                Label("Foto", systemImage: "photo.badge.arrow.down")
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.bordered)
-            .controlSize(.small)
+            .controlSize(.regular)
             .help("Kies een andere afbeelding of plak met ⌘V")
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(.primary.opacity(0.09), lineWidth: 1)
         )
+    }
+
+    private func dockToolPill(tool: GSCanvasTool, icon: String, label: String) -> some View {
+        let active = (activeTool == tool)
+        return Button {
+            activeTool = tool
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.callout)
+                Text(label)
+                    .font(.callout.weight(active ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(active ? (tool == .blur ? Color.red : store.appTint) : Color.primary.opacity(0.82))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                active ? Color(nsColor: .controlBackgroundColor) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .shadow(color: active ? .black.opacity(0.09) : .clear, radius: 1.5, y: 1)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func dockCropIconPill(mode: GSCropMode, icon: String, tooltip: String) -> some View {
+        let active = (step.crop_mode == mode)
+        return Button {
+            store.dispatch("update_step", payload: [
+                "step_id": step.id,
+                "crop_mode": mode.jsonValue
+            ])
+        } label: {
+            Image(systemName: icon)
+                .font(.callout.weight(active ? .semibold : .regular))
+                .foregroundStyle(active ? store.appTint : Color.primary.opacity(0.78))
+                .frame(width: 32, height: 24)
+                .background(
+                    active ? Color(nsColor: .controlBackgroundColor) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .shadow(color: active ? .black.opacity(0.09) : .clear, radius: 1.5, y: 1)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(tooltip)
     }
 
     // MARK: - Empty Photo Card (for Note steps)
 
     private var emptyPhotoCard: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             Image(systemName: "photo.badge.plus")
-                .font(.system(size: 32))
+                .font(.system(size: 40))
                 .foregroundStyle(.secondary)
             Text(store.l10n.t("add_photo", fallback: "Foto toevoegen of plakken (⌘V)"))
-                .font(.subheadline.weight(.medium))
-            HStack(spacing: 10) {
+                .font(.headline)
+            HStack(spacing: 12) {
                 Button {
                     store.pickReplacementPhoto(for: step.id)
                 } label: {
                     Label(store.l10n.t("replace_photo", fallback: "Kies foto…"), systemImage: "folder")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(store.appTint)
-                .controlSize(.regular)
+                .controlSize(.large)
 
                 Button {
                     if !store.pasteImageFromClipboard() {
@@ -469,9 +568,11 @@ struct StepCanvasView: View {
                     }
                 } label: {
                     Label("Plakken (⌘V)", systemImage: "doc.on.clipboard")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.regular)
+                .controlSize(.large)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

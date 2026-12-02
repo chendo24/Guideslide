@@ -555,16 +555,22 @@ body.recording-mode :is(.toast-stack, .progress-pill, .craft-popover, dialog) {
   flex-direction: column;
   gap: 8px;
 }
+.rail-util-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .rail-util-btn {
-  width: 100%;
-  height: 32px;
+  flex: 1;
+  min-width: 0;
+  height: 34px;
   padding: 0 9px;
   border: none;
   border-radius: 8px;
   background: transparent;
   color: var(--ink-secondary);
   font-family: inherit;
-  font-size: 12.6px;
+  font-size: 12.8px;
   font-weight: 500;
   display: flex;
   align-items: center;
@@ -625,9 +631,16 @@ body.recording-mode :is(.toast-stack, .progress-pill, .craft-popover, dialog) {
   display: grid;
   grid-template-columns: 1fr 1fr;
   padding: 3px;
-  border-radius: 9px;
+  border-radius: 999px;
   background: var(--bg-rail-hover);
   gap: 2px;
+  flex-shrink: 0;
+}
+.theme-seg-icons .theme-seg-btn {
+  width: 30px;
+  height: 26px;
+  padding: 0;
+  border-radius: 999px;
 }
 .theme-seg-btn {
   height: 27px;
@@ -648,10 +661,68 @@ body.recording-mode :is(.toast-stack, .progress-pill, .craft-popover, dialog) {
 .theme-seg-btn:hover { color: var(--ink-primary); }
 .theme-seg-btn.active {
   background: var(--bg-surface);
-  color: var(--ink-primary);
+  color: var(--accent-ui);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(25, 23, 21, 0.08);
+  box-shadow: 0 1px 2px rgba(25, 23, 21, 0.1);
 }
+
+/* Windows Explicit Recording Consent Dialog */
+.consent-head-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.consent-shield {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--accent-ui-soft);
+  color: var(--accent-ui);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.consent-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.consent-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  cursor: pointer;
+  transition: border-color 120ms ease;
+}
+.consent-card:hover { border-color: var(--accent-ui); }
+.consent-card input[type="checkbox"] {
+  margin-top: 2px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent-ui);
+  flex-shrink: 0;
+}
+.consent-card-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.consent-card-copy strong {
+  font-size: 13.4px;
+  color: var(--ink-primary);
+}
+.consent-card-copy span {
+  font-size: 12.3px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+.consent-req { font-weight: 600; color: var(--accent-ui); }
+.consent-opt { font-weight: 500; color: var(--ink-muted); }
 
 /* ============================================================================
    MAIN WORKSPACE & CALM MINIMAL HEADER
