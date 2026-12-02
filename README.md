@@ -52,15 +52,11 @@ Download de nieuwste release direct vanaf [GitHub Releases](https://github.com/c
 
 ## Publiceren naar Microsoft Store (MSIX)
 
-GitHub Actions bouwt bij elke `v*`-release automatisch een Microsoft Store-klare `.msix` via `MakePri.exe` + `MakeAppx.exe`.
+GitHub Actions bouwt bij elke `v*`-release automatisch een Microsoft Store-klare `.msix` via `MakePri.exe` + `MakeAppx.exe` met de gekoppelde Partner Center-identiteit (`Chendo.GuideSlide` / `Chendo`, Store ID `9PMJ09Q3B839`, [Microsoft Store](https://apps.microsoft.com/detail/9PMJ09Q3B839)).
 
-1. Reserveer de app-naam **GuideSlide** in [Microsoft Partner Center](https://partner.microsoft.com/dashboard) en open **Product management → Product identity**.
-2. Zet de 3 waarden uit Partner Center als **Repository Variables** in GitHub (*Settings → Secrets and variables → Actions → Variables*):
-   - `MSIX_IDENTITY_NAME` (bijv. `12345JouwNaam.GuideSlide`)
-   - `MSIX_PUBLISHER` (bijv. `CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`)
-   - `MSIX_PUBLISHER_DISPLAY_NAME` (jouw uitgeversnaam uit Partner Center)
-3. Draai een nieuwe release-tag (`v0.7.0` of via *Actions → Run workflow*) en upload de gegenereerde `GuideSlide-<versie>-x64.msix` (en optioneel `msix/Assets/StoreListingIcon-300x300.png` als Store-icoon) direct in Partner Center!
-   - **Let op bij Submission options (`runFullTrust`):** geef kort aan dat GuideSlide een lokale Win32-handleidingenmaker is die met toestemming van de gebruiker scherm- en UI-stappen vastlegt en lokaal exporteert.
+- Optioneel te overschrijven via GitHub **Repository Variables** (`MSIX_IDENTITY_NAME`, `MSIX_PUBLISHER`, `MSIX_PUBLISHER_DISPLAY_NAME`).
+- Privacybeleid voor Microsoft Store: [PRIVACY.md](PRIVACY.md).
+- Upload `GuideSlide-<versie>-x64.msix` direct bij **Partner Center → Packages** (Microsoft ondertekent het pakket automatisch bij certificering).
 
 ---
 

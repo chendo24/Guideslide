@@ -61,10 +61,10 @@ $ExePath = (Resolve-Path $ExePath).Path
 
 # Partner Center Identity defaults (override via parameters or GitHub Actions variables)
 if ([string]::IsNullOrWhiteSpace($IdentityName)) {
-  $IdentityName = if ($env:MSIX_IDENTITY_NAME) { $env:MSIX_IDENTITY_NAME.Trim() } else { "GuideSlide.GuideSlide" }
+  $IdentityName = if ($env:MSIX_IDENTITY_NAME) { $env:MSIX_IDENTITY_NAME.Trim() } else { "Chendo.GuideSlide" }
 }
 if ([string]::IsNullOrWhiteSpace($PublisherDisplayName)) {
-  $PublisherDisplayName = if ($env:MSIX_PUBLISHER_DISPLAY_NAME) { $env:MSIX_PUBLISHER_DISPLAY_NAME.Trim() } else { "GuideSlide" }
+  $PublisherDisplayName = if ($env:MSIX_PUBLISHER_DISPLAY_NAME) { $env:MSIX_PUBLISHER_DISPLAY_NAME.Trim() } else { "Chendo" }
 }
 if ([string]::IsNullOrWhiteSpace($Publisher)) {
   if ($LocalUnsignedTest) {
@@ -72,7 +72,7 @@ if ([string]::IsNullOrWhiteSpace($Publisher)) {
   } elseif ($env:MSIX_PUBLISHER) {
     $Publisher = $env:MSIX_PUBLISHER.Trim()
   } else {
-    $Publisher = "CN=GuideSlide"
+    $Publisher = "CN=A187F105-EF38-4E05-9814-D727FA260142"
   }
 }
 
