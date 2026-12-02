@@ -752,6 +752,12 @@ mod tests {
         .unwrap();
         assert!(installed.update_available);
         assert!(installed.uses_installer);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            installed.download_asset.as_ref().unwrap().name,
+            "GuideSlide-0.6.0-macOS-arm64.dmg"
+        );
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             installed.download_asset.as_ref().unwrap().name,
             "GuideSlide-Setup-0.6.0.exe"
@@ -766,11 +772,22 @@ mod tests {
         )
         .unwrap();
         assert!(portable_rw.update_available);
-        assert!(!portable_rw.uses_installer);
-        assert_eq!(
-            portable_rw.download_asset.as_ref().unwrap().name,
-            "Guideslide.exe"
-        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(portable_rw.uses_installer);
+            assert_eq!(
+                portable_rw.download_asset.as_ref().unwrap().name,
+                "GuideSlide-0.6.0-macOS-arm64.dmg"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!portable_rw.uses_installer);
+            assert_eq!(
+                portable_rw.download_asset.as_ref().unwrap().name,
+                "Guideslide.exe"
+            );
+        }
 
         // Read-only portable dir safely falls back to the installer
         let portable_ro = evaluate_manifest(

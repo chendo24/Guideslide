@@ -247,13 +247,14 @@ struct GSUpdateAsset: Codable {
 struct GSUpdateCheckResult: Codable {
     var current_version: String
     var latest_version: String
-    var tag: String
     var update_available: Bool
-    var published_at: String
-    var notes: String
-    var release_url: String
     var install_mode: String
-    var asset: GSUpdateAsset?
+    var install_mode_label: String
+    var notes: String
+    var published_at: String
+    var release_url: String
+    var download_asset: GSUpdateAsset?
+    var uses_installer: Bool
 }
 
 struct GSMp4Spec: Decodable {
