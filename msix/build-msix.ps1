@@ -141,16 +141,28 @@ $manifestRendered = $manifestTemplate `
 $manifestDest = Join-Path $stageDir "AppxManifest.xml"
 [System.IO.File]::WriteAllText($manifestDest, $manifestRendered, [System.Text.UTF8Encoding]::new($false))
 
-# 4. Generate resources.pri via MakePri.exe so scale-200 / altform-unplated taskbar icons resolve natively!
+# 4. Generate a single unified resources.pri via MakePri.exe so scale-200/400 & altform-unplated taskbar icons resolve natively!
 if ($makePri) {
-  Write-Host "==> Generating resources.pri via MakePri.exe..."
+  Write-Host "==> Generating unified resources.pri via MakePri.exe..."
   $priCfg = Join-Path $OutDir "priconfig.xml"
-  $priOut = Join-Path $stageDir "resources.pri"
+  $priOut = Join-Path $OutDir "resources.pri"
   if (Test-Path $priCfg) { Remove-Item $priCfg -Force }
+  if (Test-Path $priOut) { Remove-Item $priOut -Force }
   & $makePri createconfig /cf $priCfg /dq lang-nl-NL_scale-100 /o /pv 10.0.0 | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "MakePri createconfig failed with exit code $LASTEXITCODE" }
+
+  # Strip <packaging> autoResourcePackage entries so ALL scale-200/400 & targetsize variants
+  # stay inside ONE single resources.pri (required for single-file .msix Store uploads).
+  [xml]$priXml = Get-Content $priCfg -Raw -Encoding UTF8
+  $pkgNodes = $priXml.SelectNodes("//packaging")
+  foreach ($n in $pkgNodes) {
+    $null = $n.ParentNode.RemoveChild($n)
+  }
+  $priXml.Save($priCfg)
+
   & $makePri new /pr $stageDir /cf $priCfg /mn $manifestDest /of $priOut /o | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "MakePri new failed with exit code $LASTEXITCODE" }
+  Move-Item $priOut (Join-Path $stageDir "resources.pri") -Force
   Remove-Item $priCfg -Force -ErrorAction SilentlyContinue
 } else {
   Write-Warning "MakePri.exe niet gevonden — resources.pri overgeslagen."
@@ -175,10 +187,14 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::OpenRead($msixOut)
 try {
   $entries = $zip.Entries | ForEach-Object { $_.FullName }
-  foreach ($req in @("AppxManifest.xml", "Guideslide.exe", "Assets/StoreLogo.png", "Assets/Square44x44Logo.png", "Assets/Square150x150Logo.png", "Assets/Wide310x150Logo.png")) {
+  foreach ($req in @("AppxManifest.xml", "Guideslide.exe", "resources.pri", "Assets/StoreLogo.png", "Assets/Square44x44Logo.png", "Assets/Square150x150Logo.png", "Assets/Wide310x150Logo.png")) {
     if ($entries -notcontains $req) {
       throw "MSIX verificatie mislukt — vereist bestand ontbreekt: $req"
     }
+  }
+  $splitPri = $entries | Where-Object { $_ -match '^resources\..+\.pri$' }
+  if ($splitPri) {
+    throw "MSIX verificatie mislukt — onverwachte split PRI-bestanden gevonden: $($splitPri -join ', ')"
   }
   Write-Host "==> MSIX verified ($($entries.Count) entries, $((Get-Item $msixOut).Length) bytes): $msixOut"
 } finally {
