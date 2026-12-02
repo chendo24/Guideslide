@@ -29,49 +29,56 @@ pub fn export_pdf(
     output_path: &Path,
     jpeg_quality: u8,
 ) -> Result<(), String> {
-    let fonts = FontSet::load();
+    let fonts = FontSet::global();
     let jq = jpeg_quality.clamp(60, 98);
+    let step_count = project.steps.len();
 
-    // Prepare annotated screenshots as crisp high-quality JPEGs
-    let mut prepared = Vec::with_capacity(project.steps.len());
-    for (idx, step) in project.steps.iter().enumerate() {
-        let mut jpeg_bytes = None;
-        let mut img_w = 0u32;
-        let mut img_h = 0u32;
-
-        if let Some(path) = Project::resolve_screenshot_path(project_dir, step) {
-            if let Ok(dyn_img) = image::open(&path) {
-                let rgba = dyn_img.to_rgba8();
-                let rendered = render_step_image(
-                    &rgba,
-                    step,
-                    idx + 1,
-                    &project.branding,
-                    &fonts,
-                    true,
-                );
-                let rgb = image::DynamicImage::ImageRgba8(rendered.image).to_rgb8();
-                img_w = rgb.width();
-                img_h = rgb.height();
-                let mut buf = Vec::new();
-                let mut enc = JpegEncoder::new_with_quality(&mut buf, jq);
-                enc.encode_image(&rgb)
-                    .map_err(|e| format!("JPEG fout bij PDF-export: {e}"))?;
-                jpeg_bytes = Some(buf);
+    // Prepare annotated screenshots in parallel across CPU cores
+    let results: Vec<Result<PreparedStepPdf, String>> = std::thread::scope(|scope| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(step_count.max(1));
+        if step_count <= 2 || workers <= 1 {
+            return project
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(idx, step)| prepare_pdf_step(idx, step, project_dir, &project.branding, fonts, jq))
+                .collect();
+        }
+        let chunk_size = step_count.div_ceil(workers);
+        let handles: Vec<_> = project
+            .steps
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, slice)| {
+                let start_idx = chunk_idx * chunk_size;
+                let branding = &project.branding;
+                scope.spawn(move || {
+                    slice
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, step)| {
+                            prepare_pdf_step(start_idx + offset, step, project_dir, branding, fonts, jq)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut merged = Vec::with_capacity(step_count);
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
             }
         }
+        merged
+    });
 
-        prepared.push(PreparedStepPdf {
-            step_num: idx + 1,
-            title: step.title.clone(),
-            description: step.description.clone(),
-            tip: step.tip.clone(),
-            action_label: step.kind.label_nl().to_string(),
-            app_name: step.ui_info.app_name.clone(),
-            jpeg_bytes,
-            img_w,
-            img_h,
-        });
+    let mut prepared = Vec::with_capacity(results.len());
+    for r in results {
+        prepared.push(r?);
     }
 
     // Group steps across A4 pages:
@@ -261,15 +268,16 @@ pub fn export_pdf(
             let header_text_w = PAGE_W - MARGIN * 2.0 - if logo_data.is_some() { 144.0 } else { 0.0 };
             let date_str = project.updated_at.format("%d-%m-%Y").to_string();
             let brand_lbl = project.branding.company_name.trim();
+            let step_word = if project.steps.len() == 1 { "STAP" } else { "STAPPEN" };
             let top_meta = if brand_lbl.is_empty() {
                 format!(
-                    "HANDLEIDING  •  {} STAPPEN  •  {}",
+                    "HANDLEIDING  •  {} {step_word}  •  {}",
                     project.steps.len(),
                     date_str
                 )
             } else {
                 format!(
-                    "HANDLEIDING  •  {}  •  {} STAPPEN  •  {}",
+                    "HANDLEIDING  •  {}  •  {} {step_word}  •  {}",
                     brand_lbl.to_uppercase(),
                     project.steps.len(),
                     date_str
@@ -363,11 +371,12 @@ pub fn export_pdf(
             c.rect(MARGIN, slot_bottom, content_w, slot_h);
             c.fill_nonzero_and_stroke();
 
-            // Step number badge
+            // Step number badge (scales width cleanly for 3-digit step numbers!)
             let badge_x = MARGIN + 12.0;
             let badge_y = slot_top - 30.0;
+            let badge_w = if step.step_num >= 100 { 62.0 } else if step.step_num >= 10 { 54.0 } else { 50.0 };
             c.set_fill_rgb(accent.0, accent.1, accent.2);
-            c.rect(badge_x, badge_y, 50.0, 20.0);
+            c.rect(badge_x, badge_y, badge_w, 20.0);
             c.fill_nonzero();
             draw_pdf_text(
                 &mut c,
@@ -379,15 +388,15 @@ pub fn export_pdf(
                 &format!("STAP {}", step.step_num),
             );
 
-            // Step title (constrained so it never collides with right-aligned action/app tag)
+            // Step title (constrained so even wide uppercase titles never collide with the right-aligned action/app tag)
             draw_pdf_text(
                 &mut c,
                 b"F2",
                 13.0,
-                badge_x + 60.0,
+                badge_x + badge_w + 10.0,
                 badge_y + 5.5,
                 (0.06, 0.09, 0.16),
-                &truncate_pdf(&step.title, 38),
+                &truncate_pdf(&step.title, 32),
             );
 
             // Action + App tag right-aligned
@@ -583,11 +592,51 @@ fn to_winansi(s: &str) -> Vec<u8> {
             '→' | '➜' | '➔' | '⟶' => out.extend_from_slice(b"->"),
             '←' | '⟵' => out.extend_from_slice(b"<-"),
             '✓' | '✔' => out.push(b'v'),
-            c if (c as u32) >= 0x20 && (c as u32) <= 0xFF => out.push(c as u8),
+            c if matches!(c as u32, 0x20..=0x7E | 0xA0..=0xFF) => out.push(c as u8),
             _ => out.push(b' '),
         }
     }
     out
+}
+
+fn prepare_pdf_step(
+    idx: usize,
+    step: &crate::model::Step,
+    project_dir: &Path,
+    branding: &crate::model::BrandingConfig,
+    fonts: &FontSet,
+    jq: u8,
+) -> Result<PreparedStepPdf, String> {
+    let mut jpeg_bytes = None;
+    let mut img_w = 0u32;
+    let mut img_h = 0u32;
+
+    if let Some(path) = Project::resolve_screenshot_path(project_dir, step) {
+        if let Ok(dyn_img) = image::open(&path) {
+            let rgba = dyn_img.to_rgba8();
+            let rendered = render_step_image(&rgba, step, idx + 1, branding, fonts, true);
+            let rgb = image::DynamicImage::ImageRgba8(rendered.image).to_rgb8();
+            img_w = rgb.width();
+            img_h = rgb.height();
+            let mut buf = Vec::new();
+            let mut enc = JpegEncoder::new_with_quality(&mut buf, jq);
+            enc.encode_image(&rgb)
+                .map_err(|e| format!("JPEG fout bij PDF-export: {e}"))?;
+            jpeg_bytes = Some(buf);
+        }
+    }
+
+    Ok(PreparedStepPdf {
+        step_num: idx + 1,
+        title: step.title.clone(),
+        description: step.description.clone(),
+        tip: step.tip.clone(),
+        action_label: step.kind.label_nl().to_string(),
+        app_name: step.ui_info.app_name.clone(),
+        jpeg_bytes,
+        img_w,
+        img_h,
+    })
 }
 
 #[cfg(test)]

@@ -68,9 +68,10 @@ fn safe_image_ext<'a>(path: &Path) -> &'a str {
 }
 
 fn validate_screenshot_entry_path(rel: &str) -> Result<String, String> {
-    let trimmed = rel.trim();
+    // Normalize any legacy Windows path separator for seamless Windows <-> macOS interchange
+    let normalized = rel.trim().replace('\\', "/");
+    let trimmed = normalized.as_str();
     if !trimmed.starts_with("screenshots/")
-        || trimmed.contains('\\')
         || trimmed.contains("..")
         || trimmed.starts_with('/')
         || trimmed.contains('\0')
@@ -306,12 +307,21 @@ pub fn import_manual_bundle_into(
     for (idx, step) in project.steps.iter_mut().enumerate() {
         if let Some(arch_key) = step.screenshot_file.clone() {
             let mut safe_fname = validate_screenshot_entry_path(&arch_key)?;
+            let normalized_key = arch_key.trim().replace('\\', "/");
             let bytes = read_zip_entry_bounded(
                 &mut archive,
-                &arch_key,
+                &normalized_key,
                 MAX_SINGLE_SHOT_BYTES,
                 &mut total_read,
-            )?;
+            )
+            .or_else(|_| {
+                read_zip_entry_bounded(
+                    &mut archive,
+                    &arch_key,
+                    MAX_SINGLE_SHOT_BYTES,
+                    &mut total_read,
+                )
+            })?;
             if used_fnames.contains(&safe_fname) {
                 let ext = safe_image_ext(Path::new(&safe_fname));
                 safe_fname = format!("dia_{:03}_{}.{}", idx + 1, staged_shots.len(), ext);
@@ -484,6 +494,67 @@ mod tests {
             z.finish().unwrap();
         }
         assert!(import_manual_bundle_into(&evil, &base.join("lib"), BrandingConfig::default()).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn imports_cross_platform_windows_and_macos_screenshot_paths_cleanly() {
+        let base = std::env::temp_dir().join(format!(
+            "guideslide-manual-xplat-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        let bundle = base.join("CrossPlatform.guideslide");
+        {
+            let f = File::create(&bundle).unwrap();
+            let mut z = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            let m = ManualBundleManifest {
+                app: BUNDLE_APP_ID.to_string(),
+                kind: BUNDLE_KIND.to_string(),
+                format_version: 1,
+                exported_by_version: "0.6.0".to_string(),
+                exported_at: "2026-12-02T00:00:00Z".to_string(),
+            };
+            z.start_file("manifest.json", opts).unwrap();
+            z.write_all(serde_json::to_string(&m).unwrap().as_bytes())
+                .unwrap();
+
+            let mut proj = Project::new("Mac <-> Windows Handleiding", BrandingConfig::default());
+            let mut s1 = Step::new_manual("Vanaf Windows", "Pad met backslashes.");
+            s1.screenshot_file = Some(r"screenshots\dia_001.png".to_string());
+            let mut s2 = Step::new_manual("Vanaf macOS", "Pad met forward slashes.");
+            s2.screenshot_file = Some("screenshots/dia_002.png".to_string());
+            proj.steps = vec![s1, s2];
+
+            z.start_file("project.json", opts).unwrap();
+            z.write_all(serde_json::to_string(&proj).unwrap().as_bytes())
+                .unwrap();
+            z.start_file("screenshots/dia_001.png", opts).unwrap();
+            z.write_all(b"\x89PNG-WIN").unwrap();
+            z.start_file("screenshots/dia_002.png", opts).unwrap();
+            z.write_all(b"\x89PNG-MAC").unwrap();
+            z.finish().unwrap();
+        }
+
+        let (imported, new_dir, sum) =
+            import_manual_bundle_into(&bundle, &base.join("lib"), BrandingConfig::default())
+                .unwrap();
+        assert_eq!(sum.screenshots_count, 2);
+        assert_eq!(
+            imported.steps[0].screenshot_file.as_deref(),
+            Some("screenshots/dia_001.png")
+        );
+        assert_eq!(
+            imported.steps[1].screenshot_file.as_deref(),
+            Some("screenshots/dia_002.png")
+        );
+        let p1 = Project::resolve_screenshot_path(&new_dir, &imported.steps[0]).unwrap();
+        let p2 = Project::resolve_screenshot_path(&new_dir, &imported.steps[1]).unwrap();
+        assert_eq!(fs::read(p1).unwrap(), b"\x89PNG-WIN");
+        assert_eq!(fs::read(p2).unwrap(), b"\x89PNG-MAC");
 
         let _ = fs::remove_dir_all(&base);
     }

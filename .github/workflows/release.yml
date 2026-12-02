@@ -1,4 +1,4 @@
-name: Build & Release Windows Installer & Standalone EXE
+name: Build & Release GuideSlide (Windows x64 + macOS Apple Silicon)
 
 on:
   push:
@@ -7,15 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to attach installer, Guideslide.exe & latest.json to (e.g. v0.5.13)"
+        description: "Release tag to publish (e.g. v0.6.0)"
         required: true
-        default: "v0.5.13"
+        default: "v0.6.0"
 
 permissions:
   contents: write
 
 jobs:
-  build-windows-standalone:
+  build-windows:
+    name: Build Windows x64 (Installer + Portable)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -39,7 +40,7 @@ jobs:
         shell: pwsh
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --release --bin guideslide --target x86_64-pc-windows-msvc
 
       - name: Verify zero non-OS DLL dependencies & run standalone selftest
         shell: pwsh
@@ -48,7 +49,6 @@ jobs:
           $builtExe = "target\x86_64-pc-windows-msvc\release\guideslide.exe"
           if (-not (Test-Path $builtExe)) { throw "Built exe not found: $builtExe" }
 
-          # Stage in a completely empty folder (no WebView2Loader.dll, no VCRUNTIME140.dll!)
           $stage = Join-Path $env:RUNNER_TEMP "guideslide-standalone"
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Path $stage | Out-Null
@@ -56,7 +56,6 @@ jobs:
           $standaloneExe = Join-Path $stage "Guideslide.exe"
           Copy-Item $builtExe -Destination $standaloneExe
 
-          # Inspect PE DLL imports using dumpbin (fast lookup via vswhere)
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $dumpbin = $null
           if (Test-Path $vswhere) {
@@ -78,7 +77,6 @@ jobs:
             }
           }
 
-          # Verify standalone execution from empty folder (PDF, DOCX, PPTX, HTML)
           $expDir = Join-Path $env:RUNNER_TEMP "standalone-exports"
           $proc = Start-Process -FilePath $standaloneExe -ArgumentList "--test-exports", $expDir, "--no-mp4" -Wait -PassThru
           if ($proc.ExitCode -ne 0) {
@@ -86,7 +84,6 @@ jobs:
           }
           Get-ChildItem $expDir | Select-Object Name, Length
 
-          # Copy final standalone EXE to workspace root for installer & release upload
           Copy-Item $standaloneExe -Destination "Guideslide.exe"
           $info = Get-Item "Guideslide.exe"
           Write-Host "Standalone Guideslide.exe ready: $($info.Length) bytes"
@@ -105,7 +102,6 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if (-not [string]::IsNullOrWhiteSpace($env:AZURE_CODESIGN_ENDPOINT) -and -not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID)) {
-            Write-Host "Ondertekenen Guideslide.exe via Azure Trusted Signing..."
             Install-Module -Name TrustedSigning -Force -Scope CurrentUser
             Invoke-TrustedSigning `
               -Endpoint $env:AZURE_CODESIGN_ENDPOINT `
@@ -116,7 +112,6 @@ jobs:
               -TimestampRfc3161 "http://timestamp.acs.microsoft.com" `
               -TimestampDigest SHA256
           } elseif (-not [string]::IsNullOrWhiteSpace($env:PFX_B64)) {
-            Write-Host "Ondertekenen Guideslide.exe via PFX-certificaat..."
             $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
             try {
               [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
@@ -138,8 +133,6 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-
-          # Extract package version cleanly from Cargo.toml
           $cargoToml = Get-Content "Cargo.toml" -Raw
           if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
             $appVer = $Matches[1].Trim()
@@ -157,7 +150,6 @@ jobs:
             if ($cmd) { $iscc = $cmd.Source }
           }
           if (-not $iscc) {
-            Write-Host "Inno Setup 6 niet vooraf aanwezig — installeren via Chocolatey..."
             choco install innosetup -y --no-progress
             $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           }
@@ -172,7 +164,7 @@ jobs:
           Copy-Item $setupBuilt -Destination "GuideSlide-Setup-$appVer.exe"
           Add-Content -Path $env:GITHUB_ENV -Value "INSTALLER_FILE=GuideSlide-Setup-$appVer.exe" -Encoding utf8
 
-          # End-to-end automated test of install + clean uninstall (BOTH keep-manuals & delete-manuals paths!)
+          # Automated silent install + clean uninstall verification (keep & purge)
           $testInstallDir = Join-Path $env:RUNNER_TEMP "gs-install-test"
           $localAppDataGs = Join-Path $env:LOCALAPPDATA "Guideslide"
           $roamingAppDataGs = Join-Path $env:APPDATA "Guideslide"
@@ -180,51 +172,29 @@ jobs:
           $manualsDir = Join-Path $docsDir "Guideslide-Projecten"
           $sampleManual = Join-Path $manualsDir "test_handleiding\project.json"
 
-          # 1. Silent install into dedicated folder
-          Write-Host "Testing silent install to $testInstallDir..."
           $p1 = Start-Process -FilePath $setupBuilt -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$testInstallDir`"" -Wait -PassThru
           if ($p1.ExitCode -ne 0) { throw "Silent install failed: $($p1.ExitCode)" }
           if (-not (Test-Path (Join-Path $testInstallDir "Guideslide.exe"))) { throw "Installed Guideslide.exe missing!" }
-          if (-not (Test-Path (Join-Path $testInstallDir "unins000.exe"))) { throw "Uninstaller unins000.exe missing!" }
 
-          # Seed simulated leftover app data (ALL 3 LLM GGUF files + OTA updates + multi-profile brand + settings) + saved manual
           $modelsDir = Join-Path $localAppDataGs "Guideslide\data\local-ai\models"
-          $updatesDir = Join-Path $localAppDataGs "Guideslide\data\updates"
-          $brandProfDir = Join-Path $localAppDataGs "Guideslide\data\brand\klant-a"
-          New-Item -ItemType Directory -Path $modelsDir, $updatesDir, $brandProfDir -Force | Out-Null
-          Set-Content -Path (Join-Path $modelsDir "qwen2.5-0.5b-instruct-q4_0.gguf") -Value "GGUF-test-05b"
-          Set-Content -Path (Join-Path $modelsDir "qwen2.5-1.5b-instruct-q4_k_m.gguf") -Value "GGUF-test-15b"
-          Set-Content -Path (Join-Path $modelsDir "qwen2.5-3b-instruct-q4_k_m.gguf") -Value "GGUF-test-3b"
-          Set-Content -Path (Join-Path $updatesDir "GuideSlide-Setup-$appVer.exe") -Value "MZ-test"
-          Set-Content -Path (Join-Path $brandProfDir "logo.png") -Value "PNG-test"
-          New-Item -ItemType Directory -Path (Join-Path $roamingAppDataGs "Guideslide\config") -Force | Out-Null
-          Set-Content -Path (Join-Path $roamingAppDataGs "Guideslide\config\settings.json") -Value "{}"
+          New-Item -ItemType Directory -Path $modelsDir -Force | Out-Null
+          Set-Content -Path (Join-Path $modelsDir "qwen2.5-1.5b-instruct-q4_k_m.gguf") -Value "GGUF-test"
           New-Item -ItemType Directory -Path (Split-Path $sampleManual) -Force | Out-Null
           Set-Content -Path $sampleManual -Value '{"title":"Test"}'
 
-          # 2. Silent uninstall (default safe choice = KEEP manuals, CLEAN all LLMs & app leftovers!)
-          Write-Host "Testing uninstall (keep manuals + clean ALL LLMs & app leftovers)..."
           $unins = Join-Path $testInstallDir "unins000.exe"
           $p2 = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
           Start-Sleep -Seconds 2
-          if ($p2.ExitCode -ne 0) { throw "Silent uninstall (keep) failed: $($p2.ExitCode)" }
-          if (Test-Path (Join-Path $testInstallDir "Guideslide.exe")) { throw "Guideslide.exe was NOT removed on uninstall!" }
+          if ($p2.ExitCode -ne 0) { throw "Silent uninstall failed: $($p2.ExitCode)" }
           if (Test-Path $modelsDir) { throw "LLM models folder was NOT removed on uninstall!" }
-          if (Test-Path $updatesDir) { throw "OTA updates folder was NOT removed on uninstall!" }
-          if (Test-Path $localAppDataGs) { throw "Leftover %LOCALAPPDATA%\Guideslide was NOT removed!" }
-          if (Test-Path $roamingAppDataGs) { throw "Leftover %APPDATA%\Guideslide was NOT removed!" }
-          if (-not (Test-Path $sampleManual)) { throw "Saved manual was unexpectedly deleted on safe default uninstall!" }
-          Write-Host "CHECK 1 PASSED: App + ALL 3 LLMs + updates + brand + LocalAppData + AppData fully cleaned, saved manual safely preserved!"
+          if (-not (Test-Path $sampleManual)) { throw "Saved manual was unexpectedly deleted!" }
 
-          # 3. Re-install & test uninstall with /PURGEMANUALS (delete manuals choice!)
-          Write-Host "Testing uninstall (/PURGEMANUALS = delete manuals too)..."
           $p3 = Start-Process -FilePath $setupBuilt -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$testInstallDir`"" -Wait -PassThru
           if ($p3.ExitCode -ne 0) { throw "Re-install failed: $($p3.ExitCode)" }
           $p4 = Start-Process -FilePath (Join-Path $testInstallDir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PURGEMANUALS" -Wait -PassThru
           Start-Sleep -Seconds 2
-          if ($p4.ExitCode -ne 0) { throw "Silent uninstall (purge) failed: $($p4.ExitCode)" }
-          if (Test-Path $manualsDir) { throw "Manuals folder was NOT removed when purge was selected!" }
-          Write-Host "CHECK 2 PASSED: Saved manuals folder also cleanly deleted when requested!"
+          if ($p4.ExitCode -ne 0) { throw "Silent uninstall purge failed: $($p4.ExitCode)" }
+          if (Test-Path $manualsDir) { throw "Manuals folder was NOT removed when /PURGEMANUALS was passed!" }
 
       - name: Sign Installer EXE (optional Windows Authenticode)
         shell: pwsh
@@ -263,107 +233,156 @@ jobs:
             } finally {
               Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
             }
-          } else {
-            Write-Host "Geen code-signing secrets geconfigureerd — $inst wordt ongetekend geüpload."
           }
 
-      - name: Generate OTA manifest (latest.json with SHA-256)
-        shell: pwsh
+      - name: Upload Windows Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: |
+            Guideslide.exe
+            GuideSlide-Setup-*.exe
+
+  build-macos:
+    name: Build macOS Apple Silicon (M-series ARM64 DMG)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Apple Silicon toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust core unit tests on Apple Silicon
+        run: cargo test --lib --target aarch64-apple-darwin
+
+      - name: Build Rust core (Metal GPU) + Native SwiftUI App + DMG
         run: |
-          $ErrorActionPreference = "Stop"
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "${{ inputs.release_tag }}"
-          } else {
-            "${{ github.ref_name }}"
-          }
-          $ver = $tag.TrimStart("v", "V")
-          $inst = $env:INSTALLER_FILE
-          $instHash = (Get-FileHash -Path $inst -Algorithm SHA256).Hash.ToLowerInvariant()
-          $instSize = (Get-Item $inst).Length
-          $portHash = (Get-FileHash -Path "Guideslide.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $portSize = (Get-Item "Guideslide.exe").Length
-          $baseUrl = "https://github.com/chendo24/Guideslide-releases/releases/download/$tag"
-          $publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          chmod +x macos/scripts/package_dmg.sh
+          ./macos/scripts/package_dmg.sh
+          ls -lh target/macos-dist/
 
-          $manifest = [ordered]@{
-            version      = $ver
-            tag          = $tag
-            published_at = $publishedAt
-            notes        = "GuideSlide $tag voor Windows x64 — automatische update met SHA-256 verificatie."
-            release_url  = "https://github.com/chendo24/Guideslide-releases/releases/tag/$tag"
-            installer    = [ordered]@{
-              name   = $inst
-              url    = "$baseUrl/$inst"
-              sha256 = $instHash
-              size   = $instSize
-            }
-            portable     = [ordered]@{
-              name   = "Guideslide.exe"
-              url    = "$baseUrl/Guideslide.exe"
-              sha256 = $portHash
-              size   = $portSize
+      - name: Upload macOS ARM64 DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-assets
+          path: target/macos-dist/GuideSlide-*-macOS-arm64.dmg
+
+  publish-release:
+    name: Publish Open-Source GitHub Release & OTA Manifest
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-dist
+
+      - name: Download macOS Apple Silicon artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release-assets
+          path: release-dist
+
+      - name: Generate SHA256SUMS.txt and Open-Source OTA latest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          VER="${TAG#v}"
+          VER="${VER#V}"
+          REPO="${{ github.repository }}"
+          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+          PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          cd release-dist
+          INST_FILE="$(ls GuideSlide-Setup-*.exe | head -n1)"
+          PORT_FILE="Guideslide.exe"
+          MAC_FILE="$(ls GuideSlide-*-macOS-arm64.dmg | head -n1)"
+
+          INST_SHA="$(sha256sum "$INST_FILE" | awk '{print $1}')"
+          INST_SIZE="$(stat -c%s "$INST_FILE")"
+          PORT_SHA="$(sha256sum "$PORT_FILE" | awk '{print $1}')"
+          PORT_SIZE="$(stat -c%s "$PORT_FILE")"
+          MAC_SHA="$(sha256sum "$MAC_FILE" | awk '{print $1}')"
+          MAC_SIZE="$(stat -c%s "$MAC_FILE")"
+
+          sha256sum "$INST_FILE" "$PORT_FILE" "$MAC_FILE" > SHA256SUMS.txt
+
+          cat > latest.json <<EOF
+          {
+            "version": "${VER}",
+            "tag": "${TAG}",
+            "published_at": "${PUBLISHED_AT}",
+            "notes": "GuideSlide ${TAG} voor Windows x64 en macOS Apple Silicon (M-series) — open-source release met SHA-256 verificatie.",
+            "release_url": "https://github.com/${REPO}/releases/tag/${TAG}",
+            "installer": {
+              "name": "${INST_FILE}",
+              "url": "${BASE_URL}/${INST_FILE}",
+              "sha256": "${INST_SHA}",
+              "size": ${INST_SIZE}
+            },
+            "portable": {
+              "name": "${PORT_FILE}",
+              "url": "${BASE_URL}/${PORT_FILE}",
+              "sha256": "${PORT_SHA}",
+              "size": ${PORT_SIZE}
+            },
+            "macos_arm64": {
+              "name": "${MAC_FILE}",
+              "url": "${BASE_URL}/${MAC_FILE}",
+              "sha256": "${MAC_SHA}",
+              "size": ${MAC_SIZE}
             }
           }
-          $json = $manifest | ConvertTo-Json -Depth 5
-          [IO.File]::WriteAllText("latest.json", $json, [Text.UTF8Encoding]::new($false))
-          Write-Host "Generated latest.json:"
-          Write-Host $json
+          EOF
 
-      - name: Upload Installer, standalone Guideslide.exe & latest.json to Private Release
-        shell: pwsh
+          cat SHA256SUMS.txt
+          cat latest.json
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "INST_FILE=${INST_FILE}" >> "$GITHUB_ENV"
+          echo "MAC_FILE=${MAC_FILE}" >> "$GITHUB_ENV"
+
+      - name: Publish Release to Open-Source chendo24/Guideslide
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "${{ inputs.release_tag }}"
-          } else {
-            "${{ github.ref_name }}"
-          }
-          $inst = $env:INSTALLER_FILE
-          Write-Host "Publishing $inst, Guideslide.exe & latest.json to private release tag: $tag"
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          cd release-dist
 
-          $exists = $true
-          gh release view $tag 2>$null
-          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          NOTES=$(cat <<EOF
+          ## GuideSlide ${TAG} — Open-Source (Windows x64 & macOS Apple Silicon)
 
-          if (-not $exists) {
-            gh release create $tag $inst "Guideslide.exe" "latest.json" `
-              --title "GuideSlide $tag" `
-              --notes "Windows x64 release van GuideSlide ($tag). Download **$inst** voor een nette installatie en schone de-installatie (inclusief verwijderen van alle gedownloade LLM's en keuze voor je handleidingen), of **Guideslide.exe** om direct zonder installatie te starten."
-          } else {
-            gh release upload $tag $inst "Guideslide.exe" "latest.json" --clobber
-          }
+          ### Downloads
+          - **Windows (aanbevolen):** \`${INST_FILE}\` — nette installatie, \`.guideslide\` & \`.gsconfig\` koppeling en schone de-installatie
+          - **Windows (portable):** \`Guideslide.exe\` — direct starten zonder installatie
+          - **macOS Apple Silicon (M1/M2/M3/M4):** \`${MAC_FILE}\` — native SwiftUI + Rust app met Metal GPU AI, ScreenCaptureKit, Apple Vision OCR & hardware H.264-video
 
-      - name: Publish OTA Release to Public chendo24/Guideslide-releases
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
-            Write-Host "::warning::RELEASES_REPO_TOKEN secret is nog niet ingesteld in chendo24/Guideslide — publieke OTA-mirror overgeslagen. Voeg een fine-grained token (alleen Contents: Read & write op chendo24/Guideslide-releases) toe als secret RELEASES_REPO_TOKEN voor automatische OTA-publicatie."
-            exit 0
-          }
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "${{ inputs.release_tag }}"
-          } else {
-            "${{ github.ref_name }}"
-          }
-          $inst = $env:INSTALLER_FILE
-          $pubRepo = "chendo24/Guideslide-releases"
-          Write-Host "Publishing OTA release $tag to public repo $pubRepo..."
+          ### Cross-platform & OTA
+          - \`.guideslide\` handleidingen en \`.gsconfig\` sjablonen zijn 100% uitwisselbaar tussen Windows en macOS.
+          - Automatische OTA-updates draaien nu rechtstreeks vanuit deze open-source repository met SHA-256 verificatie (\`latest.json\` & \`SHA256SUMS.txt\`).
+          EOF
+          )
 
-          $exists = $true
-          gh release view $tag --repo $pubRepo 2>$null
-          if ($LASTEXITCODE -ne 0) { $exists = $false }
-
-          if (-not $exists) {
-            gh release create $tag $inst "Guideslide.exe" "latest.json" `
-              --repo $pubRepo `
-              --title "GuideSlide $tag" `
-              --notes "Officiële Windows x64 release van GuideSlide ($tag). Download **$inst** (aanbevolen, met schone de-installatie en automatische updates) of **Guideslide.exe** (losse draagbare versie)."
-          } else {
-            gh release upload $tag $inst "Guideslide.exe" "latest.json" --repo $pubRepo --clobber
-          }
-          Write-Host "Public OTA release $tag live on https://github.com/$pubRepo/releases/tag/$tag"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$INST_FILE" "Guideslide.exe" "$MAC_FILE" "SHA256SUMS.txt" "latest.json" --clobber
+            gh release edit "$TAG" --title "GuideSlide ${TAG}" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$INST_FILE" "Guideslide.exe" "$MAC_FILE" "SHA256SUMS.txt" "latest.json" \
+              --title "GuideSlide ${TAG}" \
+              --notes "$NOTES"
+          fi

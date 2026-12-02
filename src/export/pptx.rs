@@ -1,6 +1,6 @@
-use crate::model::{Project, Step};
+use crate::model::{NormRect, Project, Step, StepKind};
 use crate::render::{render_step_image, FontSet};
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::ImageEncoder;
 use std::fs::File;
 use std::io::{Cursor, Write};
@@ -23,8 +23,9 @@ pub fn export_pptx(
         .map_err(|e| format!("Kon PowerPoint bestand niet aanmaken: {e}"))?;
     let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let opts_stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
-    let fonts = FontSet::load();
+    let fonts = FontSet::global();
     let total_slides = project.steps.len() + 2; // Cover + Steps + Outro
     let accent_hex = rgb_hex(project.branding.accent_color);
 
@@ -239,48 +240,97 @@ pub fn export_pptx(
         opts,
     )?;
 
-    // 8. Step Slides
-    for (idx, step) in project.steps.iter().enumerate() {
+    // 8. Step Slides (render & fast-encode all step screenshots in parallel across CPU cores!)
+    struct PreparedPptxImg {
+        png_bytes: Vec<u8>,
+        w: u32,
+        h: u32,
+        click_pos: Option<(f32, f32)>,
+        elem_rect: Option<NormRect>,
+    }
+
+    let step_count = project.steps.len();
+    let prepared_imgs: Vec<Result<Option<PreparedPptxImg>, String>> = std::thread::scope(|scope| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(step_count.max(1));
+        let prepare_one = |idx: usize, step: &Step| -> Result<Option<PreparedPptxImg>, String> {
+            let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) else {
+                return Ok(None);
+            };
+            let Ok(dyn_img) = image::open(&shot_path) else {
+                return Ok(None);
+            };
+            let rgba = dyn_img.to_rgba8();
+            let rendered = render_step_image(&rgba, step, idx + 1, &project.branding, fonts, false);
+            let mut png_bytes = Vec::new();
+            let enc = PngEncoder::new_with_quality(
+                Cursor::new(&mut png_bytes),
+                CompressionType::Fast,
+                PngFilterType::NoFilter,
+            );
+            enc.write_image(
+                rendered.image.as_raw(),
+                rendered.image.width(),
+                rendered.image.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| format!("PNG encoding fout voor PPTX: {e}"))?;
+            Ok(Some(PreparedPptxImg {
+                png_bytes,
+                w: rendered.image.width(),
+                h: rendered.image.height(),
+                click_pos: rendered.click_pos,
+                elem_rect: rendered.element_rect,
+            }))
+        };
+        if step_count <= 2 || workers <= 1 {
+            return project
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(idx, step)| prepare_one(idx, step))
+                .collect();
+        }
+        let chunk_size = step_count.div_ceil(workers);
+        let handles: Vec<_> = project
+            .steps
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, slice)| {
+                let start_idx = chunk_idx * chunk_size;
+                scope.spawn(move || {
+                    slice
+                        .iter()
+                        .enumerate()
+                        .map(|(off, step)| prepare_one(start_idx + off, step))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut merged = Vec::with_capacity(step_count);
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
+            }
+        }
+        merged
+    });
+
+    for (idx, (step, img_res)) in project.steps.iter().zip(prepared_imgs.into_iter()).enumerate() {
         let slide_num = idx + 2;
         let step_num = idx + 1;
+        let prep_opt = img_res?;
 
-        let mut img_info: Option<(u32, u32, Option<(f32, f32)>, Option<crate::model::NormRect>)> =
-            None;
-
-        if let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) {
-            if let Ok(dyn_img) = image::open(&shot_path) {
-                let rgba = dyn_img.to_rgba8();
-                let rendered = render_step_image(
-                    &rgba,
-                    step,
-                    step_num,
-                    &project.branding,
-                    &fonts,
-                    false,
-                );
-                let mut png_bytes = Vec::new();
-                {
-                    let enc = PngEncoder::new(Cursor::new(&mut png_bytes));
-                    enc.write_image(
-                        rendered.image.as_raw(),
-                        rendered.image.width(),
-                        rendered.image.height(),
-                        image::ExtendedColorType::Rgba8,
-                    )
-                    .map_err(|e| format!("PNG encoding fout voor PPTX: {e}"))?;
-                }
-                let media_path = format!("ppt/media/step_{step_num}.png");
-                zip.start_file(&media_path, opts)
-                    .map_err(|e| e.to_string())?;
-                zip.write_all(&png_bytes).map_err(|e| e.to_string())?;
-
-                img_info = Some((
-                    rendered.image.width(),
-                    rendered.image.height(),
-                    rendered.click_pos,
-                    rendered.element_rect,
-                ));
-            }
+        let mut img_info: Option<(u32, u32, Option<(f32, f32)>, Option<NormRect>)> = None;
+        if let Some(prep) = prep_opt {
+            let media_path = format!("ppt/media/step_{step_num}.png");
+            zip.start_file(&media_path, opts_stored)
+                .map_err(|e| e.to_string())?;
+            zip.write_all(&prep.png_bytes).map_err(|e| e.to_string())?;
+            img_info = Some((prep.w, prep.h, prep.click_pos, prep.elem_rect));
         }
 
         let slide_xml = build_step_slide_xml(
@@ -348,7 +398,8 @@ fn build_cover_slide_xml(
     } else {
         project.branding.company_name.trim()
     };
-    let meta = format!("{company}  •  {} stappen  •  {date_str}", project.steps.len());
+    let step_word = if project.steps.len() == 1 { "stap" } else { "stappen" };
+    let meta = format!("{company}  •  {} {step_word}  •  {date_str}", project.steps.len());
 
     let mut shapes = String::new();
     shapes.push_str(&rect_shape(2, "BG", 0, 0, SLIDE_W_EMU, SLIDE_H_EMU, "090B12", None, 0));
@@ -582,7 +633,84 @@ fn build_step_slide_xml(
             pic_h,
         ));
         next_id += 1;
-        let _ = elem_rect;
+
+        // Native editable rounded field highlight (`Kader`) + step number badge!
+        if step.should_show_field_highlight() {
+            let box_rect = elem_rect.or_else(|| {
+                if step.kind == StepKind::TypeText {
+                    click_pos.map(|(cx, cy)| {
+                        let rw = 0.26f32;
+                        let rh = 0.062f32;
+                        NormRect {
+                            x: (cx - rw * 0.5).clamp(0.015, 1.0 - rw - 0.015),
+                            y: (cy - rh * 0.5).clamp(0.015, 1.0 - rh - 0.015),
+                            w: rw,
+                            h: rh,
+                        }
+                    })
+                } else {
+                    None
+                }
+            });
+            if let Some(er) = box_rect {
+                let pad_x = (pic_w as f64 * 0.005).round() as i64;
+                let pad_y = (pic_h as f64 * 0.008).round() as i64;
+                let fx = (pic_x + (er.x as f64 * pic_w as f64).round() as i64 - pad_x)
+                    .clamp(pic_x + 15_000, pic_x + pic_w - 80_000);
+                let fy = (pic_y + (er.y as f64 * pic_h as f64).round() as i64 - pad_y)
+                    .clamp(pic_y + 15_000, pic_y + pic_h - 60_000);
+                let fw = ((er.w as f64 * pic_w as f64).round() as i64 + pad_x * 2)
+                    .clamp(80_000, (pic_x + pic_w - fx - 15_000).max(80_000));
+                let fh = ((er.h as f64 * pic_h as f64).round() as i64 + pad_y * 2)
+                    .clamp(60_000, (pic_y + pic_h - fy - 15_000).max(60_000));
+
+                // White contrast halo + crisp accent rounded border
+                shapes.push_str(&field_highlight_halo_shape(
+                    next_id,
+                    "FieldHalo",
+                    fx - 18_000,
+                    fy - 18_000,
+                    fw + 36_000,
+                    fh + 36_000,
+                ));
+                next_id += 1;
+
+                shapes.push_str(&field_highlight_shape(
+                    next_id,
+                    "FieldHighlight",
+                    fx,
+                    fy,
+                    fw,
+                    fh,
+                    accent,
+                ));
+                next_id += 1;
+
+                if project.branding.show_step_numbers && !step.show_click_indicator {
+                    let badge_d = 230_000i64;
+                    let bx = (fx + fw - badge_d / 2)
+                        .clamp(pic_x + 20_000, (pic_x + pic_w - badge_d - 20_000).max(pic_x + 20_000));
+                    let by = (if fy > pic_y + badge_d / 2 + 20_000 {
+                        fy - badge_d / 2
+                    } else {
+                        fy + fh - badge_d / 2
+                    })
+                    .clamp(pic_y + 20_000, (pic_y + pic_h - badge_d - 20_000).max(pic_y + 20_000));
+
+                    shapes.push_str(&badge_ellipse(
+                        next_id,
+                        "StepBadge",
+                        bx,
+                        by,
+                        badge_d,
+                        badge_d,
+                        accent,
+                        &step_num.to_string(),
+                    ));
+                    next_id += 1;
+                }
+            }
+        }
 
         // Native editable click ring (white outer halo + accent ring!) + step number badge
         if step.show_click_indicator {
@@ -816,8 +944,12 @@ fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
         9_000_000,
         800_000,
         &format!(
-            "Je hebt alle {} stappen van '{}' doorlopen.",
-            project.steps.len(),
+            "Je hebt {} van '{}' doorlopen.",
+            if project.steps.len() == 1 {
+                "de stap".to_string()
+            } else {
+                format!("alle {} stappen", project.steps.len())
+            },
             project.title
         ),
         1800,
@@ -1090,6 +1222,51 @@ fn picture_shape(
           <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
         </p:spPr>
       </p:pic>
+"#
+    )
+}
+
+fn field_highlight_halo_shape(
+    id: u32,
+    name: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+) -> String {
+    format!(
+        r#"      <p:sp>
+        <p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
+          <a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 12000"/></a:avLst></a:prstGeom>
+          <a:noFill/>
+          <a:ln w="47625"><a:solidFill><a:srgbClr val="FFFFFF"><a:alpha val="92000"/></a:srgbClr></a:solidFill></a:ln>
+        </p:spPr>
+      </p:sp>
+"#
+    )
+}
+
+fn field_highlight_shape(
+    id: u32,
+    name: &str,
+    x: i64,
+    y: i64,
+    cx: i64,
+    cy: i64,
+    accent: &str,
+) -> String {
+    format!(
+        r#"      <p:sp>
+        <p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
+          <a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 12000"/></a:avLst></a:prstGeom>
+          <a:solidFill><a:srgbClr val="{accent}"><a:alpha val="10000"/></a:srgbClr></a:solidFill>
+          <a:ln w="31750"><a:solidFill><a:srgbClr val="{accent}"/></a:solidFill></a:ln>
+        </p:spPr>
+      </p:sp>
 "#
     )
 }

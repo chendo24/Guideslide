@@ -2,6 +2,7 @@ use crate::ai::{self, AiPolishResult};
 use crate::brand_import;
 use crate::capture::hooks::{RecorderConfig, RecorderEvent, RecorderSession};
 use crate::export::{docx, html, mp4, pdf, pptx};
+use crate::i18n;
 use crate::library::{self, LibraryEntry};
 use crate::manual_bundle;
 use crate::model::{
@@ -12,6 +13,7 @@ use crate::render::apply_privacy_blur;
 use crate::sample;
 use crate::settings_bundle;
 use crate::updater::{self, PreparedUpdate, UpdateCheckResult};
+use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::{ImageEncoder, RgbaImage};
@@ -26,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 static AI_TASK_RUNNING: AtomicBool = AtomicBool::new(false);
+static EXPORT_TASK_RUNNING: AtomicBool = AtomicBool::new(false);
 static UPDATE_TASK_RUNNING: AtomicBool = AtomicBool::new(false);
 static STARTUP_UPDATE_CHECKED: AtomicBool = AtomicBool::new(false);
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -33,10 +36,11 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Icon, Window, WindowBuilder};
 use wry::http::{header::CONTENT_TYPE, Response, StatusCode};
-use wry::{WebContext, WebViewBuilder};
+use wry::{DragDropEvent, WebContext, WebViewBuilder};
 
 const INDEX_HTML: &str = include_str!("frontend/index.html");
 const STYLES_CSS: &str = include_str!("frontend/styles.css");
+const I18N_JS: &str = include_str!("frontend/i18n.js");
 const APP_JS: &str = include_str!("frontend/app.js");
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/guideslide-icon-256.png");
 const FAVICON_SVG: &str = include_str!("../../assets/favicon.svg");
@@ -57,8 +61,11 @@ struct SharedState {
     project: Project,
     project_dir: PathBuf,
     settings: AppSettings,
-    raw_cache: HashMap<PathBuf, RgbaImage>,
+    raw_cache: HashMap<PathBuf, Arc<RgbaImage>>,
     encoded_shot_cache: HashMap<String, (Vec<u8>, &'static str)>,
+    cover_cache: HashMap<String, Vec<u8>>,
+    cached_library: Vec<LibraryEntry>,
+    active_step_id: Option<String>,
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
     last_undo_coalesce: Option<(String, std::time::Instant)>,
@@ -133,6 +140,8 @@ impl SharedState {
 enum UserEvent {
     Ipc(String),
     Recorder(RecorderEvent),
+    DragHover(bool),
+    ExternalFiles(Vec<PathBuf>),
     BgProgress {
         task: String,
         progress: f32,
@@ -172,6 +181,8 @@ struct FullAppSnapshot {
     app_version: String,
     install_mode_label: String,
     latest_update: Option<UpdateCheckResult>,
+    effective_language: String,
+    detected_system_language: String,
 }
 
 #[derive(Deserialize)]
@@ -264,6 +275,9 @@ pub fn run_app() -> Result<(), String> {
         settings,
         raw_cache: HashMap::new(),
         encoded_shot_cache: HashMap::new(),
+        cover_cache: HashMap::new(),
+        cached_library: lib,
+        active_step_id: None,
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
         last_undo_coalesce: None,
@@ -287,6 +301,7 @@ pub fn run_app() -> Result<(), String> {
 
     let proto_shared = Arc::clone(&shared);
     let ipc_proxy = proxy.clone();
+    let drop_proxy = proxy.clone();
 
     let init_bg = if shared.lock().map(|s| s.settings.dark_mode).unwrap_or(false) {
         (20, 19, 18, 255)
@@ -309,6 +324,31 @@ pub fn run_app() -> Result<(), String> {
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().clone()));
         })
+        .with_drag_drop_handler(move |evt| match evt {
+            DragDropEvent::Enter { paths, .. } => {
+                if !paths.is_empty() {
+                    let _ = drop_proxy.send_event(UserEvent::DragHover(true));
+                    true
+                } else {
+                    false
+                }
+            }
+            DragDropEvent::Over { .. } => false,
+            DragDropEvent::Drop { paths, .. } => {
+                let _ = drop_proxy.send_event(UserEvent::DragHover(false));
+                if !paths.is_empty() {
+                    let _ = drop_proxy.send_event(UserEvent::ExternalFiles(paths));
+                    true
+                } else {
+                    false
+                }
+            }
+            DragDropEvent::Leave => {
+                let _ = drop_proxy.send_event(UserEvent::DragHover(false));
+                false
+            }
+            _ => false,
+        })
         .with_url("http://guideslide.localhost/")
         .build(&window)
         .map_err(|e| format!("Kon WebView2 niet starten: {e}"))?;
@@ -321,6 +361,16 @@ pub fn run_app() -> Result<(), String> {
         *control_flow = ControlFlow::Wait;
 
         match event {
+            Event::WindowEvent {
+                event: WindowEvent::Focused(true),
+                ..
+            } => {
+                // Pick up any `.guideslide` / `.gsconfig` / image file double-clicked while GuideSlide was already running!
+                let pending = library::take_pending_open_files();
+                if !pending.is_empty() && recorder.is_none() {
+                    handle_external_files(&pending, &shared, &webview, recorder.as_ref());
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -342,6 +392,17 @@ pub fn run_app() -> Result<(), String> {
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(user_evt) => match user_evt {
+                UserEvent::DragHover(active) => {
+                    if recorder.is_none() {
+                        push_js(&webview, "drag_hover", json!({ "active": active }));
+                    }
+                }
+                UserEvent::ExternalFiles(paths) => {
+                    push_js(&webview, "drag_hover", json!({ "active": false }));
+                    if recorder.is_none() {
+                        handle_external_files(&paths, &shared, &webview, recorder.as_ref());
+                    }
+                }
                 UserEvent::Ipc(raw_json) => {
                     let Ok(msg) = serde_json::from_str::<IpcMessage>(&raw_json) else {
                         return;
@@ -578,6 +639,10 @@ fn handle_protocol(
             .header(CONTENT_TYPE, "text/css; charset=utf-8")
             .body(Cow::Borrowed(STYLES_CSS.as_bytes()))
             .unwrap(),
+        "/i18n.js" => Response::builder()
+            .header(CONTENT_TYPE, "application/javascript; charset=utf-8")
+            .body(Cow::Borrowed(I18N_JS.as_bytes()))
+            .unwrap(),
         "/app.js" => Response::builder()
             .header(CONTENT_TYPE, "application/javascript; charset=utf-8")
             .body(Cow::Borrowed(APP_JS.as_bytes()))
@@ -638,69 +703,89 @@ fn handle_protocol(
                     (shot_path, if apply_blur { step.blur_rects } else { Vec::new() }, key)
                 };
 
-                // Fast zero-re-encode path: untouched full-res screenshots are already PNG/JPEG on disk!
+                // Fast zero-re-encode path: untouched full-res screenshots are served straight from disk (no RAM cache duplication!)
                 let result: (Vec<u8>, &'static str) = if !is_thumb && blur_rects.is_empty() {
                     let raw_bytes = std::fs::read(&shot_path).ok()?;
                     let mime = if raw_bytes.starts_with(&[0xFF, 0xD8]) {
                         "image/jpeg"
+                    } else if raw_bytes.len() > 12 && &raw_bytes[0..4] == b"RIFF" && &raw_bytes[8..12] == b"WEBP" {
+                        "image/webp"
                     } else {
                         "image/png"
                     };
-                    (raw_bytes, mime)
+                    return Some((raw_bytes, mime));
                 } else {
-                    let mut img = {
-                        let mut st = shared.lock().ok()?;
-                        if !st.raw_cache.contains_key(&shot_path) {
-                            let decoded = image::open(&shot_path).ok()?.to_rgba8();
-                            if st.raw_cache.len() > 32 {
-                                st.raw_cache.clear();
+                    // Check raw_cache under brief lock, decode OUTSIDE the mutex so parallel requests never stall!
+                    let cached_arc = shared
+                        .lock()
+                        .ok()
+                        .and_then(|st| st.raw_cache.get(&shot_path).cloned());
+                    let img_arc = match cached_arc {
+                        Some(a) => a,
+                        None => {
+                            let decoded = Arc::new(image::open(&shot_path).ok()?.to_rgba8());
+                            if let Ok(mut st) = shared.lock() {
+                                if st.raw_cache.len() >= 16 {
+                                    st.raw_cache.clear();
+                                }
+                                st.raw_cache.insert(shot_path.clone(), Arc::clone(&decoded));
                             }
-                            st.raw_cache.insert(shot_path.clone(), decoded);
+                            decoded
                         }
-                        st.raw_cache.get(&shot_path)?.clone()
                     };
 
-                    if !blur_rects.is_empty() {
-                        let (ow, oh) = (img.width(), img.height());
-                        for br in &blur_rects {
-                            apply_privacy_blur(
-                                &mut img,
-                                (br.x * ow as f32).round() as u32,
-                                (br.y * oh as f32).round() as u32,
-                                (br.w * ow as f32).round() as u32,
-                                (br.h * oh as f32).round() as u32,
-                            );
-                        }
-                    }
-
-                    if is_thumb {
-                        let rgb = image::DynamicImage::ImageRgba8(img)
-                            .thumbnail(280, 200)
-                            .to_rgb8();
+                    if is_thumb && blur_rects.is_empty() {
+                        // Thumbnail directly without cloning full 4K RGBA buffer!
+                        let rgb = image::imageops::thumbnail(img_arc.as_ref(), 280, 200);
+                        let rgb_img = image::DynamicImage::ImageRgba8(rgb).to_rgb8();
                         let mut out = Vec::new();
                         let mut enc = JpegEncoder::new_with_quality(&mut out, 80);
-                        enc.encode_image(&rgb).ok()?;
+                        enc.encode_image(&rgb_img).ok()?;
                         (out, "image/jpeg")
                     } else {
-                        let mut out = Vec::new();
-                        let enc = PngEncoder::new_with_quality(
-                            Cursor::new(&mut out),
-                            CompressionType::Fast,
-                            PngFilterType::NoFilter,
-                        );
-                        enc.write_image(
-                            img.as_raw(),
-                            img.width(),
-                            img.height(),
-                            image::ExtendedColorType::Rgba8,
-                        )
-                        .ok()?;
-                        (out, "image/png")
+                        let mut img = (*img_arc).clone();
+                        if !blur_rects.is_empty() {
+                            let (ow, oh) = (img.width(), img.height());
+                            for br in &blur_rects {
+                                apply_privacy_blur(
+                                    &mut img,
+                                    (br.x * ow as f32).round() as u32,
+                                    (br.y * oh as f32).round() as u32,
+                                    (br.w * ow as f32).round() as u32,
+                                    (br.h * oh as f32).round() as u32,
+                                );
+                            }
+                        }
+
+                        if is_thumb {
+                            let rgb = image::DynamicImage::ImageRgba8(img)
+                                .thumbnail(280, 200)
+                                .to_rgb8();
+                            let mut out = Vec::new();
+                            let mut enc = JpegEncoder::new_with_quality(&mut out, 80);
+                            enc.encode_image(&rgb).ok()?;
+                            (out, "image/jpeg")
+                        } else {
+                            let mut out = Vec::new();
+                            let enc = PngEncoder::new_with_quality(
+                                Cursor::new(&mut out),
+                                CompressionType::Fast,
+                                PngFilterType::NoFilter,
+                            );
+                            enc.write_image(
+                                img.as_raw(),
+                                img.width(),
+                                img.height(),
+                                image::ExtendedColorType::Rgba8,
+                            )
+                            .ok()?;
+                            (out, "image/png")
+                        }
                     }
                 };
 
                 if let Ok(mut st) = shared.lock() {
-                    if st.encoded_shot_cache.len() > 96 {
+                    if st.encoded_shot_cache.len() >= 48 {
                         st.encoded_shot_cache.clear();
                     }
                     st.encoded_shot_cache.insert(cache_key, result.clone());
@@ -733,19 +818,27 @@ fn handle_protocol(
                     .map(url_decode_simple)
                     .filter(|s| !s.is_empty())
             });
-            let bytes_opt = shared.lock().ok().and_then(|st| {
-                let p = if let Some(ref pid) = requested_profile {
+            // Resolve path briefly under lock, then read from disk OUTSIDE the mutex!
+            let logo_path_opt = shared.lock().ok().and_then(|st| {
+                if let Some(ref pid) = requested_profile {
                     st.settings
                         .profile_by_id(pid)
-                        .and_then(|pr| pr.branding.logo_path.as_ref())
+                        .and_then(|pr| pr.branding.logo_path.clone())
                 } else {
-                    st.settings.branding.logo_path.as_ref()
-                }?;
-                std::fs::read(p).ok()
+                    st.settings.branding.logo_path.clone()
+                }
             });
+            let bytes_opt = logo_path_opt.and_then(|p| std::fs::read(p).ok());
             if let Some(bytes) = bytes_opt {
+                let mime = if bytes.starts_with(&[0xFF, 0xD8]) {
+                    "image/jpeg"
+                } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                    "image/webp"
+                } else {
+                    "image/png"
+                };
                 Response::builder()
-                    .header(CONTENT_TYPE, "image/png")
+                    .header(CONTENT_TYPE, mime)
                     .header("Cache-Control", "no-store")
                     .body(Cow::Owned(bytes))
                     .unwrap()
@@ -759,20 +852,31 @@ fn handle_protocol(
         p if p.starts_with("/api/cover/") => {
             let dir_name = p.trim_start_matches("/api/cover/");
             let decoded = url_decode_simple(dir_name);
-            let bytes_opt = (|| -> Option<Vec<u8>> {
+            let cache_key = format!("{}|{}", decoded, query.unwrap_or(""));
+            let cached = shared
+                .lock()
+                .ok()
+                .and_then(|st| st.cover_cache.get(&cache_key).cloned());
+            let bytes_opt = cached.or_else(|| {
                 let cover_path = library::find_cover_image_path(&decoded)?;
                 let img = image::open(cover_path).ok()?;
                 let rgb = img.thumbnail(560, 380).to_rgb8();
                 let mut out = Vec::new();
                 let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
                 enc.encode_image(&rgb).ok()?;
+                if let Ok(mut st) = shared.lock() {
+                    if st.cover_cache.len() >= 40 {
+                        st.cover_cache.clear();
+                    }
+                    st.cover_cache.insert(cache_key, out.clone());
+                }
                 Some(out)
-            })();
+            });
 
             if let Some(bytes) = bytes_opt {
                 Response::builder()
                     .header(CONTENT_TYPE, "image/jpeg")
-                    .header("Cache-Control", "no-store")
+                    .header("Cache-Control", "private, max-age=300")
                     .body(Cow::Owned(bytes))
                     .unwrap()
             } else {
@@ -1035,10 +1139,105 @@ fn handle_ipc(
             push_library_only(shared, webview);
             push_history_only(shared, webview);
         }
+        "select_step_sync" => {
+            if let Ok(mut st) = shared.lock() {
+                st.active_step_id = msg.payload["id"].as_str().map(str::to_string);
+            }
+        }
         "update_step" => {
             let Some(step_id) = msg.payload["id"].as_str() else { return };
             let mut needs_snapshot = false;
             if let Ok(mut st) = shared.lock() {
+                let Some(step_idx) = st.project.steps.iter().position(|s| s.id == step_id) else {
+                    return;
+                };
+                let prev_step_snapshot = st.project.steps[step_idx].clone();
+                let mut mutated_step = prev_step_snapshot.clone();
+
+                if let Some(v) = msg.payload["title"].as_str() {
+                    mutated_step.title = v.to_string();
+                }
+                if let Some(v) = msg.payload["description"].as_str() {
+                    mutated_step.description = v.to_string();
+                }
+                if let Some(v) = msg.payload["tip"].as_str() {
+                    mutated_step.tip = v.to_string();
+                }
+                if let Some(v) = msg.payload["kind"].as_str() {
+                    if let Ok(k) = serde_json::from_value::<StepKind>(json!(v)) {
+                        mutated_step.kind = k;
+                    }
+                }
+                if let Some(v) = msg.payload["crop_mode"].as_str() {
+                    if let Ok(cm) = serde_json::from_value::<CropMode>(json!(v)) {
+                        mutated_step.crop_mode = cm;
+                    }
+                }
+                if let Some(v) = msg.payload["zoom_level"].as_f64() {
+                    mutated_step.zoom_level = (v as f32).clamp(1.0, 5.0);
+                }
+                if let Some(v) = msg.payload["duration_secs"].as_f64() {
+                    mutated_step.duration_secs = (v as f32).clamp(1.5, 15.0);
+                }
+                if let Some(v) = msg.payload["show_click_indicator"].as_bool() {
+                    mutated_step.show_click_indicator = v;
+                }
+                if let Some(v) = msg.payload["show_field_highlight"].as_bool() {
+                    mutated_step.show_field_highlight = Some(v);
+                }
+                if let Some(v) = msg.payload.get("clipboard_text") {
+                    if v.is_null() {
+                        mutated_step.clipboard_text = None;
+                    } else if let Some(s) = v.as_str() {
+                        mutated_step.clipboard_text = if s.is_empty() { None } else { Some(s.to_string()) };
+                    }
+                }
+                if let Some(v) = msg.payload["mask_typed_text"].as_bool() {
+                    mutated_step.mask_typed_text = v;
+                }
+                if let Some(v) = msg.payload["flagged_misclick"].as_bool() {
+                    mutated_step.flagged_misclick = v;
+                }
+                if let Some(v) = msg.payload["check_note"].as_str() {
+                    mutated_step.check_note = v.to_string();
+                }
+                if let Some(v) = msg.payload.get("typed_text") {
+                    if v.is_null() {
+                        mutated_step.typed_text = None;
+                    } else if let Some(s) = v.as_str() {
+                        mutated_step.typed_text = if s.is_empty() { None } else { Some(s.to_string()) };
+                    }
+                }
+                if let Some(arr) = msg.payload["click_pos"].as_array() {
+                    if arr.len() == 2 {
+                        if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                            mutated_step.click_pos = Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
+                        }
+                    }
+                }
+                if let Some(er_val) = msg.payload.get("element_rect") {
+                    if er_val.is_null() {
+                        mutated_step.ui_info.element_rect = None;
+                    } else if let Ok(rect) = serde_json::from_value::<NormRect>(er_val.clone()) {
+                        mutated_step.ui_info.element_rect = Some(rect);
+                    }
+                }
+                if let Some(rects_val) = msg.payload.get("blur_rects") {
+                    if let Ok(rects) = serde_json::from_value::<Vec<NormRect>>(rects_val.clone()) {
+                        if mutated_step.blur_rects != rects {
+                            mutated_step.blur_rects = rects;
+                            needs_snapshot = true;
+                        }
+                    }
+                }
+
+                // Skip no-op updates so clicking the active crop button never destroys redo history!
+                let unchanged = serde_json::to_string(&prev_step_snapshot).ok()
+                    == serde_json::to_string(&mutated_step).ok();
+                if unchanged {
+                    return;
+                }
+
                 let is_text_only = msg.payload.get("kind").is_none()
                     && msg.payload.get("crop_mode").is_none()
                     && msg.payload.get("zoom_level").is_none()
@@ -1053,82 +1252,7 @@ fn handle_ipc(
                 } else {
                     st.record_undo();
                 }
-                if let Some(step) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
-                    if let Some(v) = msg.payload["title"].as_str() {
-                        step.title = v.to_string();
-                    }
-                    if let Some(v) = msg.payload["description"].as_str() {
-                        step.description = v.to_string();
-                    }
-                    if let Some(v) = msg.payload["tip"].as_str() {
-                        step.tip = v.to_string();
-                    }
-                    if let Some(v) = msg.payload["kind"].as_str() {
-                        if let Ok(k) = serde_json::from_value::<StepKind>(json!(v)) {
-                            step.kind = k;
-                        }
-                    }
-                    if let Some(v) = msg.payload["crop_mode"].as_str() {
-                        if let Ok(cm) = serde_json::from_value::<CropMode>(json!(v)) {
-                            step.crop_mode = cm;
-                        }
-                    }
-                    if let Some(v) = msg.payload["zoom_level"].as_f64() {
-                        step.zoom_level = (v as f32).clamp(1.0, 5.0);
-                    }
-                    if let Some(v) = msg.payload["duration_secs"].as_f64() {
-                        step.duration_secs = (v as f32).clamp(1.5, 15.0);
-                    }
-                    if let Some(v) = msg.payload["show_click_indicator"].as_bool() {
-                        step.show_click_indicator = v;
-                    }
-                    if let Some(v) = msg.payload["show_field_highlight"].as_bool() {
-                        step.show_field_highlight = Some(v);
-                    }
-                    if let Some(v) = msg.payload.get("clipboard_text") {
-                        if v.is_null() {
-                            step.clipboard_text = None;
-                        } else if let Some(s) = v.as_str() {
-                            step.clipboard_text = if s.is_empty() { None } else { Some(s.to_string()) };
-                        }
-                    }
-                    if let Some(v) = msg.payload["mask_typed_text"].as_bool() {
-                        step.mask_typed_text = v;
-                    }
-                    if let Some(v) = msg.payload["flagged_misclick"].as_bool() {
-                        step.flagged_misclick = v;
-                    }
-                    if let Some(v) = msg.payload["check_note"].as_str() {
-                        step.check_note = v.to_string();
-                    }
-                    if let Some(v) = msg.payload.get("typed_text") {
-                        if v.is_null() {
-                            step.typed_text = None;
-                        } else if let Some(s) = v.as_str() {
-                            step.typed_text = if s.is_empty() { None } else { Some(s.to_string()) };
-                        }
-                    }
-                    if let Some(arr) = msg.payload["click_pos"].as_array() {
-                        if arr.len() == 2 {
-                            if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
-                                step.click_pos = Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
-                            }
-                        }
-                    }
-                    if let Some(er_val) = msg.payload.get("element_rect") {
-                        if er_val.is_null() {
-                            step.ui_info.element_rect = None;
-                        } else if let Ok(rect) = serde_json::from_value::<NormRect>(er_val.clone()) {
-                            step.ui_info.element_rect = Some(rect);
-                        }
-                    }
-                    if let Some(rects_val) = msg.payload.get("blur_rects") {
-                        if let Ok(rects) = serde_json::from_value::<Vec<NormRect>>(rects_val.clone()) {
-                            step.blur_rects = rects;
-                            needs_snapshot = true;
-                        }
-                    }
-                }
+                st.project.steps[step_idx] = mutated_step;
                 let dir = st.project_dir.clone();
                 let _ = st.project.save_to_dir(&dir);
             }
@@ -1136,6 +1260,61 @@ fn handle_ipc(
                 push_snapshot(shared, webview, recorder.as_ref());
             } else {
                 push_history_only(shared, webview);
+            }
+        }
+        "replace_step_image" => {
+            let step_id = msg.payload["id"].as_str().map(str::to_string);
+            let Some(img_path) = parented_dialog(window)
+                .set_title("Kies een afbeelding voor deze dia")
+                .add_filter("Afbeeldingen (*.png, *.jpg, *.webp, *.bmp)", &["png", "jpg", "jpeg", "webp", "bmp"])
+                .pick_file()
+            else {
+                return;
+            };
+            match std::fs::read(&img_path) {
+                Ok(bytes) => {
+                    match apply_image_bytes_to_step(shared, step_id.as_deref(), &bytes) {
+                        Ok(target_id) => {
+                            push_snapshot(shared, webview, recorder.as_ref());
+                            push_js(webview, "select_step", json!({ "id": target_id }));
+                            push_js(
+                                webview,
+                                "toast",
+                                json!({
+                                    "kind": "success",
+                                    "title": "Afbeelding bijgewerkt",
+                                    "message": "De nieuwe afbeelding staat direct op deze dia (Ctrl+Z om ongedaan te maken)."
+                                }),
+                            );
+                        }
+                        Err(e) => push_js(webview, "error", json!({ "message": e })),
+                    }
+                }
+                Err(_) => push_js(webview, "error", json!({ "message": "Kon de gekozen afbeelding niet lezen." })),
+            }
+        }
+        "paste_step_image" => {
+            let step_id = msg.payload["id"].as_str().map(str::to_string);
+            let Some(b64) = msg.payload["image_base64"].as_str() else { return };
+            let raw_b64 = b64.split_once(',').map(|(_, rest)| rest).unwrap_or(b64);
+            match base64::engine::general_purpose::STANDARD.decode(raw_b64) {
+                Ok(bytes) => match apply_image_bytes_to_step(shared, step_id.as_deref(), &bytes) {
+                    Ok(target_id) => {
+                        push_snapshot(shared, webview, recorder.as_ref());
+                        push_js(webview, "select_step", json!({ "id": target_id }));
+                        push_js(
+                            webview,
+                            "toast",
+                            json!({
+                                "kind": "success",
+                                "title": "Afbeelding geplakt",
+                                "message": "De gekopieerde schermafbeelding staat nu op deze dia."
+                            }),
+                        );
+                    }
+                    Err(e) => push_js(webview, "error", json!({ "message": e })),
+                },
+                Err(_) => push_js(webview, "error", json!({ "message": "Kon de geplakte afbeelding niet verwerken." })),
             }
         }
         "add_note_step" => {
@@ -1826,7 +2005,7 @@ fn handle_ipc(
                 return;
             }
             let req_ctx = msg.payload["ai_context"].as_str().map(str::to_string);
-            let (proj, pdir, cfg) = {
+            let (proj, pdir, cfg, eff_lang) = {
                 let Ok(mut st) = shared.lock() else {
                     AI_TASK_RUNNING.store(false, Ordering::SeqCst);
                     return;
@@ -1838,10 +2017,12 @@ fn handle_ipc(
                         let _ = st.project.save_to_dir(&dir);
                     }
                 }
+                let lang = i18n::resolve_effective_language(&st.settings.language).to_string();
                 (
                     st.project.clone(),
                     st.project_dir.clone(),
                     st.settings.ai.clone(),
+                    lang,
                 )
             };
             if proj.steps.is_empty() {
@@ -1863,7 +2044,7 @@ fn handle_ipc(
             thread::spawn(move || {
                 let p_prog = p.clone();
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ai::polish_project_with_ai_with_progress(&proj, &pdir, &cfg, move |frac, text| {
+                    ai::polish_project_with_ai_with_progress(&proj, &pdir, &cfg, &eff_lang, move |frac, text| {
                         let _ = p_prog.send_event(UserEvent::BgProgress {
                             task: "ai_polish".to_string(),
                             progress: frac,
@@ -1887,6 +2068,85 @@ fn handle_ipc(
                     Err(_) => {
                         let _ = p.send_event(UserEvent::BgError(
                             "De schrijfhulp liep onverwacht vast. Probeer 'Foto's controleren & snel netjes maken' of kies een snellere schrijfhulp.".to_string(),
+                        ));
+                    }
+                }
+            });
+        }
+        "polish_single_step_ai" => {
+            let Some(step_id) = msg.payload["step_id"].as_str().map(str::to_string) else {
+                return;
+            };
+            if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp is al bezig. Klik op Annuleren om te stoppen." }),
+                );
+                return;
+            }
+            let req_ctx = msg.payload["ai_context"].as_str().map(str::to_string);
+            let (proj, pdir, cfg, eff_lang) = {
+                let Ok(mut st) = shared.lock() else {
+                    AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                    return;
+                };
+                if let Some(ctx) = req_ctx {
+                    if st.project.ai_context != ctx {
+                        st.project.ai_context = ctx;
+                        let dir = st.project_dir.clone();
+                        let _ = st.project.save_to_dir(&dir);
+                    }
+                }
+                let lang = i18n::resolve_effective_language(&st.settings.language).to_string();
+                (
+                    st.project.clone(),
+                    st.project_dir.clone(),
+                    st.settings.ai.clone(),
+                    lang,
+                )
+            };
+            ai::reset_cancel_flag();
+            let p = proxy.clone();
+            let _ = p.send_event(UserEvent::BgProgress {
+                task: "ai_polish".to_string(),
+                progress: 0.08,
+                text: "Deze dia herschrijven met schrijfhulp…".to_string(),
+            });
+            thread::spawn(move || {
+                let p_prog = p.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ai::polish_single_step_with_ai_with_progress(
+                        &proj,
+                        &step_id,
+                        &pdir,
+                        &cfg,
+                        &eff_lang,
+                        move |frac, text| {
+                            let _ = p_prog.send_event(UserEvent::BgProgress {
+                                task: "ai_polish".to_string(),
+                                progress: frac,
+                                text,
+                            });
+                        },
+                    )
+                }));
+                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                match outcome {
+                    Ok(Ok(res)) => {
+                        let _ = p.send_event(UserEvent::BgAiPolishDone(res));
+                    }
+                    Ok(Err(e)) if e == ai::CANCELLED_ERR => {
+                        let _ = p.send_event(UserEvent::BgAiCancelled(
+                            "Het herschrijven van deze dia is gestopt.".to_string(),
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        let _ = p.send_event(UserEvent::BgError(e));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError(
+                            "De schrijfhulp liep onverwacht vast bij deze dia.".to_string(),
                         ));
                     }
                 }
@@ -1994,7 +2254,7 @@ fn handle_ipc(
         }
         "open_url" => {
             if let Some(url) = msg.payload["url"].as_str() {
-                if url.starts_with("https://github.com/chendo24/Guideslide-releases") {
+                if url.starts_with("https://github.com/chendo24/Guideslide") {
                     open_url_in_browser(url);
                 }
             }
@@ -2128,31 +2388,38 @@ fn handle_ipc(
         }
         // --- Exports ---
         "export_docx" => {
+            if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
+                return;
+            }
             let (mut proj, pdir) = {
-                let Ok(st) = shared.lock() else { return };
+                let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
                 return;
             }
             let def_name = format!("{}.docx", library::slugify(&proj.title));
-            let Some(path) = parented_dialog(window)
+            let Some(raw_path) = parented_dialog(window)
                 .add_filter("Word Document", &["docx"])
                 .set_file_name(&def_name)
                 .save_file()
             else {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 return;
             };
+            let path = ensure_extension(raw_path, "docx");
             let p = proxy.clone();
             let has_tpl = proj.branding.docx_template_path.is_some();
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "export".to_string(),
                 progress: 0.35,
                 text: if has_tpl {
-                    "Word (.docx) genereren in jouw huisstijl-sjabloon...".to_string()
+                    "Word (.docx) genereren in jouw sjabloon...".to_string()
                 } else {
                     "Word handleiding (.docx) opbouwen...".to_string()
                 },
@@ -2162,6 +2429,7 @@ fn handle_ipc(
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     docx::export_docx(&proj, &pdir, &path, 92)
                 }));
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 match outcome {
                     Ok(Ok(())) => {
                         let _ = p.send_event(UserEvent::BgExportDone {
@@ -2179,24 +2447,31 @@ fn handle_ipc(
             });
         }
         "export_pdf" => {
+            if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
+                return;
+            }
             let (mut proj, pdir) = {
-                let Ok(st) = shared.lock() else { return };
+                let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
                 return;
             }
             let def_name = format!("{}.pdf", library::slugify(&proj.title));
-            let Some(path) = parented_dialog(window)
+            let Some(raw_path) = parented_dialog(window)
                 .add_filter("PDF Handleiding", &["pdf"])
                 .set_file_name(&def_name)
                 .save_file()
             else {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 return;
             };
+            let path = ensure_extension(raw_path, "pdf");
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "export".to_string(),
@@ -2208,6 +2483,7 @@ fn handle_ipc(
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     pdf::export_pdf(&proj, &pdir, &path, 92)
                 }));
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 match outcome {
                     Ok(Ok(())) => {
                         let _ = p.send_event(UserEvent::BgExportDone {
@@ -2225,34 +2501,43 @@ fn handle_ipc(
             });
         }
         "export_pptx" => {
-            let (proj, pdir) = {
-                let Ok(st) = shared.lock() else { return };
+            if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
+                return;
+            }
+            let (mut proj, pdir) = {
+                let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
                 return;
             }
             let def_name = format!("{}.pptx", library::slugify(&proj.title));
-            let Some(path) = parented_dialog(window)
+            let Some(raw_path) = parented_dialog(window)
                 .add_filter("PowerPoint Presentatie", &["pptx"])
                 .set_file_name(&def_name)
                 .save_file()
             else {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 return;
             };
+            let path = ensure_extension(raw_path, "pptx");
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "export".to_string(),
                 progress: 0.35,
                 text: "Bewerkbare PowerPoint (.pptx) genereren...".to_string(),
             });
+            proj.updated_at = chrono::Local::now();
             thread::spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     pptx::export_pptx(&proj, &pdir, &path)
                 }));
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 match outcome {
                     Ok(Ok(())) => {
                         let _ = p.send_event(UserEvent::BgExportDone {
@@ -2270,8 +2555,12 @@ fn handle_ipc(
             });
         }
         "export_mp4" => {
-            let (proj, pdir, quality, pace) = {
-                let Ok(mut st) = shared.lock() else { return };
+            if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
+                return;
+            }
+            let (mut proj, pdir, quality, pace) = {
+                let Ok(mut st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
                 let q = msg.payload["quality"]
                     .as_str()
                     .and_then(|s| serde_json::from_value::<Mp4Quality>(json!(s)).ok())
@@ -2288,17 +2577,21 @@ fn handle_ipc(
                 (pr, st.project_dir.clone(), q, pace)
             };
             if proj.steps.is_empty() {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
                 return;
             }
             let def_name = format!("{}.mp4", library::slugify(&proj.title));
-            let Some(path) = parented_dialog(window)
+            let Some(raw_path) = parented_dialog(window)
                 .add_filter("MP4 Video", &["mp4"])
                 .set_file_name(&def_name)
                 .save_file()
             else {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 return;
             };
+            let path = ensure_extension(raw_path, "mp4");
+            proj.updated_at = chrono::Local::now();
             let p = proxy.clone();
             thread::spawn(move || {
                 let p_prog = p.clone();
@@ -2318,6 +2611,7 @@ fn handle_ipc(
                         },
                     )
                 }));
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 match outcome {
                     Ok(Ok(())) => {
                         let _ = p.send_event(UserEvent::BgExportDone {
@@ -2335,34 +2629,43 @@ fn handle_ipc(
             });
         }
         "export_html" => {
-            let (proj, pdir) = {
-                let Ok(st) = shared.lock() else { return };
+            if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
+                return;
+            }
+            let (mut proj, pdir) = {
+                let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
                 return;
             }
             let def_name = format!("{}_interactief.html", library::slugify(&proj.title));
-            let Some(path) = parented_dialog(window)
+            let Some(raw_path) = parented_dialog(window)
                 .add_filter("Interactieve HTML Handleiding", &["html"])
                 .set_file_name(&def_name)
                 .save_file()
             else {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 return;
             };
+            let path = ensure_extension(raw_path, "html");
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "export".to_string(),
                 progress: 0.4,
                 text: "Interactieve webpagina (.html) genereren...".to_string(),
             });
+            proj.updated_at = chrono::Local::now();
             thread::spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     html::export_interactive_html(&proj, &pdir, &path, 92)
                 }));
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 match outcome {
                     Ok(Ok(())) => {
                         let _ = p.send_event(UserEvent::BgExportDone {
@@ -2380,13 +2683,18 @@ fn handle_ipc(
             });
         }
         "export_guideslide" => {
+            if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
+                return;
+            }
             let (mut proj, pdir) = {
-                let Ok(st) = shared.lock() else { return };
+                let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
                 return;
             }
@@ -2396,13 +2704,10 @@ fn handle_ipc(
                 .set_file_name(&def_name)
                 .save_file()
             else {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 return;
             };
-            let path = if raw_path.extension().is_none() {
-                raw_path.with_extension("guideslide")
-            } else {
-                raw_path
-            };
+            let path = ensure_extension(raw_path, "guideslide");
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
                 task: "export".to_string(),
@@ -2414,6 +2719,7 @@ fn handle_ipc(
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     manual_bundle::export_manual_bundle(&proj, &pdir, &path)
                 }));
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
                 match outcome {
                     Ok(Ok(_summary)) => {
                         let _ = p.send_event(UserEvent::BgExportDone {
@@ -2440,6 +2746,175 @@ fn handle_ipc(
             }
         }
         _ => {}
+    }
+}
+
+fn ensure_extension(path: PathBuf, ext: &str) -> PathBuf {
+    if path.extension().is_none() {
+        path.with_extension(ext)
+    } else {
+        path
+    }
+}
+
+/// Decodes PNG/JPEG/WebP/BMP bytes, saves a crisp PNG into `project_dir/screenshots`,
+/// and attaches it to the specified (or active) dia, or appends a new dia if none exists.
+fn apply_image_bytes_to_step(
+    shared: &Arc<Mutex<SharedState>>,
+    step_id: Option<&str>,
+    raw_bytes: &[u8],
+) -> Result<String, String> {
+    if raw_bytes.len() > 30 * 1024 * 1024 {
+        return Err("De afbeelding is groter dan 30 MB.".to_string());
+    }
+    let decoded = image::load_from_memory(raw_bytes)
+        .map_err(|_| "Ongeldig of niet-ondersteund afbeeldingstype (gebruik PNG, JPG of WebP).".to_string())?
+        .to_rgba8();
+    let (iw, ih) = decoded.dimensions();
+    if iw < 8 || ih < 8 {
+        return Err("De gekozen afbeelding is te klein.".to_string());
+    }
+    let mut png_bytes = Vec::new();
+    let enc = PngEncoder::new_with_quality(
+        Cursor::new(&mut png_bytes),
+        CompressionType::Fast,
+        PngFilterType::NoFilter,
+    );
+    enc.write_image(decoded.as_raw(), iw, ih, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("Kon afbeelding niet omzetten: {e}"))?;
+
+    let mut st = shared
+        .lock()
+        .map_err(|_| "Kon projectstatus niet vergrendelen.".to_string())?;
+    st.record_undo();
+    let pdir = st.project_dir.clone();
+    let shots_dir = pdir.join("screenshots");
+    std::fs::create_dir_all(&shots_dir).map_err(|e| e.to_string())?;
+
+    let chosen_id = step_id
+        .map(str::to_string)
+        .or_else(|| st.active_step_id.clone())
+        .filter(|id| st.project.steps.iter().any(|s| &s.id == id))
+        .or_else(|| st.project.steps.last().map(|s| s.id.clone()));
+
+    let target_id = if let Some(id) = chosen_id {
+        id
+    } else {
+        let mut s = Step::new_manual("Nieuwe afbeelding", "Voeg hier uitleg toe bij deze afbeelding.");
+        s.crop_mode = CropMode::FullScreen;
+        let id = s.id.clone();
+        st.project.steps.push(s);
+        id
+    };
+
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
+    let id_frag: String = target_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    let rel_path = format!("screenshots/step_{id_frag}_{stamp}.png");
+    std::fs::write(pdir.join(&rel_path), &png_bytes)
+        .map_err(|e| format!("Kon afbeelding niet opslaan: {e}"))?;
+
+    if let Some(step) = st.project.steps.iter_mut().find(|s| s.id == target_id) {
+        step.screenshot_file = Some(rel_path);
+        step.image_width = iw;
+        step.image_height = ih;
+        step.blur_rects.clear();
+        if step.click_pos.is_none() {
+            step.click_pos = Some((0.5, 0.5));
+        }
+    }
+    st.encoded_shot_cache.clear();
+    st.cover_cache.clear();
+    let _ = st.project.save_to_dir(&pdir);
+    Ok(target_id)
+}
+
+/// Unified handler for files opened via Explorer double-click handoff OR native Drag & Drop!
+fn handle_external_files(
+    paths: &[PathBuf],
+    shared: &Arc<Mutex<SharedState>>,
+    webview: &wry::WebView,
+    recorder: Option<&RecorderSession>,
+) {
+    for p in paths {
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "guideslide" {
+            let local_branding = shared
+                .lock()
+                .map(|st| st.settings.branding.clone())
+                .unwrap_or_default();
+            match manual_bundle::import_manual_bundle(p, local_branding) {
+                Ok((proj, dir, summary)) => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.project = proj;
+                        st.project_dir = dir;
+                        st.clear_caches_and_history();
+                        st.cover_cache.clear();
+                    }
+                    push_snapshot(shared, webview, recorder);
+                    push_js(webview, "switch_view", json!({ "view": "editor" }));
+                    push_js(
+                        webview,
+                        "toast",
+                        json!({
+                            "kind": "success",
+                            "title": "Handleiding geïmporteerd",
+                            "message": format!("'{}' ({}) staat nu in je bibliotheek en is klaar om te bewerken.", summary.title, summary.summary_nl())
+                        }),
+                    );
+                }
+                Err(e) => push_js(webview, "error", json!({ "message": e })),
+            }
+        } else if ext == "gsconfig" {
+            match settings_bundle::import_settings_bundle(p) {
+                Ok((imported, summary)) => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.project.branding = imported.branding.clone();
+                        st.settings = imported;
+                        let _ = st.settings.save();
+                        let dir = st.project_dir.clone();
+                        let _ = st.project.save_to_dir(&dir);
+                    }
+                    push_snapshot(shared, webview, recorder);
+                    push_js(
+                        webview,
+                        "toast",
+                        json!({
+                            "kind": "success",
+                            "title": "Instellingen overgenomen",
+                            "message": format!("Geïmporteerd: {}.", summary.summary_nl())
+                        }),
+                    );
+                }
+                Err(e) => push_js(webview, "error", json!({ "message": e })),
+            }
+        } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+            match std::fs::read(p) {
+                Ok(bytes) => match apply_image_bytes_to_step(shared, None, &bytes) {
+                    Ok(target_id) => {
+                        push_snapshot(shared, webview, recorder);
+                        push_js(webview, "select_step", json!({ "id": target_id }));
+                        push_js(
+                            webview,
+                            "toast",
+                            json!({
+                                "kind": "success",
+                                "title": "Afbeelding toegevoegd",
+                                "message": "De neergezette afbeelding staat nu op je dia."
+                            }),
+                        );
+                    }
+                    Err(e) => push_js(webview, "error", json!({ "message": e })),
+                },
+                Err(_) => push_js(webview, "error", json!({ "message": "Kon de afbeelding niet lezen." })),
+            }
+        }
     }
 }
 
@@ -2569,13 +3044,36 @@ fn push_snapshot(
     webview: &wry::WebView,
     recorder: Option<&RecorderSession>,
 ) {
-    let Ok(st) = shared.lock() else { return };
-    let dir_name = st
-        .project_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
+    // Extract state under brief lock, then drop lock BEFORE filesystem scans (`list_library` / GGUF checks)!
+    let (project, dir_name, settings, can_undo, can_redo, latest_update, cached_lib) = {
+        let Ok(st) = shared.lock() else { return };
+        let dir_name = st
+            .project_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        (
+            st.project.clone(),
+            dir_name,
+            st.settings.clone(),
+            !st.undo_stack.is_empty(),
+            !st.redo_stack.is_empty(),
+            st.latest_update.clone(),
+            st.cached_library.clone(),
+        )
+    };
+
+    // During live recording, skip rescanning Documents on every click!
+    let library = if recorder.is_some() {
+        cached_lib
+    } else {
+        let fresh = library::list_library();
+        if let Ok(mut st) = shared.lock() {
+            st.cached_library = fresh.clone();
+        }
+        fresh
+    };
 
     let mut installed_presets = Vec::new();
     for p in [
@@ -2587,24 +3085,27 @@ fn push_snapshot(
             installed_presets.push(p);
         }
     }
-    let ai_installed = ai::is_builtin_ai_installed(st.settings.ai.builtin_preset);
+    let ai_installed = installed_presets.contains(&settings.ai.builtin_preset);
+    let detected_system_language = i18n::detect_system_language().to_string();
+    let effective_language = i18n::resolve_effective_language(&settings.language).to_string();
 
     let snap = FullAppSnapshot {
-        project: st.project.clone(),
+        project,
         project_dir_name: dir_name,
-        settings: st.settings.clone(),
-        library: library::list_library(),
+        settings,
+        library,
         recording: recorder.is_some(),
         paused: recorder.is_some_and(|r| r.is_paused()),
         ai_installed,
         ai_installed_presets: installed_presets,
-        can_undo: !st.undo_stack.is_empty(),
-        can_redo: !st.redo_stack.is_empty(),
+        can_undo,
+        can_redo,
         app_version: updater::CURRENT_VERSION.to_string(),
         install_mode_label: updater::detect_install_mode().label_nl().to_string(),
-        latest_update: st.latest_update.clone(),
+        latest_update,
+        effective_language,
+        detected_system_language,
     };
-    drop(st);
 
     if let Ok(val) = serde_json::to_value(snap) {
         push_js(webview, "state", val);
@@ -3005,6 +3506,9 @@ mod tests {
             settings: AppSettings::default(),
             raw_cache: HashMap::new(),
             encoded_shot_cache: HashMap::new(),
+            cover_cache: HashMap::new(),
+            cached_library: Vec::new(),
+            active_step_id: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_undo_coalesce: None,

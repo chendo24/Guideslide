@@ -12,9 +12,10 @@ pub struct LocalOcrButtonResult {
 }
 
 /// Complete local visual understanding + quality check result for a single step's screenshot.
-/// Runs 100% locally via Windows' built-in signed `Windows.Media.Ocr` + Rust pixel analysis
-/// (0 MB extra download, ~80-150 ms per screenshot, zero cloud calls).
-#[derive(Debug, Clone, Default)]
+/// Runs 100% locally via Windows' built-in signed `Windows.Media.Ocr` (or macOS Apple Vision)
+/// + Rust pixel analysis (0 MB extra download, ~80-150 ms per screenshot, zero cloud calls).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ScreenshotAnalysis {
     /// Exact button / link / label text visibly printed AT the click position
     pub clicked_label: Option<String>,
@@ -234,6 +235,39 @@ pub fn recognize_clicked_button_local(
     _step: &Step,
 ) -> Result<LocalOcrButtonResult, String> {
     Err("Windows OCR is alleen beschikbaar op Windows.".to_string())
+}
+
+/// Fast single-step visual + OCR inspection (used by single-dia AI rewrite!).
+pub fn analyze_single_step_screenshot(
+    project: &Project,
+    step_idx: usize,
+    project_dir: &Path,
+) -> ScreenshotAnalysis {
+    let Some(step) = project.steps.get(step_idx) else {
+        return ScreenshotAnalysis::default();
+    };
+    let mut analysis = ScreenshotAnalysis::default();
+    if step.kind == StepKind::ManualNote && step.screenshot_file.is_none() {
+        return analysis;
+    }
+    let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) else {
+        return analysis;
+    };
+    let Ok(dyn_img) = image::open(&shot_path) else {
+        return analysis;
+    };
+    let shot = dyn_img.to_rgba8();
+    let (img_w, img_h) = shot.dimensions();
+    if img_w < 16 || img_h < 16 {
+        analysis.looks_blank_screen = true;
+        return analysis;
+    }
+    analysis.photo_checked = true;
+    #[cfg(windows)]
+    if let Ok(eng) = create_ocr_engine() {
+        analyze_with_windows_ocr(&eng, &shot, step, &mut analysis);
+    }
+    analysis
 }
 
 /// Inspects and visually checks ALL screenshots in a project 100% locally:
@@ -589,23 +623,22 @@ fn analyze_with_windows_ocr(
         }
     }
 
-    // --- Pass B: Full-screen OCR (clamped <= 1600px wide for speed) ---
+    // --- Pass B: Full-screen OCR (clamped <= 1600px wide for speed; zero clone when already <= 1600px!) ---
     let max_dim = 1600u32;
-    let (full_img, full_w, full_h) = if img_w > max_dim || img_h > max_dim {
+    let resized_storage: Option<RgbaImage>;
+    let (full_img_ref, full_w, full_h): (&RgbaImage, f32, f32) = if img_w > max_dim || img_h > max_dim
+    {
         let ratio = (max_dim as f32 / img_w.max(img_h) as f32).min(1.0);
         let nw = ((img_w as f32 * ratio).round() as u32).max(16);
         let nh = ((img_h as f32 * ratio).round() as u32).max(16);
-        (
-            imageops::resize(shot, nw, nh, imageops::FilterType::Triangle),
-            nw as f32,
-            nh as f32,
-        )
+        resized_storage = Some(imageops::resize(shot, nw, nh, imageops::FilterType::Triangle));
+        (resized_storage.as_ref().unwrap(), nw as f32, nh as f32)
     } else {
-        (shot.clone(), img_w as f32, img_h as f32)
+        (shot, img_w as f32, img_h as f32)
     };
 
     let mut full_text_all = String::new();
-    if let Ok(full_groups) = run_ocr_groups(engine, &full_img) {
+    if let Ok(full_groups) = run_ocr_groups(engine, full_img_ref) {
         analysis.ocr_available = true;
         for g in &full_groups {
             full_text_all.push_str(&g.text);

@@ -10,16 +10,16 @@ use std::time::{Duration, Instant};
 /// Currently running GuideSlide version from Cargo.toml.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Public release-only GitHub repository (source code stays 100% private in `chendo24/Guideslide`).
-pub const RELEASES_REPO: &str = "chendo24/Guideslide-releases";
+/// Public open-source GitHub repository hosting GuideSlide source & official OTA releases.
+pub const RELEASES_REPO: &str = "chendo24/Guideslide";
 
 /// Direct CDN manifest URL (no GitHub API 60 req/hr rate limit!).
 pub const LATEST_MANIFEST_URL: &str =
-    "https://github.com/chendo24/Guideslide-releases/releases/latest/download/latest.json";
+    "https://github.com/chendo24/Guideslide/releases/latest/download/latest.json";
 
 /// Strict HTTPS origin prefix enforced on every update download URL.
 pub const ALLOWED_DOWNLOAD_PREFIX: &str =
-    "https://github.com/chendo24/Guideslide-releases/releases/download/";
+    "https://github.com/chendo24/Guideslide/releases/download/";
 
 /// Sentinel error string returned when the user clicks "Annuleren" during an update download.
 pub const UPDATE_CANCELLED_ERR: &str = "__GUIDESLIDE_UPDATE_CANCELLED__";
@@ -75,6 +75,8 @@ pub struct UpdateManifest {
     pub release_url: String,
     pub installer: Option<UpdateAsset>,
     pub portable: Option<UpdateAsset>,
+    #[serde(default)]
+    pub macos_arm64: Option<UpdateAsset>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +252,10 @@ pub fn evaluate_manifest(
     }
 
     let update_available = is_newer_version(current_version, &latest_clean);
+    #[cfg(target_os = "macos")]
+    let (chosen_asset, uses_installer) = (manifest.macos_arm64, true);
+
+    #[cfg(not(target_os = "macos"))]
     let (chosen_asset, uses_installer) = match install_mode {
         InstallMode::Installed => {
             if let Some(inst) = manifest.installer {
@@ -597,10 +603,19 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), String> {
             Ok(())
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // Open the SHA-256 verified DMG directly in Finder so the user can drag GuideSlide.app to Applications
+        std::process::Command::new("open")
+            .arg(&prepared.file_path)
+            .spawn()
+            .map_err(|_| format!("Kon het updatebestand voor v{} niet openen.", prepared.version))?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = prepared;
-        Err("Automatisch bijwerken wordt alleen op Windows ondersteund.".to_string())
+        Err("Automatisch bijwerken wordt alleen op Windows en macOS ondersteund.".to_string())
     }
 }
 
@@ -680,11 +695,11 @@ mod tests {
 
     #[test]
     fn url_validation_allows_only_official_guideslide_releases_https() {
-        let ok = "https://github.com/chendo24/Guideslide-releases/releases/download/v0.6.0/GuideSlide-Setup-0.6.0.exe";
+        let ok = "https://github.com/chendo24/Guideslide/releases/download/v0.6.0/GuideSlide-Setup-0.6.0.exe";
         assert!(is_allowed_download_url(ok, ALLOWED_DOWNLOAD_PREFIX));
 
         assert!(!is_allowed_download_url(
-            "http://github.com/chendo24/Guideslide-releases/releases/download/v0.6.0/a.exe",
+            "http://github.com/chendo24/Guideslide/releases/download/v0.6.0/a.exe",
             ALLOWED_DOWNLOAD_PREFIX
         ));
         assert!(!is_allowed_download_url(
@@ -692,7 +707,7 @@ mod tests {
             ALLOWED_DOWNLOAD_PREFIX
         ));
         assert!(!is_allowed_download_url(
-            "https://github.com/chendo24/Guideslide-releases/releases/download/../evil.exe",
+            "https://github.com/chendo24/Guideslide/releases/download/../evil.exe",
             ALLOWED_DOWNLOAD_PREFIX
         ));
     }
@@ -705,7 +720,7 @@ mod tests {
             tag: "v0.6.0".to_string(),
             published_at: "2026-12-01T21:00:00Z".to_string(),
             notes: "Nieuwe functies".to_string(),
-            release_url: "https://github.com/chendo24/Guideslide-releases/releases/tag/v0.6.0"
+            release_url: "https://github.com/chendo24/Guideslide/releases/tag/v0.6.0"
                 .to_string(),
             installer: Some(UpdateAsset {
                 name: "GuideSlide-Setup-0.6.0.exe".to_string(),
@@ -716,8 +731,14 @@ mod tests {
             portable: Some(UpdateAsset {
                 name: "Guideslide.exe".to_string(),
                 url: format!("{ALLOWED_DOWNLOAD_PREFIX}v0.6.0/Guideslide.exe"),
-                sha256: valid_sha,
+                sha256: valid_sha.clone(),
                 size: 7_500_000,
+            }),
+            macos_arm64: Some(UpdateAsset {
+                name: "GuideSlide-0.6.0-macOS-arm64.dmg".to_string(),
+                url: format!("{ALLOWED_DOWNLOAD_PREFIX}v0.6.0/GuideSlide-0.6.0-macOS-arm64.dmg"),
+                sha256: valid_sha,
+                size: 18_000_000,
             }),
         };
 

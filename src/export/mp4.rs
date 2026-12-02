@@ -1,4 +1,4 @@
-use crate::model::{Mp4Quality, Project, Step};
+use crate::model::{Mp4Quality, NormRect, Project, Step};
 use crate::render::{
     apply_privacy_blur, compute_crop_box, draw_filled_circle_aa, draw_filled_rect,
     draw_step_annotations, draw_text_rgba, draw_wrapped_text_rgba, measure_text_width, FontSet,
@@ -7,7 +7,8 @@ use image::{imageops, Rgba, RgbaImage};
 use std::path::Path;
 
 /// Exports an animated H.264 MP4 walkthrough video natively using
-/// Windows Media Foundation (`IMFSinkWriter`) at the user's chosen resolution, fps & bitrate!
+/// Windows Media Foundation (`IMFSinkWriter`) at the user's chosen resolution, fps & bitrate.
+/// On macOS, the SwiftUI app uses `render_mp4_frames` directly with Apple's hardware `AVAssetWriter`.
 pub fn export_mp4(
     project: &Project,
     project_dir: &Path,
@@ -19,7 +20,7 @@ pub fn export_mp4(
     #[cfg(not(windows))]
     {
         let _ = (project, project_dir, output_path, quality, pace_secs, &mut on_progress);
-        return Err("MP4 export via Media Foundation wordt alleen op Windows ondersteund.".to_string());
+        return Err("Gebruik op macOS de ingebouwde AVFoundation H.264-encoder.".to_string());
     }
 
     #[cfg(windows)]
@@ -28,37 +29,29 @@ pub fn export_mp4(
     }
 }
 
-#[cfg(windows)]
-fn export_mp4_windows(
+/// Cross-platform high-speed MP4 frame generator shared by BOTH Windows Media Foundation
+/// and macOS Apple Silicon `AVAssetWriter`!
+/// - Parallel screenshot decoding & privacy blur via `std::thread::scope`
+/// - Pre-rendered static lower-third bar per step (1× instead of 120× per step)
+/// - Zero redundant zoom resampling on uncropped steps
+/// - Single reused full-frame canvas + fast row-slice blit (no per-frame 8–15 MB allocations!)
+pub fn render_mp4_frames(
     project: &Project,
     project_dir: &Path,
-    output_path: &Path,
     quality: Mp4Quality,
     pace_secs: Option<f32>,
-    on_progress: &mut impl FnMut(f32, String),
+    mut on_frame: impl FnMut(&RgbaImage, usize, usize) -> Result<(), String>,
+    mut on_progress: impl FnMut(f32, String),
 ) -> Result<(), String> {
-    use windows::core::HSTRING;
-    use windows::Win32::Media::MediaFoundation::{
-        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
-        MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32, MFMediaType_Video,
-        MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-        MF_VERSION, MFSTARTUP_NOSOCKET, MFVideoInterlace_Progressive,
-    };
-    use windows::Win32::System::Com::{
-        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
-    };
-
     let (video_w, video_h) = quality.resolution();
     let fps = quality.fps();
-    let bitrate = quality.bitrate();
     let filter = if quality.high_quality_filter() {
         imageops::FilterType::CatmullRom
     } else {
         imageops::FilterType::Triangle
     };
 
-    let fonts = FontSet::load();
+    let fonts = FontSet::global();
     let [ar, ag, ab] = project.branding.accent_color;
     let accent = Rgba([ar, ag, ab, 255]);
 
@@ -74,26 +67,242 @@ fn export_mp4_windows(
         .collect();
     let total_frames = intro_frames + step_frame_counts.iter().sum::<usize>() + outro_frames;
 
-    let mut step_sources: Vec<Option<RgbaImage>> = Vec::with_capacity(project.steps.len());
-    for step in &project.steps {
-        let img = Project::resolve_screenshot_path(project_dir, step)
-            .and_then(|p| image::open(p).ok())
-            .map(|d| {
-                let mut rgba = d.to_rgba8();
-                let (ow, oh) = (rgba.width(), rgba.height());
-                for br in &step.blur_rects {
-                    apply_privacy_blur(
-                        &mut rgba,
-                        (br.x * ow as f32).round() as u32,
-                        (br.y * oh as f32).round() as u32,
-                        (br.w * ow as f32).round() as u32,
-                        (br.h * oh as f32).round() as u32,
-                    );
-                }
-                rgba
-            });
-        step_sources.push(img);
+    // Parallel screenshot decoding + destructive privacy blur across CPU cores
+    let step_sources: Vec<Option<RgbaImage>> = std::thread::scope(|scope| {
+        let count = project.steps.len();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(count.max(1));
+        let decode_step = |step: &Step| -> Option<RgbaImage> {
+            let path = Project::resolve_screenshot_path(project_dir, step)?;
+            let mut rgba = image::open(path).ok()?.to_rgba8();
+            let (ow, oh) = (rgba.width(), rgba.height());
+            for br in &step.blur_rects {
+                apply_privacy_blur(
+                    &mut rgba,
+                    (br.x * ow as f32).round() as u32,
+                    (br.y * oh as f32).round() as u32,
+                    (br.w * ow as f32).round() as u32,
+                    (br.h * oh as f32).round() as u32,
+                );
+            }
+            Some(rgba)
+        };
+        if count <= 2 || workers <= 1 {
+            return project.steps.iter().map(decode_step).collect();
+        }
+        let chunk_size = count.div_ceil(workers);
+        let handles: Vec<_> = project
+            .steps
+            .chunks(chunk_size)
+            .map(|slice| scope.spawn(move || slice.iter().map(decode_step).collect::<Vec<_>>()))
+            .collect();
+        let mut merged = Vec::with_capacity(count);
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
+            }
+        }
+        merged
+    });
+
+    let sc = video_h as f32 / 720.0;
+    let caption_h = (132.0 * sc).round() as u32;
+    let stage_h = video_h.saturating_sub(caption_h);
+    let bar_h = s_i32(6.0, sc).max(4);
+
+    // Reusable full-frame buffers (eliminates hundreds of 8–15 MB allocations!)
+    let mut canvas = RgbaImage::from_pixel(video_w, video_h, Rgba([9, 11, 18, 255]));
+    let mut fade_buf = RgbaImage::new(video_w, video_h);
+    let mut frame_index = 0usize;
+
+    // 1. Intro Card
+    let intro_base = render_intro_card(project, fonts, accent, video_w, video_h);
+    for f in 0..intro_frames {
+        let t = (f as f32 / (fps as f32 * 0.55)).min(1.0);
+        if t >= 0.995 {
+            on_frame(&intro_base, frame_index, total_frames)?;
+        } else {
+            apply_fade_into(&intro_base, &mut fade_buf, t);
+            on_frame(&fade_buf, frame_index, total_frames)?;
+        }
+        frame_index += 1;
+        if frame_index.is_multiple_of(15) {
+            on_progress(
+                frame_index as f32 / total_frames.max(1) as f32,
+                format!("Intro renderen ({video_w}x{video_h})..."),
+            );
+        }
     }
+
+    // 2. Steps (pre-rendered lower-third + settled stage cache + fast row blit)
+    for (s_idx, step) in project.steps.iter().enumerate() {
+        let n_frames = step_frame_counts[s_idx];
+        let step_num = s_idx + 1;
+        let mut settled_bg: Option<(RgbaImage, Option<(f32, f32)>, Option<NormRect>, u32, u32)> =
+            None;
+        let mut stage_scratch = RgbaImage::new(1, 1);
+
+        // Pre-render the static lower-third bar ONCE for this entire step!
+        let lower_third = render_step_lower_third(
+            step,
+            step_num,
+            project.steps.len(),
+            &project.branding,
+            fonts,
+            video_w,
+            caption_h,
+            sc,
+        );
+
+        let src_ref = step_sources[s_idx].as_ref();
+        // Check if this step actually animates zoom; if full-frame, reuse settled_bg from frame 0!
+        let has_zoom_anim = src_ref.is_some_and(|src| {
+            let tc = compute_crop_box(step, src.width().max(1), src.height().max(1));
+            tc.x > 0 || tc.y > 0 || tc.w < src.width() || tc.h < src.height()
+        });
+
+        let fade_frames = (fps as f32 * 0.25).round() as usize;
+
+        for f in 0..n_frames {
+            let progress_in_step = f as f32 / (n_frames.max(1) as f32);
+            let overall_progress =
+                (s_idx as f32 + progress_in_step) / project.steps.len().max(1) as f32;
+
+            // Clear stage area to dark backdrop
+            fill_top_rows(&mut canvas, stage_h, [9, 11, 18, 255]);
+
+            if let Some(src) = src_ref {
+                let ripple_phase = (progress_in_step * 2.4).fract();
+                let zoom_settled = !has_zoom_anim || progress_in_step >= 0.45;
+
+                let (mapped_click, mapped_elem, ox, oy) = if zoom_settled {
+                    if settled_bg.is_none() {
+                        settled_bg = Some(build_zoomed_stage(src, step, 1.0, video_w, stage_h, filter));
+                    }
+                    let (cached_img, mc, me, cox, coy) = settled_bg.as_ref().unwrap();
+                    if stage_scratch.dimensions() != cached_img.dimensions() {
+                        stage_scratch = cached_img.clone();
+                    } else {
+                        stage_scratch.as_mut().copy_from_slice(cached_img.as_raw());
+                    }
+                    (*mc, *me, *cox, *coy)
+                } else {
+                    let ease = ease_out_cubic((progress_in_step / 0.45).min(1.0));
+                    let (built_img, mc, me, cox, coy) =
+                        build_zoomed_stage(src, step, ease, video_w, stage_h, filter);
+                    stage_scratch = built_img;
+                    (mc, me, cox, coy)
+                };
+
+                draw_step_annotations(
+                    &mut stage_scratch,
+                    step,
+                    step_num,
+                    mapped_click,
+                    mapped_elem,
+                    &project.branding,
+                    fonts,
+                    ripple_phase,
+                );
+
+                blit_opaque_rgba(&mut canvas, &stage_scratch, ox, oy);
+            }
+
+            // Copy pre-rendered lower-third bar in one fast memcpy + paint dynamic progress strip
+            blit_opaque_rgba(&mut canvas, &lower_third, 0, stage_h);
+            let prog_w = ((video_w as f32) * overall_progress.clamp(0.0, 1.0)).round() as i32;
+            draw_filled_rect(
+                &mut canvas,
+                0,
+                video_h as i32 - bar_h,
+                video_w as i32,
+                bar_h,
+                Rgba([30, 41, 59, 255]),
+            );
+            draw_filled_rect(
+                &mut canvas,
+                0,
+                video_h as i32 - bar_h,
+                prog_w,
+                bar_h,
+                accent,
+            );
+
+            if f < fade_frames {
+                let alpha = (f as f32 + 1.0) / fade_frames.max(1) as f32;
+                apply_fade_in_place(&mut canvas, alpha);
+            }
+
+            on_frame(&canvas, frame_index, total_frames)?;
+            frame_index += 1;
+            if frame_index.is_multiple_of(15) {
+                on_progress(
+                    frame_index as f32 / total_frames.max(1) as f32,
+                    format!(
+                        "Dia {step_num}/{} renderen ({video_w}x{video_h} @ {fps}fps)...",
+                        project.steps.len()
+                    ),
+                );
+            }
+        }
+    }
+
+    // 3. Outro Card
+    let outro_base = render_outro_card(project, fonts, accent, video_w, video_h);
+    for f in 0..outro_frames {
+        let fade_in = (f as f32 / (fps as f32 * 0.35)).min(1.0);
+        let fade_out = ((outro_frames - f) as f32 / (fps as f32 * 0.4)).min(1.0);
+        let alpha = fade_in.min(fade_out);
+        if alpha >= 0.995 {
+            on_frame(&outro_base, frame_index, total_frames)?;
+        } else {
+            apply_fade_into(&outro_base, &mut fade_buf, alpha);
+            on_frame(&fade_buf, frame_index, total_frames)?;
+        }
+        frame_index += 1;
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+struct ComGuard(bool);
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn export_mp4_windows(
+    project: &Project,
+    project_dir: &Path,
+    output_path: &Path,
+    quality: Mp4Quality,
+    pace_secs: Option<f32>,
+    on_progress: &mut impl FnMut(f32, String),
+) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Media::MediaFoundation::{
+        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+        MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
+        MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MF_MT_AVG_BITRATE,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_VERSION,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    let (video_w, video_h) = quality.resolution();
+    let fps = quality.fps();
+    let bitrate = quality.bitrate();
 
     on_progress(
         0.02,
@@ -101,7 +310,7 @@ fn export_mp4_windows(
     );
 
     unsafe {
-        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let _com_guard = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
             .map_err(|e| format!("MFStartup mislukt: {e}"))?;
 
@@ -170,117 +379,51 @@ fn export_mp4_windows(
 
             let frame_duration_100ns: i64 = 10_000_000 / fps as i64;
             let frame_bytes = (video_w * video_h * 4) as u32;
-            let mut bgra_buf = vec![0u8; frame_bytes as usize];
-            let mut frame_index = 0usize;
 
-            let mut write_frame = |rgba_frame: &RgbaImage, idx: usize| -> Result<(), String> {
-                let raw = rgba_frame.as_raw();
-                for (src, dst) in raw.chunks_exact(4).zip(bgra_buf.chunks_exact_mut(4)) {
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                    dst[3] = 255;
-                }
-
-                let media_buf = MFCreateMemoryBuffer(frame_bytes)
-                    .map_err(|e| format!("MFCreateMemoryBuffer fout: {e}"))?;
-                let mut ptr = std::ptr::null_mut();
-                media_buf
-                    .Lock(&mut ptr, None, None)
-                    .map_err(|e| format!("Buffer lock fout: {e}"))?;
-                std::ptr::copy_nonoverlapping(bgra_buf.as_ptr(), ptr, frame_bytes as usize);
-                media_buf
-                    .Unlock()
-                    .map_err(|e| format!("Buffer unlock fout: {e}"))?;
-                media_buf
-                    .SetCurrentLength(frame_bytes)
-                    .map_err(|e| e.to_string())?;
-
-                let sample = MFCreateSample().map_err(|e| e.to_string())?;
-                sample.AddBuffer(&media_buf).map_err(|e| e.to_string())?;
-                sample
-                    .SetSampleTime(idx as i64 * frame_duration_100ns)
-                    .map_err(|e| e.to_string())?;
-                sample
-                    .SetSampleDuration(frame_duration_100ns)
-                    .map_err(|e| e.to_string())?;
-
-                writer
-                    .WriteSample(stream_idx, &sample)
-                    .map_err(|e| format!("WriteSample fout bij frame {idx}: {e}"))?;
-                Ok(())
-            };
-
-            // 1. Intro Card
-            let intro_base = render_intro_card(project, &fonts, accent, video_w, video_h);
-            for f in 0..intro_frames {
-                let t = (f as f32 / (fps as f32 * 0.55)).min(1.0);
-                let frame = apply_fade(&intro_base, t);
-                write_frame(&frame, frame_index)?;
-                frame_index += 1;
-                if frame_index % 15 == 0 {
-                    on_progress(
-                        frame_index as f32 / total_frames.max(1) as f32,
-                        format!("Intro renderen ({video_w}x{video_h})..."),
-                    );
-                }
-            }
-
-            // 2. Steps (with settled-frame cache so high-res 1080p/1440p encodes 2-3x faster!)
-            for (s_idx, step) in project.steps.iter().enumerate() {
-                let n_frames = step_frame_counts[s_idx];
-                let step_num = s_idx + 1;
-                let mut settled_bg: Option<(RgbaImage, Option<(f32, f32)>, Option<crate::model::NormRect>, i64, i64)> = None;
-
-                for f in 0..n_frames {
-                    let progress_in_step = f as f32 / (n_frames.max(1) as f32);
-                    let overall_progress =
-                        (s_idx as f32 + progress_in_step) / project.steps.len().max(1) as f32;
-
-                    let mut frame = render_step_video_frame(
-                        step_sources[s_idx].as_ref(),
-                        step,
-                        step_num,
-                        project.steps.len(),
-                        &project.branding,
-                        &fonts,
-                        progress_in_step,
-                        overall_progress,
-                        video_w,
-                        video_h,
-                        filter,
-                        &mut settled_bg,
-                    );
-
-                    let fade_frames = (fps as f32 * 0.25).round() as usize;
-                    if f < fade_frames {
-                        let alpha = (f as f32 + 1.0) / fade_frames.max(1) as f32;
-                        frame = apply_fade(&frame, alpha);
+            render_mp4_frames(
+                project,
+                project_dir,
+                quality,
+                pace_secs,
+                |rgba_frame, idx, _total| {
+                    let media_buf = MFCreateMemoryBuffer(frame_bytes)
+                        .map_err(|e| format!("MFCreateMemoryBuffer fout: {e}"))?;
+                    let mut ptr = std::ptr::null_mut();
+                    media_buf
+                        .Lock(&mut ptr, None, None)
+                        .map_err(|e| format!("Buffer lock fout: {e}"))?;
+                    // Swizzle RGBA -> BGRA directly into locked Media Foundation buffer (zero extra copy!)
+                    let dst_slice = std::slice::from_raw_parts_mut(ptr, frame_bytes as usize);
+                    let src_raw = rgba_frame.as_raw();
+                    for (src, dst) in src_raw.chunks_exact(4).zip(dst_slice.chunks_exact_mut(4)) {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = 255;
                     }
+                    media_buf
+                        .Unlock()
+                        .map_err(|e| format!("Buffer unlock fout: {e}"))?;
+                    media_buf
+                        .SetCurrentLength(frame_bytes)
+                        .map_err(|e| e.to_string())?;
 
-                    write_frame(&frame, frame_index)?;
-                    frame_index += 1;
-                    if frame_index % 15 == 0 {
-                        on_progress(
-                            frame_index as f32 / total_frames.max(1) as f32,
-                            format!(
-                                "Stap {step_num}/{} renderen ({video_w}x{video_h} @ {fps}fps)...",
-                                project.steps.len()
-                            ),
-                        );
-                    }
-                }
-            }
+                    let sample = MFCreateSample().map_err(|e| e.to_string())?;
+                    sample.AddBuffer(&media_buf).map_err(|e| e.to_string())?;
+                    sample
+                        .SetSampleTime(idx as i64 * frame_duration_100ns)
+                        .map_err(|e| e.to_string())?;
+                    sample
+                        .SetSampleDuration(frame_duration_100ns)
+                        .map_err(|e| e.to_string())?;
 
-            // 3. Outro Card
-            let outro_base = render_outro_card(project, &fonts, accent, video_w, video_h);
-            for f in 0..outro_frames {
-                let fade_in = (f as f32 / (fps as f32 * 0.35)).min(1.0);
-                let fade_out = ((outro_frames - f) as f32 / (fps as f32 * 0.4)).min(1.0);
-                let frame = apply_fade(&outro_base, fade_in.min(fade_out));
-                write_frame(&frame, frame_index)?;
-                frame_index += 1;
-            }
+                    writer
+                        .WriteSample(stream_idx, &sample)
+                        .map_err(|e| format!("WriteSample fout bij frame {idx}: {e}"))?;
+                    Ok(())
+                },
+                |frac, txt| on_progress(frac, txt),
+            )?;
 
             on_progress(0.98, "MP4 afronden...".to_string());
             writer
@@ -291,19 +434,124 @@ fn export_mp4_windows(
         })();
 
         let _ = MFShutdown();
-        if com_ok {
-            CoUninitialize();
-        }
         result
     }
 }
 
+#[cfg(windows)]
 fn pack_u32_pair(high: u32, low: u32) -> u64 {
     ((high as u64) << 32) | (low as u64)
 }
 
 fn s_i32(val: f32, scale: f32) -> i32 {
     (val * scale).round() as i32
+}
+
+fn fill_top_rows(img: &mut RgbaImage, rows: u32, rgba: [u8; 4]) {
+    let w = img.width() as usize;
+    let h = rows.min(img.height()) as usize;
+    let slice = &mut img.as_mut()[..w * h * 4];
+    for px in slice.chunks_exact_mut(4) {
+        px.copy_from_slice(&rgba);
+    }
+}
+
+/// Fast row-slice memcpy for opaque images (10x faster than `imageops::overlay` alpha blending!).
+fn blit_opaque_rgba(dst: &mut RgbaImage, src: &RgbaImage, ox: u32, oy: u32) {
+    let dst_w = dst.width() as usize;
+    let dst_h = dst.height() as usize;
+    let src_w = src.width() as usize;
+    let src_h = src.height() as usize;
+    let ox_u = ox as usize;
+    let oy_u = oy as usize;
+    if ox_u >= dst_w || oy_u >= dst_h {
+        return;
+    }
+    let copy_w = src_w.min(dst_w - ox_u);
+    let copy_h = src_h.min(dst_h - oy_u);
+    let dst_raw = dst.as_mut();
+    let src_raw = src.as_raw();
+    let row_bytes = copy_w * 4;
+    for y in 0..copy_h {
+        let s_off = y * src_w * 4;
+        let d_off = ((oy_u + y) * dst_w + ox_u) * 4;
+        dst_raw[d_off..d_off + row_bytes].copy_from_slice(&src_raw[s_off..s_off + row_bytes]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_step_lower_third(
+    step: &Step,
+    step_num: usize,
+    total_steps: usize,
+    branding: &crate::model::BrandingConfig,
+    fonts: &FontSet,
+    video_w: u32,
+    caption_h: u32,
+    sc: f32,
+) -> RgbaImage {
+    let mut bar = RgbaImage::from_pixel(video_w, caption_h, Rgba([13, 16, 26, 255]));
+    let [ar, ag, ab] = branding.accent_color;
+    draw_filled_rect(&mut bar, 0, 0, video_w as i32, s_i32(3.0, sc).max(2), Rgba([ar, ag, ab, 255]));
+
+    draw_filled_circle_aa(&mut bar, 58.0 * sc, 62.0 * sc, 27.0 * sc, Rgba([ar, ag, ab, 255]));
+    let num_s = step_num.to_string();
+    let nw = measure_text_width(fonts, true, 25.0 * sc, &num_s);
+    draw_text_rgba(
+        &mut bar,
+        fonts,
+        true,
+        25.0 * sc,
+        (58.0 * sc - nw * 0.5).round() as i32,
+        s_i32(47.0, sc),
+        &num_s,
+        Rgba([255, 255, 255, 255]),
+    );
+
+    let counter = format!("Stap {step_num} / {total_steps}");
+    let cw_txt = measure_text_width(fonts, true, 16.0 * sc, &counter);
+    let max_title_w = (video_w as f32 - cw_txt - 160.0 * sc).max(200.0 * sc);
+    let fitted_title = fit_text_width(fonts, true, 25.0 * sc, &step.title, max_title_w);
+    draw_text_rgba(
+        &mut bar,
+        fonts,
+        true,
+        25.0 * sc,
+        s_i32(106.0, sc),
+        s_i32(18.0, sc),
+        &fitted_title,
+        Rgba([255, 255, 255, 255]),
+    );
+
+    draw_text_rgba(
+        &mut bar,
+        fonts,
+        true,
+        16.0 * sc,
+        (video_w as f32 - cw_txt - 32.0 * sc) as i32,
+        s_i32(22.0, sc),
+        &counter,
+        Rgba([148, 163, 184, 255]),
+    );
+
+    let body = if step.tip.trim().is_empty() {
+        step.description.clone()
+    } else {
+        format!("{}  —  Tip: {}", step.description, step.tip.trim())
+    };
+    draw_wrapped_text_rgba(
+        &mut bar,
+        fonts,
+        false,
+        18.0 * sc,
+        s_i32(106.0, sc),
+        s_i32(55.0, sc),
+        1120.0 * sc,
+        2,
+        &body,
+        Rgba([203, 213, 225, 255]),
+    );
+    bar
 }
 
 fn render_intro_card(
@@ -329,7 +577,6 @@ fn render_intro_card(
         Rgba([255, 255, 255, 255]),
     );
 
-    // Optional imported company logo top-right on intro card
     if let Some(ref lp) = project.branding.logo_path {
         if let Ok(dyn_logo) = image::open(lp) {
             let rgba = dyn_logo.to_rgba8();
@@ -388,10 +635,11 @@ fn render_intro_card(
     );
 
     let brand_lbl = project.branding.company_name.trim();
+    let step_word = if project.steps.len() == 1 { "stap" } else { "stappen" };
     let meta = if brand_lbl.is_empty() {
-        format!("{} stappen", project.steps.len())
+        format!("{} {step_word}", project.steps.len())
     } else {
-        format!("{}  •  {} stappen", brand_lbl, project.steps.len())
+        format!("{brand_lbl}  •  {} {step_word}", project.steps.len())
     };
     draw_text_rgba(
         &mut img,
@@ -446,8 +694,12 @@ fn render_outro_card(
     );
 
     let sub = format!(
-        "Je hebt alle {} stappen van '{}' bekeken.",
-        project.steps.len(),
+        "Je hebt {} van '{}' bekeken.",
+        if project.steps.len() == 1 {
+            "de stap".to_string()
+        } else {
+            format!("alle {} stappen", project.steps.len())
+        },
         project.title
     );
     let max_sub_w = (video_w as f32 - 180.0 * sc).max(240.0 * sc);
@@ -496,129 +748,6 @@ fn render_outro_card(
     img
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_step_video_frame(
-    source: Option<&RgbaImage>,
-    step: &Step,
-    step_num: usize,
-    total_steps: usize,
-    branding: &crate::model::BrandingConfig,
-    fonts: &FontSet,
-    step_t: f32,
-    overall_progress: f32,
-    video_w: u32,
-    video_h: u32,
-    filter: imageops::FilterType,
-    settled_bg: &mut Option<(RgbaImage, Option<(f32, f32)>, Option<crate::model::NormRect>, i64, i64)>,
-) -> RgbaImage {
-    let sc = video_h as f32 / 720.0;
-    let mut canvas = RgbaImage::from_pixel(video_w, video_h, Rgba([9, 11, 18, 255]));
-    let caption_h = (132.0 * sc).round() as u32;
-    let stage_h = video_h - caption_h;
-
-    if let Some(src) = source {
-        let ripple_phase = (step_t * 2.4).fract();
-        let zoom_settled = step_t >= 0.45;
-
-        let (mut resized, mapped_click, mapped_elem, ox, oy) = if zoom_settled {
-            if let Some((ref cached_img, mc, me, cox, coy)) = settled_bg {
-                (cached_img.clone(), *mc, *me, *cox, *coy)
-            } else {
-                let built = build_zoomed_stage(src, step, 1.0, video_w, stage_h, filter);
-                *settled_bg = Some(built.clone());
-                built
-            }
-        } else {
-            let ease = ease_out_cubic((step_t / 0.45).min(1.0));
-            build_zoomed_stage(src, step, ease, video_w, stage_h, filter)
-        };
-
-        draw_step_annotations(
-            &mut resized,
-            step,
-            step_num,
-            mapped_click,
-            mapped_elem,
-            branding,
-            fonts,
-            ripple_phase,
-        );
-
-        imageops::overlay(&mut canvas, &resized, ox, oy);
-    }
-
-    // Lower-third instruction bar
-    let bar_y = stage_h as i32;
-    let [ar, ag, ab] = branding.accent_color;
-    draw_filled_rect(&mut canvas, 0, bar_y, video_w as i32, caption_h as i32, Rgba([13, 16, 26, 250]));
-    draw_filled_rect(&mut canvas, 0, bar_y, video_w as i32, s_i32(3.0, sc).max(2), Rgba([ar, ag, ab, 255]));
-
-    draw_filled_circle_aa(&mut canvas, 58.0 * sc, bar_y as f32 + 62.0 * sc, 27.0 * sc, Rgba([ar, ag, ab, 255]));
-    let num_s = step_num.to_string();
-    let nw = measure_text_width(fonts, true, 25.0 * sc, &num_s);
-    draw_text_rgba(
-        &mut canvas,
-        fonts,
-        true,
-        25.0 * sc,
-        (58.0 * sc - nw * 0.5).round() as i32,
-        bar_y + s_i32(47.0, sc),
-        &num_s,
-        Rgba([255, 255, 255, 255]),
-    );
-
-    let counter = format!("Stap {step_num} / {total_steps}");
-    let cw_txt = measure_text_width(fonts, true, 16.0 * sc, &counter);
-    let max_title_w = (video_w as f32 - cw_txt - 160.0 * sc).max(200.0 * sc);
-    let fitted_title = fit_text_width(fonts, true, 25.0 * sc, &step.title, max_title_w);
-    draw_text_rgba(
-        &mut canvas,
-        fonts,
-        true,
-        25.0 * sc,
-        s_i32(106.0, sc),
-        bar_y + s_i32(18.0, sc),
-        &fitted_title,
-        Rgba([255, 255, 255, 255]),
-    );
-
-    draw_text_rgba(
-        &mut canvas,
-        fonts,
-        true,
-        16.0 * sc,
-        (video_w as f32 - cw_txt - 32.0 * sc) as i32,
-        bar_y + s_i32(22.0, sc),
-        &counter,
-        Rgba([148, 163, 184, 255]),
-    );
-
-    let body = if step.tip.trim().is_empty() {
-        step.description.clone()
-    } else {
-        format!("{}  —  Tip: {}", step.description, step.tip.trim())
-    };
-    draw_wrapped_text_rgba(
-        &mut canvas,
-        fonts,
-        false,
-        18.0 * sc,
-        s_i32(106.0, sc),
-        bar_y + s_i32(55.0, sc),
-        1120.0 * sc,
-        2,
-        &body,
-        Rgba([203, 213, 225, 255]),
-    );
-
-    let bar_h = s_i32(6.0, sc).max(4);
-    let prog_w = ((video_w as f32) * overall_progress.clamp(0.0, 1.0)).round() as i32;
-    draw_filled_rect(&mut canvas, 0, video_h as i32 - bar_h, video_w as i32, bar_h, Rgba([30, 41, 59, 255]));
-    draw_filled_rect(&mut canvas, 0, video_h as i32 - bar_h, prog_w, bar_h, Rgba([ar, ag, ab, 255]));
-
-    canvas
-}
-
 fn build_zoomed_stage(
     src: &RgbaImage,
     step: &Step,
@@ -626,7 +755,7 @@ fn build_zoomed_stage(
     video_w: u32,
     stage_h: u32,
     filter: imageops::FilterType,
-) -> (RgbaImage, Option<(f32, f32)>, Option<crate::model::NormRect>, i64, i64) {
+) -> (RgbaImage, Option<(f32, f32)>, Option<NormRect>, u32, u32) {
     let orig_w = src.width().max(1);
     let orig_h = src.height().max(1);
     let target_crop = compute_crop_box(step, orig_w, orig_h);
@@ -659,14 +788,20 @@ fn build_zoomed_stage(
         imageops::crop_imm(src, cur_crop.x, cur_crop.y, cur_crop.w, cur_crop.h).to_image();
 
     let img_aspect = cropped.width() as f32 / cropped.height().max(1) as f32;
-    let stage_aspect = video_w as f32 / stage_h as f32;
+    let stage_aspect = video_w as f32 / stage_h.max(1) as f32;
     let (dw, dh) = if img_aspect > stage_aspect {
-        (video_w, ((video_w as f32) / img_aspect).round() as u32)
+        (
+            video_w,
+            ((video_w as f32) / img_aspect).round().clamp(1.0, stage_h.max(1) as f32) as u32,
+        )
     } else {
-        (((stage_h as f32) * img_aspect).round() as u32, stage_h)
+        (
+            ((stage_h as f32) * img_aspect).round().clamp(1.0, video_w.max(1) as f32) as u32,
+            stage_h.max(1),
+        )
     };
 
-    let resized = imageops::resize(&cropped, dw.max(1), dh.max(1), filter);
+    let resized = imageops::resize(&cropped, dw.clamp(1, video_w.max(1)), dh.clamp(1, stage_h.max(1)), filter);
     let mapped_click = step
         .click_pos
         .map(|(nx, ny)| cur_crop.map_point(nx, ny, orig_w, orig_h));
@@ -674,8 +809,8 @@ fn build_zoomed_stage(
         .ui_info
         .element_rect
         .and_then(|r| cur_crop.map_rect(r, orig_w, orig_h));
-    let ox = ((video_w - resized.width()) / 2) as i64;
-    let oy = ((stage_h - resized.height()) / 2) as i64;
+    let ox = video_w.saturating_sub(resized.width()) / 2;
+    let oy = stage_h.saturating_sub(resized.height()) / 2;
     (resized, mapped_click, mapped_elem, ox, oy)
 }
 
@@ -708,18 +843,26 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
-fn apply_fade(img: &RgbaImage, factor: f32) -> RgbaImage {
+fn apply_fade_in_place(img: &mut RgbaImage, factor: f32) {
     if factor >= 0.995 {
-        return img.clone();
+        return;
     }
-    let f = factor.clamp(0.0, 1.0);
-    let mut out = img.clone();
-    for px in out.pixels_mut() {
-        px[0] = (px[0] as f32 * f) as u8;
-        px[1] = (px[1] as f32 * f) as u8;
-        px[2] = (px[2] as f32 * f) as u8;
+    let scale = (factor.clamp(0.0, 1.0) * 256.0).round() as u32;
+    for px in img.as_mut().chunks_exact_mut(4) {
+        px[0] = ((px[0] as u32 * scale) >> 8) as u8;
+        px[1] = ((px[1] as u32 * scale) >> 8) as u8;
+        px[2] = ((px[2] as u32 * scale) >> 8) as u8;
     }
-    out
+}
+
+fn apply_fade_into(src: &RgbaImage, dst: &mut RgbaImage, factor: f32) {
+    let scale = (factor.clamp(0.0, 1.0) * 256.0).round() as u32;
+    for (s, d) in src.as_raw().chunks_exact(4).zip(dst.as_mut().chunks_exact_mut(4)) {
+        d[0] = ((s[0] as u32 * scale) >> 8) as u8;
+        d[1] = ((s[1] as u32 * scale) >> 8) as u8;
+        d[2] = ((s[2] as u32 * scale) >> 8) as u8;
+        d[3] = 255;
+    }
 }
 
 #[cfg(test)]

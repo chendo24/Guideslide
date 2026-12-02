@@ -33,9 +33,9 @@
         <svg id="iconPause" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
         <svg id="iconResume" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" hidden><polygon points="6 4 20 12 6 20 6 4"/></svg>
       </button>
-      <button type="button" class="pill-btn stop" id="btnRecStop">
+      <button type="button" class="pill-btn stop" id="btnRecStop" title="Opname stoppen en opslaan">
         <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="18" height="18" rx="4"/></svg>
-        <span>Stop</span>
+        <span data-i18n="rec_stop">Stop</span>
       </button>
     </div>
   </div>
@@ -60,7 +60,7 @@
       <div class="rail-cta-wrap">
         <button type="button" class="rail-record-btn" id="btnRecord" title="Start een compleet nieuwe handleiding">
           <span class="rec-mini-dot"></span>
-          <span>Nieuwe opname</span>
+          <span data-i18n="new_recording">Nieuwe opname</span>
         </button>
       </div>
 
@@ -68,7 +68,7 @@
       <nav class="rail-nav" aria-label="Hoofdmenu">
         <button type="button" class="rail-nav-item" id="navLibrary" data-view="library">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-          <span>Bibliotheek</span>
+          <span data-i18n="library">Bibliotheek</span>
           <span class="rail-badge" id="libCountChip">0</span>
         </button>
       </nav>
@@ -76,9 +76,9 @@
       <!-- Active Guide Outline -->
       <div class="rail-outline" id="railOutline">
         <div class="rail-section-row">
-          <span class="rail-kicker">Deze handleiding</span>
+          <span class="rail-kicker" data-i18n="this_manual">Deze handleiding</span>
           <div class="rail-section-actions">
-            <button type="button" class="rail-mini-btn" id="btnAddNote" title="Notitie-dia toevoegen">+ Notitie</button>
+            <button type="button" class="rail-mini-btn" id="btnAddNote" title="Notitie-dia toevoegen" data-i18n="add_note">+ Notitie</button>
           </div>
         </div>
 
@@ -96,7 +96,7 @@
 
         <button type="button" class="rail-continue-btn" id="btnContinueRecord" hidden title="Extra dia's opnemen en toevoegen aan deze handleiding">
           <span class="rec-mini-dot"></span>
-          <span>Verder opnemen</span>
+          <span data-i18n="continue_recording">Verder opnemen</span>
         </button>
       </div>
 
@@ -104,22 +104,22 @@
       <div class="rail-bottom">
         <button type="button" class="rail-update-btn" id="btnRailUpdate" hidden title="Er staat een nieuwe versie van GuideSlide klaar">
           <span class="update-dot" aria-hidden="true"></span>
-          <span id="railUpdateLabel">Update beschikbaar</span>
+          <span id="railUpdateLabel" data-i18n="update_avail_short">Update beschikbaar</span>
         </button>
 
         <button type="button" class="rail-util-btn" id="btnOpenSettings">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          <span>Instellingen</span>
+          <span data-i18n="settings">Instellingen</span>
         </button>
 
         <div class="theme-seg" role="group" aria-label="Thema">
           <button type="button" class="theme-seg-btn active" id="btnThemeLight" title="Lichte modus">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-            <span>Licht</span>
+            <span data-i18n="light">Licht</span>
           </button>
           <button type="button" class="theme-seg-btn" id="btnThemeDark" title="Donkere modus">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
-            <span>Donker</span>
+            <span data-i18n="dark">Donker</span>
           </button>
         </div>
       </div>
@@ -145,30 +145,30 @@
           </div>
 
           <div class="breadcrumb" id="editorBreadcrumb">
-            <button type="button" class="crumb-link crumb-when-collapsed" id="btnCrumbLib" title="Terug naar Bibliotheek">← Bibliotheek</button>
+            <button type="button" class="crumb-link crumb-when-collapsed" id="btnCrumbLib" title="Terug naar Bibliotheek" data-i18n="back_to_library">← Bibliotheek</button>
             <span class="crumb-sep crumb-when-collapsed">/</span>
-            <input type="text" id="headerTitleInput" class="crumb-title-input" placeholder="Naamloze handleiding…" aria-label="Titel van handleiding">
+            <input type="text" id="headerTitleInput" class="crumb-title-input" data-i18n-placeholder="untitled_manual" placeholder="Naamloze handleiding…" aria-label="Titel van handleiding">
             <span class="save-status" id="saveStatus" aria-live="polite">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
-              <span id="saveChipLabel">Opgeslagen</span>
+              <span id="saveChipLabel" data-i18n="saved">Opgeslagen</span>
             </span>
           </div>
 
           <div class="breadcrumb-lib" id="libraryBreadcrumb" hidden>
-            <span class="crumb-current">Bibliotheek</span>
+            <span class="crumb-current" data-i18n="library">Bibliotheek</span>
           </div>
         </div>
 
         <!-- Centered Mode Switch (Dia | Document) -->
         <div class="header-center" id="editorModeWrap">
           <div class="mode-pill" role="tablist" aria-label="Weergave">
-            <button type="button" class="mode-btn active" id="modeStepBtn" data-mode="step">
+            <button type="button" class="mode-btn active" id="modeStepBtn" role="tab" aria-selected="true" data-mode="step">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="3"/></svg>
-              <span>Dia</span>
+              <span data-i18n="mode_slide">Dia</span>
             </button>
-            <button type="button" class="mode-btn" id="modeDocBtn" data-mode="document">
+            <button type="button" class="mode-btn" id="modeDocBtn" role="tab" aria-selected="false" data-mode="document">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-              <span>Document</span>
+              <span data-i18n="mode_document">Document</span>
             </button>
           </div>
         </div>
@@ -177,13 +177,13 @@
         <div class="header-right" id="editorHeaderActions">
           <button type="button" class="btn btn-ghost-pill" id="btnAiMenu" popovertarget="aiPopover">
             <span class="ai-status-dot" id="aiStatusDot"></span>
-            <span class="btn-hide-xs">Schrijfhulp</span>
+            <span class="btn-hide-xs" data-i18n="ai_assistant">Schrijfhulp</span>
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
 
           <button type="button" class="btn btn-ink-pill" id="btnOpenExport">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>Exporteren</span>
+            <span data-i18n="export">Exporteren</span>
           </button>
         </div>
       </header>
@@ -195,23 +195,23 @@
         <div class="library-container">
           <div class="lib-hero-row">
             <div>
-              <h1 class="craft-serif-h1">Handleidingen</h1>
-              <p class="lib-sub">Al je handleidingen veilig en overzichtelijk op je eigen computer.</p>
+              <h1 class="craft-serif-h1" data-i18n="manuals">Handleidingen</h1>
+              <p class="lib-sub" data-i18n="library_sub">Al je handleidingen veilig en overzichtelijk op je eigen computer.</p>
             </div>
             <div class="lib-search-pill">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-              <input type="search" id="libSearch" placeholder="Zoek een handleiding…">
+              <input type="search" id="libSearch" data-i18n-placeholder="search_manual" placeholder="Zoek een handleiding…">
             </div>
           </div>
 
           <div class="lib-list-head">
-            <span class="rail-kicker">Opgeslagen documenten</span>
+            <span class="rail-kicker" data-i18n="saved_documents">Opgeslagen documenten</span>
             <div class="lib-list-links">
               <button type="button" class="btn btn-surface btn-xs" id="btnLibOpenFile" title="Importeer een .guideslide-handleiding van een collega om direct verder te bewerken">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                <span>Handleiding importeren…</span>
+                <span data-i18n="import_manual">Handleiding importeren…</span>
               </button>
-              <button type="button" class="btn btn-surface btn-xs" id="btnLibNewEmpty">+ Lege handleiding</button>
+              <button type="button" class="btn btn-surface btn-xs" id="btnLibNewEmpty" data-i18n="empty_manual">+ Lege handleiding</button>
             </div>
           </div>
 
@@ -227,14 +227,14 @@
         <div class="empty-sheet-wrap" id="emptyStage" hidden>
           <div class="craft-sheet empty-sheet">
             <img class="empty-logo" src="/logo-icon-blue.svg" alt="" width="44" height="44" draggable="false">
-            <h2 class="craft-serif-h2">Begin een nieuwe handleiding</h2>
-            <p class="sheet-muted">Klik op <strong>Start opname</strong> en doorloop rustig je stappen op Windows. GuideSlide legt elke klik en invoer automatisch vast als een kant-en-klare handleiding.</p>
+            <h2 class="craft-serif-h2" data-i18n="start_new_manual">Begin een nieuwe handleiding</h2>
+            <p class="sheet-muted" data-i18n="empty_desc">Klik op Start opname en doorloop rustig je stappen op Windows. GuideSlide legt elke klik en invoer automatisch vast als een kant-en-klare handleiding.</p>
             <div class="empty-actions">
               <button type="button" class="btn btn-record-lg" id="btnEmptyRecord">
                 <span class="rec-mini-dot"></span>
-                <span>Start opname</span>
+                <span data-i18n="start_recording">Start opname</span>
               </button>
-              <button type="button" class="btn btn-surface" id="btnEmptyDemo">Voorbeeld bekijken</button>
+              <button type="button" class="btn btn-surface" id="btnEmptyDemo" data-i18n="view_example">Voorbeeld bekijken</button>
             </div>
           </div>
         </div>
@@ -248,13 +248,13 @@
               <span class="sheet-kicker" id="ovBrandPill">HANDLEIDING</span>
               <img id="ovLogoImg" class="cover-logo" alt="" hidden>
             </div>
-            <textarea id="ovTitleInput" class="inline-field cover-title-field" rows="1" placeholder="Titel van je handleiding…"></textarea>
-            <textarea id="ovSubInput" class="inline-field cover-sub-field" rows="1" placeholder="Korte ondertitel…"></textarea>
+            <textarea id="ovTitleInput" class="inline-field cover-title-field" rows="1" data-i18n-placeholder="cover_title_ph" placeholder="Titel van je handleiding…"></textarea>
+            <textarea id="ovSubInput" class="inline-field cover-sub-field" rows="1" data-i18n-placeholder="cover_sub_ph" placeholder="Korte ondertitel…"></textarea>
             <div class="sheet-hairline"></div>
-            <textarea id="ovIntroInput" class="inline-field cover-intro-field" rows="2" placeholder="Schrijf een korte inleiding voor de lezer…"></textarea>
+            <textarea id="ovIntroInput" class="inline-field cover-intro-field" rows="2" data-i18n-placeholder="cover_intro_ph" placeholder="Schrijf een korte inleiding voor de lezer…"></textarea>
             <div class="cover-meta-foot">
               <span id="ovPreviewFooter">0 dia's</span>
-              <button type="button" class="text-link" id="btnJumpFirstStep">Naar dia 1 →</button>
+              <button type="button" class="text-link" id="btnJumpFirstStep" data-i18n="to_slide_1">Naar dia 1 →</button>
             </div>
           </article>
 
@@ -270,27 +270,27 @@
                   </button>
                   <option value="LeftClick">
                     <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 4 7.07 17 2.51-7.39L21 11.07z"/></svg>
-                    <span>Klik</span>
+                    <span data-i18n="kind_click">Klik</span>
                   </option>
                   <option value="RightClick">
                     <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 3v7"/><path d="M12 10h6"/></svg>
-                    <span>Rechtsklik</span>
+                    <span data-i18n="kind_right_click">Rechtsklik</span>
                   </option>
                   <option value="DoubleClick">
                     <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></svg>
-                    <span>Dubbelklik</span>
+                    <span data-i18n="kind_double_click">Dubbelklik</span>
                   </option>
                   <option value="TypeText">
                     <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
-                    <span>Typen</span>
+                    <span data-i18n="kind_type">Typen</span>
                   </option>
                   <option value="Shortcut">
                     <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></svg>
-                    <span>Sneltoets</span>
+                    <span data-i18n="kind_shortcut">Sneltoets</span>
                   </option>
                   <option value="ManualNote">
                     <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-                    <span>Notitie</span>
+                    <span data-i18n="kind_note">Notitie</span>
                   </option>
                 </select>
                 <span class="step-app-crumb" id="sheetAppCrumb"></span>
@@ -317,14 +317,20 @@
                 <strong id="misclickTitle">Foto-controle</strong>
                 <span id="misclickMsg">Dit lijkt op een dubbele klik op dezelfde plek.</span>
               </div>
-              <button type="button" class="btn btn-surface btn-xs" id="btnDismissMisclick">Negeer</button>
+              <button type="button" class="btn btn-surface btn-xs" id="btnDismissMisclick" data-i18n="ignore">Negeer</button>
             </div>
 
             <!-- Inline Editorial Title & Description -->
             <div class="sheet-prose">
-              <textarea id="inspTitle" class="inline-field step-title-field" rows="1" placeholder="Titel van deze dia…"></textarea>
-              <textarea id="inspDesc" class="inline-field step-desc-field" rows="1" placeholder="Voeg een korte uitleg toe voor de lezer…"></textarea>
+              <textarea id="inspTitle" class="inline-field step-title-field" rows="1" data-i18n-placeholder="slide_title_ph" placeholder="Titel van deze dia…"></textarea>
+              <textarea id="inspDesc" class="inline-field step-desc-field" rows="1" data-i18n-placeholder="slide_desc_ph" placeholder="Voeg een korte uitleg toe voor de lezer…"></textarea>
             </div>
+
+            <!-- Add / Paste Image Slot for text-only Notitie dia's -->
+            <button type="button" class="empty-shot-card" id="emptyShotCard" hidden>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+              <span data-i18n="add_photo">Foto toevoegen of plakken (Ctrl+V)</span>
+            </button>
 
             <!-- HERO INTERACTIVE SCREENSHOT CANVAS -->
             <div class="hero-media-block" id="heroMediaBlock">
@@ -336,7 +342,7 @@
                   <div id="dragHighlightPreview" class="drag-highlight-preview" hidden></div>
                   <div id="fieldHighlight" class="field-highlight" hidden>
                     <span class="field-highlight-badge" id="fieldHighlightBadge">1</span>
-                    <button type="button" class="field-highlight-del" id="btnRemoveFieldHighlight" title="Kader verwijderen" aria-label="Kader verwijderen" hidden>×</button>
+                    <button type="button" class="field-highlight-del" id="btnRemoveFieldHighlight" title="Kader verbergen" aria-label="Kader verbergen" hidden>×</button>
                   </div>
                   <div id="clickMarker" class="click-marker" hidden>
                     <span class="click-badge" id="clickBadge">1</span>
@@ -354,11 +360,11 @@
                     </button>
                     <button type="button" class="seg-mini-btn" id="toolDrawBox" data-tool="box" title="Sleep een kader om een invoerveld of stuk tekst te omranden">
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/></svg>
-                      <span>Kader</span>
+                      <span data-i18n="tool_box">Kader</span>
                     </button>
                     <button type="button" class="seg-mini-btn" id="toolDrawBlur" data-tool="blur" title="Sleep een vak over gevoelige gegevens">
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="3" stroke-dasharray="3 3"/><path d="M9 9h6v6H9z"/></svg>
-                      <span>Vervaag</span>
+                      <span data-i18n="tool_blur">Vervaag</span>
                     </button>
                   </div>
 
@@ -368,9 +374,9 @@
                   </button>
 
                   <div class="seg-mini" id="cropGroup">
-                    <button type="button" class="seg-mini-btn" data-crop="FullScreen">Volledig</button>
-                    <button type="button" class="seg-mini-btn" data-crop="ActiveWindow">Venster</button>
-                    <button type="button" class="seg-mini-btn" data-crop="SmartZoom">Zoom</button>
+                    <button type="button" class="seg-mini-btn" data-crop="FullScreen" title="Toon het volledige scherm" data-i18n="crop_full">Volledig</button>
+                    <button type="button" class="seg-mini-btn" data-crop="ActiveWindow" title="Snijd bij op het actieve programmavenster" data-i18n="crop_window">Venster</button>
+                    <button type="button" class="seg-mini-btn" data-crop="SmartZoom" title="Zoom automatisch in op het focuspunt" data-i18n="crop_zoom">Zoom</button>
                   </div>
 
                   <div class="zoom-control" id="zoomControl">
@@ -380,11 +386,15 @@
                 </div>
 
                 <div class="media-dock-right">
+                  <button type="button" class="dock-action-btn" id="btnReplaceShot" title="Vervang deze afbeelding met een eigen foto of plak met Ctrl+V">
+                    <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+                    <span data-i18n="replace_photo">Andere foto</span>
+                  </button>
                   <button type="button" class="dock-action-btn danger" id="btnClearBox" hidden>
-                    <span>Wis kader</span>
+                    <span data-i18n="clear_box">Wis kader</span>
                   </button>
                   <button type="button" class="dock-action-btn danger" id="btnClearBlurs" hidden>
-                    <span>Wis vervaging (<span id="blurCount">0</span>)</span>
+                    <span><span data-i18n="clear_blur">Wis vervaging</span> (<span id="blurCount">0</span>)</span>
                   </button>
                 </div>
               </div>
@@ -399,7 +409,7 @@
               <span class="tip-callout-icon" aria-hidden="true">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>
               </span>
-              <textarea id="inspTip" class="inline-field tip-callout-field" rows="1" placeholder="Tip of aandachtspunt toevoegen (optioneel)…"></textarea>
+              <textarea id="inspTip" class="inline-field tip-callout-field" rows="1" data-i18n-placeholder="slide_tip_ph" placeholder="Tip of aandachtspunt toevoegen (optioneel)…"></textarea>
             </div>
           </article>
 
@@ -407,11 +417,11 @@
           <div class="focus-nav-bar" id="stepperPill">
             <button type="button" class="focus-nav-btn" id="btnPrevStep" title="Vorige dia (Alt+←)">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg>
-              <span>Vorige</span>
+              <span data-i18n="prev">Vorige</span>
             </button>
             <span class="focus-nav-count" id="stepperText">1 / 4</span>
             <button type="button" class="focus-nav-btn" id="btnNextStep" title="Volgende dia (Alt+→)">
-              <span>Volgende</span>
+              <span data-i18n="next">Volgende</span>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="9 18 15 12 9 6"/></svg>
             </button>
           </div>
@@ -423,16 +433,25 @@
     </div>
   </div>
 
+  <!-- FULL-WINDOW DRAG & DROP OVERLAY -->
+  <div id="dropOverlay" class="drop-overlay" hidden>
+    <div class="drop-overlay-card">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      <strong data-i18n="drop_title">Laat los om te openen in GuideSlide</strong>
+      <span data-i18n="drop_sub">Ondersteunt .guideslide-handleidingen, .gsconfig-instellingen en afbeeldingen (.png / .jpg)</span>
+    </div>
+  </div>
+
   <!-- NATIVE POPOVER: SCHRIJFHULP MENU -->
   <div id="aiPopover" popover="auto" class="craft-popover">
     <div class="pop-head">
-      <strong>Schrijfhulp</strong>
+      <strong data-i18n="ai_assistant">Schrijfhulp</strong>
       <span class="pop-status-pill" id="popAiStatus">Nog niet gedownload</span>
     </div>
 
     <div class="pop-context-box">
-      <label for="popAiContext" class="pop-context-label">Context voor deze handleiding (optioneel)</label>
-      <textarea id="popAiContext" class="pop-context-field" rows="2" placeholder="Bijv. doelgroep, onderwerp of waar de nadruk op moet liggen…"></textarea>
+      <label for="popAiContext" class="pop-context-label" data-i18n="ai_ctx_label">Context voor deze handleiding (optioneel)</label>
+      <textarea id="popAiContext" class="pop-context-field" rows="2" data-i18n-placeholder="ai_ctx_ph" placeholder="Bijv. doelgroep, onderwerp of waar de nadruk op moet liggen…"></textarea>
     </div>
 
     <div class="pop-actions">
@@ -442,10 +461,23 @@
         </span>
         <span class="pop-item-text">
           <span class="pop-item-head">
-            <strong>Snelle foto-controle</strong>
-            <span class="pop-mode-badge">Direct · zonder AI</span>
+            <strong data-i18n="ai_quick_title">Snelle foto-controle</strong>
+            <span class="pop-mode-badge" data-i18n="ai_quick_badge">Direct · zonder AI</span>
           </span>
-          <span>Leest gemiste knopnamen uit je foto's en markeert dubbele klikken of foutjes.</span>
+          <span data-i18n="ai_quick_desc">Leest gemiste knopnamen uit je foto's en markeert dubbele klikken of foutjes.</span>
+        </span>
+      </button>
+
+      <button type="button" class="pop-item" id="btnPopAiSingle" hidden>
+        <span class="pop-item-icon">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        </span>
+        <span class="pop-item-text">
+          <span class="pop-item-head">
+            <strong data-i18n="ai_single_title">Alleen deze dia herschrijven</strong>
+            <span class="pop-mode-badge" data-i18n="ai_single_badge">Snel · ~4 sec</span>
+          </span>
+          <span data-i18n="ai_single_desc">Herschrijft alleen de titel, uitleg en tip van de huidige dia met AI.</span>
         </span>
       </button>
 
@@ -464,7 +496,7 @@
     </div>
 
     <div class="pop-foot">
-      <button type="button" class="text-link" id="btnPopAiSettings">Taalmodel &amp; schrijfstijl…</button>
+      <button type="button" class="text-link" id="btnPopAiSettings" data-i18n="ai_settings_link">Taalmodel &amp; schrijfstijl…</button>
     </div>
   </div>
 
@@ -490,8 +522,8 @@
     <div class="modal-shell modal-lg" tabindex="-1" autofocus>
       <div class="modal-head">
         <div>
-          <h2 id="exportDialogTitle">Exporteren</h2>
-          <p class="modal-sub">Kies het gewenste bestandstype — het gekozen sjabloon wordt automatisch toegepast.</p>
+          <h2 id="exportDialogTitle" data-i18n="export_title">Exporteren</h2>
+          <p class="modal-sub" data-i18n="export_sub">Kies het gewenste bestandstype — het gekozen sjabloon wordt automatisch toegepast.</p>
         </div>
         <button type="button" class="icon-btn" data-close-dialog="exportDialog" aria-label="Sluiten">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -505,8 +537,8 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M8 13l1.5 5 2-4 2 4 1.5-5"/></svg>
             </div>
             <div class="export-info">
-              <strong>Word (.docx)</strong>
-              <span id="docxCardDesc">Bewerkbaar Word-document met genummerde stappen, afbeeldingen en optioneel jouw eigen briefpapier.</span>
+              <strong data-i18n="exp_docx_title">Word (.docx)</strong>
+              <span id="docxCardDesc" data-i18n="exp_docx_desc">Bewerkbaar Word-document met genummerde stappen, afbeeldingen en jouw eigen sjabloon.</span>
             </div>
           </button>
 
@@ -515,8 +547,8 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
             </div>
             <div class="export-info">
-              <strong>PDF (.pdf)</strong>
-              <span>Kant-en-klare handleiding met voorblad, genummerde afbeeldingen en paginanummers.</span>
+              <strong data-i18n="exp_pdf_title">PDF (.pdf)</strong>
+              <span data-i18n="exp_pdf_desc">Kant-en-klare handleiding met voorblad, genummerde afbeeldingen en paginanummers.</span>
             </div>
           </button>
 
@@ -525,8 +557,8 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
             </div>
             <div class="export-info">
-              <strong>PowerPoint (.pptx)</strong>
-              <span id="pptxCardDesc">Presentatie waarin je elke afbeelding, cirkel en tekst nog los kunt aanpassen.</span>
+              <strong data-i18n="exp_pptx_title">PowerPoint (.pptx)</strong>
+              <span id="pptxCardDesc" data-i18n="exp_pptx_desc">Presentatie waarin je elke afbeelding, cirkel en tekst nog los kunt aanpassen.</span>
             </div>
           </button>
 
@@ -535,8 +567,8 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
             </div>
             <div class="export-info">
-              <strong>Video (.mp4)</strong>
-              <span>Automatische uitlegvideo met rustige zoom, klik-animatie en ondertiteling.</span>
+              <strong data-i18n="exp_mp4_title">Video (.mp4)</strong>
+              <span data-i18n="exp_mp4_desc">Automatische uitlegvideo met rustige zoom, klik-animatie en ondertiteling.</span>
             </div>
           </button>
 
@@ -545,8 +577,8 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
             </div>
             <div class="export-info">
-              <strong>Webpagina (.html)</strong>
-              <span>Eén los bestand dat iedereen direct in de browser kan bekijken of uitprinten.</span>
+              <strong data-i18n="exp_html_title">Webpagina (.html)</strong>
+              <span data-i18n="exp_html_desc">Eén los bestand dat iedereen direct in de browser kan bekijken of uitprinten.</span>
             </div>
           </button>
 
@@ -555,11 +587,8 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
             </div>
             <div class="export-info">
-              <span class="export-title-row">
-                <strong>GuideSlide (.guideslide)</strong>
-                <span class="export-badge">Bewerkbaar</span>
-              </span>
-              <span>Deelbaar bestand met alle dia's en foto's zodat een collega verder kan werken.</span>
+              <strong data-i18n="exp_gs_title">GuideSlide (.guideslide)</strong>
+              <span data-i18n="exp_gs_desc">Deelbaar bestand met alle dia's en foto's zodat een collega verder kan werken.</span>
             </div>
           </button>
         </div>
@@ -567,29 +596,29 @@
         <!-- Compact Video-Only Options -->
         <div class="quality-panel">
           <div class="quality-block">
-            <span class="rail-kicker">Video-instellingen (alleen voor .mp4)</span>
+            <span class="rail-kicker" data-i18n="video_settings_kicker">Video-instellingen (alleen voor .mp4)</span>
             <div class="quality-cards three-col" id="mp4QualityCards">
               <button type="button" class="q-card" data-mp4q="Standard720p">
-                <strong>Standaard (HD)</strong>
-                <span>Klein bestand · Snel</span>
+                <strong data-i18n="q_hd">Standaard (HD)</strong>
+                <span data-i18n="q_hd_sub">Klein bestand · Snel</span>
               </button>
               <button type="button" class="q-card active" data-mp4q="FullHd1080p">
-                <strong>Scherp (Full HD)</strong>
-                <span>Aanbevolen</span>
+                <strong data-i18n="q_fhd">Scherp (Full HD)</strong>
+                <span data-i18n="q_fhd_sub">Aanbevolen</span>
               </button>
               <button type="button" class="q-card" data-mp4q="Qhd1440p">
-                <strong>Extra scherp (2K)</strong>
-                <span>Hoogste kwaliteit</span>
+                <strong data-i18n="q_qhd">Extra scherp (2K)</strong>
+                <span data-i18n="q_qhd_sub">Hoogste kwaliteit</span>
               </button>
             </div>
           </div>
 
           <div class="quality-block">
-            <span class="rail-kicker">Tempo per dia in video</span>
+            <span class="rail-kicker" data-i18n="video_pace_kicker">Tempo per dia in video</span>
             <div class="seg-mini full-w" id="videoPaceSeg">
-              <button type="button" class="seg-mini-btn" data-pace="Fast">Vlot (3s)</button>
-              <button type="button" class="seg-mini-btn active" data-pace="Normal">Normaal (4s)</button>
-              <button type="button" class="seg-mini-btn" data-pace="Calm">Rustig (6s)</button>
+              <button type="button" class="seg-mini-btn" data-pace="Fast" data-i18n="pace_fast">Vlot (3s)</button>
+              <button type="button" class="seg-mini-btn active" data-pace="Normal" data-i18n="pace_normal">Normaal (4s)</button>
+              <button type="button" class="seg-mini-btn" data-pace="Calm" data-i18n="pace_calm">Rustig (6s)</button>
             </div>
           </div>
         </div>
@@ -598,12 +627,12 @@
       <div class="modal-foot export-brand-foot">
         <div class="export-profile-pick">
           <span class="export-brand-dot" id="exportBrandDot"></span>
-          <label for="exportProfileSelect" class="export-profile-label">Sjabloon:</label>
+          <label for="exportProfileSelect" class="export-profile-label" data-i18n="template_label">Sjabloon:</label>
           <select id="exportProfileSelect" class="craft-select export-profile-select" aria-label="Sjabloon voor export">
             <button><selectedcontent></selectedcontent></button>
           </select>
         </div>
-        <button type="button" class="text-link" id="btnExportEditBrand">Sjablonen beheren…</button>
+        <button type="button" class="text-link" id="btnExportEditBrand" data-i18n="manage_templates">Sjablonen beheren…</button>
       </div>
     </div>
   </dialog>
@@ -613,8 +642,8 @@
     <div class="modal-shell modal-lg" tabindex="-1" autofocus>
       <div class="modal-head">
         <div>
-          <h2 id="settingsDialogTitle">Instellingen</h2>
-          <p class="modal-sub">Sjablonen, lokale schrijfhulp, opnamevoorkeuren en updates — alles blijft op je eigen computer.</p>
+          <h2 id="settingsDialogTitle" data-i18n="settings">Instellingen</h2>
+          <p class="modal-sub" data-i18n="settings_sub">Sjablonen, taal, lokale schrijfhulp, opnamevoorkeuren en updates — alles blijft op je eigen computer.</p>
         </div>
         <button type="button" class="icon-btn" data-close-dialog="settingsDialog" aria-label="Sluiten">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -622,11 +651,11 @@
       </div>
 
       <div class="modal-tabs" id="settingsTabs" role="tablist">
-        <button type="button" class="modal-tab active" role="tab" aria-selected="true" data-stab="branding">Sjablonen</button>
-        <button type="button" class="modal-tab" role="tab" aria-selected="false" data-stab="ai">Schrijfhulp</button>
-        <button type="button" class="modal-tab" role="tab" aria-selected="false" data-stab="recording">Opnemen</button>
+        <button type="button" class="modal-tab active" role="tab" aria-selected="true" data-stab="branding" data-i18n="tab_templates">Sjablonen</button>
+        <button type="button" class="modal-tab" role="tab" aria-selected="false" data-stab="ai" data-i18n="tab_ai">Schrijfhulp</button>
+        <button type="button" class="modal-tab" role="tab" aria-selected="false" data-stab="recording" data-i18n="tab_general">Algemeen &amp; Opnemen</button>
         <button type="button" class="modal-tab" role="tab" aria-selected="false" data-stab="updates">
-          <span>Updates</span>
+          <span data-i18n="tab_updates">Updates</span>
           <span class="tab-update-dot" id="tabUpdateDot" hidden></span>
         </button>
       </div>
@@ -714,24 +743,24 @@
 
               <div class="brand-format-row">
                 <div class="brand-format-meta">
-                  <strong>PowerPoint-thema</strong>
+                  <strong data-i18n="pptx_tpl_label">PowerPoint-sjabloon</strong>
                   <span class="brand-file-pill" id="setPptxFile">Standaard thema</span>
                 </div>
                 <div class="brand-format-actions">
                   <button type="button" class="btn btn-surface btn-xs" data-import-brand="pptx">Kies .potx/.pptx…</button>
-                  <button type="button" class="btn btn-danger-soft btn-xs" id="setPptxClear" data-clear-brand="pptx" hidden>Verwijderen</button>
+                  <button type="button" class="btn btn-danger-soft btn-xs" id="setPptxClear" data-clear-brand="pptx" hidden data-i18n="delete">Verwijderen</button>
                 </div>
               </div>
             </div>
 
             <div class="brand-import-actions" id="brandResetRow" hidden>
-              <button type="button" class="btn btn-danger-soft btn-xs" id="btnSettingsClearBrand">Bestanden van dit sjabloon wissen</button>
+              <button type="button" class="btn btn-danger-soft btn-xs" id="btnSettingsClearBrand" data-i18n="clear_tpl_files">Bestanden van dit sjabloon wissen</button>
             </div>
           </div>
 
           <label class="toggle-row">
             <input type="checkbox" id="setShowNumbers">
-            <span>Toon het nummer naast elk klikpunt</span>
+            <span data-i18n="show_step_numbers">Toon het nummer naast elk klikpunt</span>
           </label>
         </div>
 
@@ -740,7 +769,7 @@
           <div class="builtin-hero">
             <div class="builtin-status-row">
               <span class="ai-pill-status" id="settingsAiBadge">Nog niet gedownload</span>
-              <span class="muted-text">100% lokaal op je eigen computer</span>
+              <span class="muted-text" data-i18n="ai_local_note">100% lokaal op je eigen computer</span>
             </div>
 
             <div class="preset-list">
@@ -748,10 +777,10 @@
                 <input type="radio" name="builtinPreset" value="Qwen05B">
                 <div class="preset-card-body">
                   <div class="preset-card-head">
-                    <strong>Snel &amp; licht</strong>
+                    <strong data-i18n="preset_fast">Snel &amp; licht</strong>
                     <span class="preset-state-pill" data-preset-badge="Qwen05B">Niet gedownload</span>
                   </div>
-                  <span>~400 MB • Razendsnel, geschikt voor elke laptop</span>
+                  <span data-i18n="preset_fast_sub">~400 MB • Razendsnel, geschikt voor elke laptop</span>
                 </div>
               </label>
 
@@ -759,10 +788,10 @@
                 <input type="radio" name="builtinPreset" value="Qwen15B">
                 <div class="preset-card-body">
                   <div class="preset-card-head">
-                    <strong>Aanbevolen · Mooi Nederlands</strong>
+                    <strong data-i18n="preset_rec">Aanbevolen · Mooi Nederlands</strong>
                     <span class="preset-state-pill" data-preset-badge="Qwen15B">Niet gedownload</span>
                   </div>
-                  <span>~1,1 GB • Natuurlijk Nederlands en sterke tips</span>
+                  <span data-i18n="preset_rec_sub">~1,1 GB • Natuurlijk Nederlands en sterke tips</span>
                 </div>
               </label>
 
@@ -770,62 +799,70 @@
                 <input type="radio" name="builtinPreset" value="Qwen3B">
                 <div class="preset-card-body">
                   <div class="preset-card-head">
-                    <strong>Extra slim &amp; grondig</strong>
+                    <strong data-i18n="preset_smart">Extra slim &amp; grondig</strong>
                     <span class="preset-state-pill" data-preset-badge="Qwen3B">Niet gedownload</span>
                   </div>
-                  <span>~2,0 GB • Hoogste schrijfkwaliteit (voor moderne pc's)</span>
+                  <span data-i18n="preset_smart_sub">~2,0 GB • Hoogste schrijfkwaliteit (voor moderne pc's)</span>
                 </div>
               </label>
             </div>
 
             <div class="preset-actions-row">
               <button type="button" class="btn btn-ink-pill" id="btnSettingsInstallAi">
-                <span id="btnSettingsInstallAiText">Schrijfhulp downloaden</span>
+                <span id="btnSettingsInstallAiText" data-i18n="download_ai">Schrijfhulp downloaden</span>
               </button>
-              <button type="button" class="btn btn-danger-soft" id="btnSettingsDeleteAi" hidden>
+              <button type="button" class="btn btn-danger-soft" id="btnSettingsDeleteAi" hidden data-i18n="delete_ai">
                 Taalbestand verwijderen
               </button>
             </div>
           </div>
 
           <div class="field-group">
-            <label for="setAiTone">Schrijfstijl</label>
+            <label for="setAiTone" data-i18n="writing_style">Schrijfstijl</label>
             <select id="setAiTone" name="aiTone" class="input craft-select">
               <button><selectedcontent></selectedcontent></button>
-              <option value="Vriendelijk (je/jij)">Vriendelijk (je/jij)</option>
-              <option value="Zakelijk (u)">Zakelijk (u)</option>
-              <option value="Kort &amp; bondig">Kort &amp; bondig</option>
+              <option value="Vriendelijk (je/jij)" data-i18n="tone_friendly">Vriendelijk (je/jij)</option>
+              <option value="Zakelijk (u)" data-i18n="tone_formal">Zakelijk (u)</option>
+              <option value="Kort &amp; bondig" data-i18n="tone_concise">Kort &amp; bondig</option>
             </select>
           </div>
 
           <div class="field-group">
-            <label for="setAiInstructions">Vaste schrijfinstructies voor alle handleidingen (optioneel)</label>
-            <textarea id="setAiInstructions" class="input ai-instr-field" rows="2" placeholder="Bijv. schrijf voor beginners zonder vakjargon, gebruik altijd de term 'klantportaal'…"></textarea>
+            <label for="setAiInstructions" data-i18n="global_ai_instr">Vaste schrijfinstructies voor alle handleidingen (optioneel)</label>
+            <textarea id="setAiInstructions" class="input ai-instr-field" rows="2" data-i18n-placeholder="global_ai_instr_ph" placeholder="Bijv. schrijf voor beginners zonder vakjargon, gebruik altijd de term 'klantportaal'…"></textarea>
           </div>
         </div>
 
-        <!-- TAB 3: OPNEMEN -->
+        <!-- TAB 3: ALGEMEEN & OPNEMEN -->
         <div id="stab-recording" class="stab-panel" role="tabpanel" hidden>
-          <p class="muted-text">Deze voorkeuren gelden automatisch voor nieuwe opnames. Per losse dia kun je de uitsnede achteraf altijd nog aanpassen.</p>
+          <div class="field-group">
+            <label for="setLanguage" data-i18n="language_label">Taal van de app</label>
+            <select id="setLanguage" name="appLanguage" class="input craft-select">
+              <button><selectedcontent></selectedcontent></button>
+              <option value="auto">Automatisch (systeemtaal)</option>
+            </select>
+          </div>
+
+          <p class="muted-text" data-i18n="rec_prefs_note">Deze voorkeuren gelden automatisch voor nieuwe opnames. Per losse dia kun je de uitsnede achteraf altijd nog aanpassen.</p>
 
           <div class="field-group">
-            <label for="setDefCrop">Standaard uitsnede van afbeeldingen</label>
+            <label for="setDefCrop" data-i18n="default_crop">Standaard uitsnede van afbeeldingen</label>
             <select id="setDefCrop" name="defaultCrop" class="input craft-select">
               <button><selectedcontent></selectedcontent></button>
-              <option value="SmartZoom">Zoom op klik (aanbevolen)</option>
-              <option value="ActiveWindow">Actief venster</option>
-              <option value="FullScreen">Volledig scherm</option>
+              <option value="SmartZoom" data-i18n="crop_smart_opt">Zoom op klik (aanbevolen)</option>
+              <option value="ActiveWindow" data-i18n="crop_window_opt">Actief venster</option>
+              <option value="FullScreen" data-i18n="crop_full_opt">Volledig scherm</option>
             </select>
           </div>
 
           <label class="toggle-row">
             <input type="checkbox" id="setCaptureShortcuts">
-            <span>Sneltoetsen (zoals Ctrl+S en Ctrl+C) ook als dia opnemen</span>
+            <span data-i18n="capture_shortcuts">Sneltoetsen (zoals Ctrl+S en Ctrl+C) ook als dia opnemen</span>
           </label>
 
           <div class="privacy-note-pill">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-            <span>Wachtwoordvelden worden altijd automatisch onleesbaar gemaakt en nooit opgeslagen.</span>
+            <span data-i18n="password_privacy_note">Wachtwoordvelden worden altijd automatisch onleesbaar gemaakt en nooit opgeslagen.</span>
           </div>
         </div>
 
@@ -834,7 +871,7 @@
           <div class="update-card">
             <div class="update-card-head">
               <div>
-                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.5.13</strong>
+                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.6.0</strong>
                 <span class="update-mode-sub" id="updateInstallMode">Geïnstalleerde app</span>
               </div>
               <span class="ai-pill-status" id="updateStatusBadge">Nog niet gecontroleerd</span>
@@ -853,10 +890,10 @@
               <button type="button" class="btn btn-ink-pill" id="btnInstallUpdate" hidden>
                 Nu bijwerken &amp; herstarten
               </button>
-              <button type="button" class="btn btn-surface" id="btnCheckUpdates">
+              <button type="button" class="btn btn-surface" id="btnCheckUpdates" data-i18n="check_updates">
                 Controleren op updates
               </button>
-              <button type="button" class="text-link" id="btnOpenReleasesPage">
+              <button type="button" class="text-link" id="btnOpenReleasesPage" data-i18n="open_releases">
                 Bekijk releases op GitHub
               </button>
             </div>
@@ -864,12 +901,12 @@
 
           <label class="toggle-row">
             <input type="checkbox" id="setAutoCheckUpdates">
-            <span>Automatisch controleren op updates bij het opstarten</span>
+            <span data-i18n="auto_check_updates">Automatisch controleren op updates bij het opstarten</span>
           </label>
 
           <div class="privacy-note-pill">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
-            <span>Elke update wordt automatisch gecontroleerd met een SHA-256 controlegetal voordat GuideSlide bijwerkt.</span>
+            <span data-i18n="sha256_note">Elke update wordt automatisch gecontroleerd met een SHA-256 controlegetal voordat GuideSlide bijwerkt.</span>
           </div>
         </div>
       </div>
@@ -886,16 +923,16 @@
         <div class="settings-transfer-actions">
           <button type="button" class="btn btn-surface btn-xs" id="btnExportSettings" title="Sla alle sjablonen, logo's, schrijfinstructies en voorkeuren op in 1 bestand om te delen met collega's">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-            <span>Instellingen exporteren</span>
+            <span data-i18n="export_settings">Instellingen exporteren</span>
           </button>
           <button type="button" class="btn btn-surface btn-xs" id="btnImportSettings" title="Laad een eerder geëxporteerd GuideSlide-instellingenbestand (.gsconfig) in één keer in">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>Importeren…</span>
+            <span data-i18n="import_settings">Importeren…</span>
           </button>
         </div>
         <div class="modal-foot-right">
-          <button type="button" class="btn btn-quiet" id="btnCancelSettings">Annuleren</button>
-          <button type="button" class="btn btn-ink-pill" id="btnSaveSettings">Opslaan &amp; Sluiten</button>
+          <button type="button" class="btn btn-quiet" id="btnCancelSettings" data-i18n="cancel">Annuleren</button>
+          <button type="button" class="btn btn-ink-pill" id="btnSaveSettings" data-i18n="save_close">Opslaan &amp; Sluiten</button>
         </div>
       </div>
     </div>
@@ -905,7 +942,7 @@
   <dialog id="confirmDialog" closedby="any" aria-labelledby="confirmTitle">
     <div class="modal-shell modal-sm">
       <div class="modal-head">
-        <h2 id="confirmTitle">Bevestigen</h2>
+        <h2 id="confirmTitle" data-i18n="confirm_title">Bevestigen</h2>
         <button type="button" class="icon-btn" data-close-dialog="confirmDialog" aria-label="Sluiten">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
         </button>
@@ -914,12 +951,13 @@
         <p id="confirmMessage" class="muted-text"></p>
       </div>
       <div class="modal-foot">
-        <button type="button" class="btn btn-quiet" data-close-dialog="confirmDialog" autofocus>Annuleren</button>
-        <button type="button" class="btn btn-danger" id="btnConfirmOk">Verwijderen</button>
+        <button type="button" class="btn btn-quiet" data-close-dialog="confirmDialog" autofocus data-i18n="cancel">Annuleren</button>
+        <button type="button" class="btn btn-danger" id="btnConfirmOk" data-i18n="delete">Verwijderen</button>
       </div>
     </div>
   </dialog>
 
+  <script src="/i18n.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

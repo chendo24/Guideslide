@@ -1,13 +1,13 @@
-use std::env;
-use std::fs;
-use std::path::PathBuf;
-
 /// Embeds the official GuideSlide Windows `.ico` & PE version metadata into `Guideslide.exe`
 /// (works on both MSVC `rc.exe` and LLVM-MinGW `windres.exe`), and copies `WebView2Loader.dll`
 /// next to the binary on non-MSVC Windows targets.
 fn main() {
     #[cfg(windows)]
     {
+        use std::env;
+        use std::fs;
+        use std::path::PathBuf;
+
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-changed=assets/guideslide.ico");
 

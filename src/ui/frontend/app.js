@@ -18,12 +18,15 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.5.13',
+  appVersion: '0.6.0',
   installModeLabel: '',
   latestUpdate: null,
   updateChecking: false,
   updateError: null,
   queuedToasts: [],
+  effectiveLanguage: 'nl',
+  detectedSystemLanguage: 'nl',
+  lastSyncedStepId: null,
 
   view: 'editor',        // 'library' | 'editor'
   editorMode: 'step',    // 'step' | 'document'
@@ -45,7 +48,37 @@ const state = {
   stageLoadToken: 0,
 };
 
+function t(key, fallback) {
+  return window.GS_I18N ? window.GS_I18N.t(key, fallback) : (fallback ?? key);
+}
+
+function diaWord(count) {
+  return count === 1 ? t('dia_one', 'dia') : t('dia_many', "dia's");
+}
+
+function kindLabel(kind) {
+  const map = {
+    LeftClick: ['kind_click', 'Klik'],
+    RightClick: ['kind_right_click', 'Rechtsklik'],
+    DoubleClick: ['kind_double_click', 'Dubbelklik'],
+    TypeText: ['kind_type', 'Typen'],
+    Shortcut: ['kind_shortcut', 'Sneltoets'],
+    ManualNote: ['kind_note', 'Notitie'],
+  };
+  const entry = map[kind];
+  return entry ? t(entry[0], entry[1]) : kind;
+}
+
 const preloadedShots = new Map();
+
+function setPreloadedShot(url, loader) {
+  if (!url) return;
+  if (!preloadedShots.has(url) && preloadedShots.size >= 40) {
+    const firstKey = preloadedShots.keys().next().value;
+    if (firstKey) preloadedShots.delete(firstKey);
+  }
+  preloadedShots.set(url, loader);
+}
 
 function stepShotKey(step) {
   const blurSig = (step.blur_rects || [])
@@ -61,14 +94,10 @@ function stepShotUrl(step, thumb = false) {
 
 function preloadShot(url) {
   if (!url || preloadedShots.has(url)) return;
-  if (preloadedShots.size > 40) {
-    const firstKey = preloadedShots.keys().next().value;
-    if (firstKey) preloadedShots.delete(firstKey);
-  }
   const loader = new Image();
   loader.decoding = 'async';
   loader.src = url;
-  const markReady = () => preloadedShots.set(url, loader);
+  const markReady = () => setPreloadedShot(url, loader);
   if (typeof loader.decode === 'function') {
     loader.decode().then(markReady).catch(() => {
       if (loader.complete && loader.naturalWidth > 0) markReady();
@@ -266,15 +295,29 @@ function closeRailOverlayIfNarrow() {
 
 function setSaveChipState(saved) {
   const lbl = document.getElementById('saveChipLabel');
-  if (lbl) lbl.textContent = saved ? 'Opgeslagen' : 'Opslaan…';
+  if (lbl) lbl.textContent = saved ? t('saved', 'Opgeslagen') : t('saving', 'Opslaan…');
+}
+
+function syncActiveStepIdToBackend() {
+  const nextId = state.editingOverview ? null : (state.selectedStepId || null);
+  if (nextId !== state.lastSyncedStepId) {
+    state.lastSyncedStepId = nextId;
+    sendIpc('select_step_sync', { id: nextId });
+  }
 }
 
 /* --- Rust -> JS Event Receiver --- */
 window.__gs_receive = function (msg) {
   const { type, data } = msg;
   switch (type) {
+    case 'drag_hover': {
+      const ov = document.getElementById('dropOverlay');
+      if (ov) ov.hidden = !data?.active || state.recording;
+      break;
+    }
     case 'state': {
       const prevRecording = state.recording;
+      const prevSettings = state.settings;
       const incomingProjectId = data.project?.id || null;
       const switchedProject = incomingProjectId !== state.projectId;
 
@@ -292,6 +335,8 @@ window.__gs_receive = function (msg) {
       if (data.app_version) state.appVersion = data.app_version;
       if (data.install_mode_label) state.installModeLabel = data.install_mode_label;
       if (data.latest_update !== undefined) state.latestUpdate = data.latest_update;
+      if (data.effective_language) state.effectiveLanguage = data.effective_language;
+      if (data.detected_system_language) state.detectedSystemLanguage = data.detected_system_language;
       state.imgRev++;
 
       if (switchedProject) {
@@ -305,16 +350,17 @@ window.__gs_receive = function (msg) {
         dismissOverlaysForRecording();
         state.lastRecordedLabel = '';
         const recLastEl = document.getElementById('recLast');
-        if (recLastEl) recLastEl.textContent = "Klik op het scherm om dia's vast te leggen";
+        if (recLastEl) recLastEl.textContent = t('rec_hint', "Klik op het scherm om dia's vast te leggen");
       }
 
       // If Settings modal is currently open, preserve user's unsaved draft fields while
       // updating brand files & installed AI state that changed on disk!
       if (state.settingsDraft && document.getElementById('settingsDialog')?.open) {
-        mergeExternalSettingsIntoDraft(state.settingsDraft, state.settings);
+        mergeExternalSettingsIntoDraft(state.settingsDraft, state.settings, prevSettings);
       }
 
       ensureSelectionValid();
+      syncActiveStepIdToBackend();
       applyBrandingAndTheme();
       renderAll();
       state.forceSyncInputs = false;
@@ -475,15 +521,20 @@ function syncActiveProfileBranding(s) {
   }
 }
 
-function mergeExternalSettingsIntoDraft(draft, fresh) {
+function mergeExternalSettingsIntoDraft(draft, fresh, prevSaved) {
   if (!draft || !fresh) return;
   const freshList = getProfilesList(fresh);
-  const prevById = new Map(getProfilesList(draft).map((p) => [p.id, p]));
+  const prevDraftById = new Map(getProfilesList(draft).map((p) => [p.id, p]));
+  const prevSavedById = new Map(getProfilesList(prevSaved).map((p) => [p.id, p]));
+  const prevDraftActiveId = draft.active_profile_id;
+  const hadNewProfileAdded = freshList.length > prevDraftById.size;
+
   draft.profiles = freshList.map((fp) => {
-    const prev = prevById.get(fp.id);
+    const prev = prevDraftById.get(fp.id);
     if (!prev) return cloneJson(fp);
     const merged = cloneJson(prev);
-    // Keep unsaved name/company/show_step_numbers while refreshing disk-backed files & accent
+    const prevDisk = prevSavedById.get(fp.id);
+    // Refresh disk-backed template/logo files while preserving unsaved draft edits (name/company/accent/numbers)!
     merged.branding.logo_path = fp.branding.logo_path;
     merged.branding.logo_source_name = fp.branding.logo_source_name;
     merged.branding.docx_template_path = fp.branding.docx_template_path;
@@ -492,10 +543,20 @@ function mergeExternalSettingsIntoDraft(draft, fresh) {
     merged.branding.pptx_source_name = fp.branding.pptx_source_name;
     merged.branding.template_source_name = fp.branding.template_source_name;
     merged.branding.font_name = fp.branding.font_name;
-    merged.branding.accent_color = [...(fp.branding.accent_color || [43, 89, 240])];
+    // Only pull accent_color from disk if disk actually changed (e.g. brand file import extracted a new color)
+    const diskColorChanged =
+      !prevDisk ||
+      JSON.stringify(prevDisk.branding?.accent_color) !== JSON.stringify(fp.branding?.accent_color);
+    if (diskColorChanged) {
+      merged.branding.accent_color = [...(fp.branding.accent_color || [43, 89, 240])];
+    }
     return merged;
   });
-  draft.active_profile_id = fresh.active_profile_id;
+
+  // Keep user's selected draft profile unless a brand-new profile was just created or the draft one was deleted!
+  if (hadNewProfileAdded || !draft.profiles.some((p) => p.id === prevDraftActiveId)) {
+    draft.active_profile_id = fresh.active_profile_id;
+  }
   syncActiveProfileBranding(draft);
   if (fresh.ai?.builtin_preset && state.aiInstalledPresets.includes(fresh.ai.builtin_preset)) {
     draft.ai.builtin_preset = fresh.ai.builtin_preset;
@@ -528,6 +589,15 @@ function getSelectedStep() {
   return { step: state.project.steps[idx], idx };
 }
 
+function resolveActiveLangForUi() {
+  const activeSettings = state.settingsDraft || state.settings;
+  const pref = activeSettings?.language || 'auto';
+  if (!pref || pref === 'auto') {
+    return state.detectedSystemLanguage || state.effectiveLanguage || 'nl';
+  }
+  return pref;
+}
+
 function applyBrandingAndTheme() {
   const activeSettings = state.settingsDraft || state.settings;
   if (!activeSettings) return;
@@ -541,8 +611,34 @@ function applyBrandingAndTheme() {
   root.style.setProperty('--accent-g', g);
   root.style.setProperty('--accent-b', b);
 
+  // Dark-mode readable accent foreground (prevents ink-black #1c1917 or deep blue from becoming invisible on #252321!)
+  if (dark) {
+    const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+    if (lum < 0.36) {
+      const lift = lum < 0.12 ? 0.72 : 0.42;
+      const lr = Math.round(r + (255 - r) * lift);
+      const lg = Math.round(g + (255 - g) * lift);
+      const lb = Math.round(b + (255 - b) * lift);
+      root.style.setProperty('--accent-ui-r', lr);
+      root.style.setProperty('--accent-ui-g', lg);
+      root.style.setProperty('--accent-ui-b', lb);
+    } else {
+      root.style.setProperty('--accent-ui-r', r);
+      root.style.setProperty('--accent-ui-g', g);
+      root.style.setProperty('--accent-ui-b', b);
+    }
+  } else {
+    root.style.setProperty('--accent-ui-r', r);
+    root.style.setProperty('--accent-ui-g', g);
+    root.style.setProperty('--accent-ui-b', b);
+  }
+
   document.getElementById('btnThemeLight').classList.toggle('active', !dark);
   document.getElementById('btnThemeDark').classList.toggle('active', dark);
+
+  if (window.GS_I18N) {
+    window.GS_I18N.applyDomTranslations(resolveActiveLangForUi(), state.detectedSystemLanguage);
+  }
 }
 
 function renderAll() {
@@ -596,30 +692,46 @@ function syncAiMenuState() {
 
   const popStatus = document.getElementById('popAiStatus');
   popStatus.classList.toggle('ready', aiReady);
-  popStatus.textContent = aiReady ? 'Klaar op deze pc' : 'Nog niet gedownload';
+  popStatus.textContent = aiReady
+    ? t('ai_ready', 'Klaar op deze pc')
+    : t('ai_not_downloaded', 'Nog niet gedownload');
+
+  const singleBtn = document.getElementById('btnPopAiSingle');
+  if (singleBtn) {
+    const canRewriteSingle =
+      aiReady && state.view === 'editor' && !state.editingOverview && Boolean(getSelectedStep());
+    singleBtn.hidden = !canRewriteSingle;
+  }
 
   const primaryTitle = document.getElementById('popAiPrimaryTitle');
   const primaryBadge = document.getElementById('popAiPrimaryBadge');
   const primarySub = document.getElementById('popAiPrimarySub');
   const sizeLabel = preset === 'Qwen3B' ? '~2,0 GB' : preset === 'Qwen15B' ? '~1,1 GB' : '~400 MB';
-  const tone = normalizeToneValue(state.settings?.ai?.tone);
 
   if (aiReady) {
-    primaryTitle.textContent = 'Alles herschrijven met AI';
-    if (primaryBadge) primaryBadge.textContent = 'Lokaal taalmodel';
-    primarySub.textContent = `Herschrijft elke titel, uitleg en inleiding in '${tone}' (inclusief foto-controle).`;
+    primaryTitle.textContent = t('ai_all_title', 'Alles herschrijven met AI');
+    if (primaryBadge) primaryBadge.textContent = t('ai_all_badge', 'Lokaal taalmodel');
+    primarySub.textContent = t(
+      'ai_all_desc',
+      'Herschrijft elke titel, uitleg, tip en inleiding in jouw schrijfstijl (inclusief foto-controle).'
+    );
   } else {
-    primaryTitle.textContent = 'AI-schrijfhulp downloaden';
-    if (primaryBadge) primaryBadge.textContent = `Eenmalig ${sizeLabel}`;
-    primarySub.textContent = 'Herschrijft elke titel, uitleg en inleiding vlot in jouw schrijfstijl (100% lokaal).';
+    primaryTitle.textContent = t('ai_download_title', 'AI-schrijfhulp downloaden');
+    if (primaryBadge) primaryBadge.textContent = sizeLabel;
+    primarySub.textContent = t(
+      'ai_download_desc',
+      'Herschrijft elke titel, uitleg en inleiding vlot in jouw schrijfstijl (100% lokaal).'
+    );
   }
 }
 
 function renderRecorderPill() {
   const count = state.project?.steps?.length || 0;
-  document.getElementById('recCounter').textContent = `${count} ${count === 1 ? 'dia' : "dia's"}`;
+  document.getElementById('recCounter').textContent = `${count} ${diaWord(count)}`;
   document.getElementById('recDot').classList.toggle('paused', state.paused);
-  document.getElementById('recLabel').textContent = state.paused ? 'Pauze' : 'Opname';
+  document.getElementById('recLabel').textContent = state.paused
+    ? t('rec_paused', 'Pauze')
+    : t('rec_label', 'Opname');
   document.getElementById('iconPause').toggleAttribute('hidden', Boolean(state.paused));
   document.getElementById('iconResume').toggleAttribute('hidden', !state.paused);
   if (state.lastRecordedLabel) {
@@ -646,14 +758,20 @@ function renderViewVisibility() {
   document.getElementById('editorModeWrap').hidden = isLib;
   document.getElementById('editorHeaderActions').hidden = isLib;
 
-  document.getElementById('modeStepBtn').classList.toggle('active', state.editorMode === 'step');
-  document.getElementById('modeDocBtn').classList.toggle('active', state.editorMode === 'document');
+  const isStep = state.editorMode === 'step';
+  const stepBtn = document.getElementById('modeStepBtn');
+  const docBtn = document.getElementById('modeDocBtn');
+  stepBtn.classList.toggle('active', isStep);
+  stepBtn.setAttribute('aria-selected', isStep ? 'true' : 'false');
+  docBtn.classList.toggle('active', !isStep);
+  docBtn.setAttribute('aria-selected', !isStep ? 'true' : 'false');
 }
 
 /* ============================================================================
    BIBLIOTHEEK GALLERY
    ============================================================================ */
 function renderLibrary() {
+  if (state.view !== 'library') return;
   const grid = document.getElementById('libraryGrid');
   const q = (document.getElementById('libSearch').value || '').trim().toLowerCase();
   const list = state.library.filter(
@@ -665,7 +783,7 @@ function renderLibrary() {
 
   grid.innerHTML = '';
   if (list.length === 0) {
-    grid.innerHTML = `<div class="muted-text" style="grid-column:1/-1;padding:36px 16px;text-align:center">Geen handleidingen gevonden. Klik links op <strong>Nieuwe opname</strong> om te beginnen.</div>`;
+    grid.innerHTML = `<div class="muted-text" style="grid-column:1/-1;padding:36px 16px;text-align:center">${escapeHtml(t('no_manuals_found', 'Geen handleidingen gevonden. Klik links op Nieuwe opname om te beginnen.'))}</div>`;
     return;
   }
 
@@ -674,17 +792,18 @@ function renderLibrary() {
     card.className = 'guide-card';
     card.tabIndex = 0;
 
+    const coverVer = encodeURIComponent(item.updated_at || item.updated_label || '1');
     const coverHtml = item.has_cover
-      ? `<img src="/api/cover/${encodeURIComponent(item.dir_name)}?v=${state.imgRev}" alt="" loading="lazy">`
+      ? `<img src="/api/cover/${encodeURIComponent(item.dir_name)}?u=${coverVer}" alt="" loading="lazy">`
       : `<div class="guide-cover-placeholder">
            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="12" cy="12" r="3"/></svg>
-           <span>Lege pagina</span>
+           <span>${escapeHtml(t('empty_page', 'Lege pagina'))}</span>
          </div>`;
 
     card.innerHTML = `
       <div class="guide-cover">
         ${coverHtml}
-        <span class="guide-step-pill">${item.step_count} ${item.step_count === 1 ? 'dia' : "dia's"}</span>
+        <span class="guide-step-pill">${item.step_count} ${escapeHtml(diaWord(item.step_count))}</span>
         <div class="guide-hover-actions">
           <button type="button" class="guide-float-btn" data-dup title="Dupliceren" aria-label="Dupliceren">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -696,7 +815,7 @@ function renderLibrary() {
       </div>
       <div class="guide-card-body">
         <div class="guide-card-title"></div>
-        <div class="guide-card-meta">Bijgewerkt · ${escapeHtml(item.updated_label)}</div>
+        <div class="guide-card-meta">${escapeHtml(t('updated_prefix', 'Bijgewerkt'))} · ${escapeHtml(item.updated_label)}</div>
       </div>
     `;
 
@@ -739,12 +858,30 @@ function renderLibrary() {
 /* ============================================================================
    EDITOR RENDERING (Left Outline + Focused Paper Sheet / Scrolling Document)
    ============================================================================ */
+function syncOutlineClickDot(step) {
+  if (!step) return;
+  const thumb = document.querySelector(`.outline-step[data-id="${CSS.escape(step.id)}"] .outline-thumb`);
+  if (!thumb) return;
+  let dot = thumb.querySelector('.outline-thumb-dot');
+  if (step.show_click_indicator && step.click_pos) {
+    if (!dot) {
+      dot = document.createElement('span');
+      dot.className = 'outline-thumb-dot';
+      thumb.appendChild(dot);
+    }
+    dot.style.left = `${step.click_pos[0] * 100}%`;
+    dot.style.top = `${step.click_pos[1] * 100}%`;
+  } else if (dot) {
+    dot.remove();
+  }
+}
+
 function renderEditor() {
   if (!state.project) return;
   const steps = state.project.steps || [];
 
-  document.getElementById('sidebarGuideTitle').textContent = state.project.title || 'Naamloze handleiding';
-  document.getElementById('sidebarGuideMeta').textContent = `Voorblad · ${steps.length} ${steps.length === 1 ? 'dia' : "dia's"}`;
+  document.getElementById('sidebarGuideTitle').textContent = state.project.title || t('untitled_manual', 'Naamloze handleiding');
+  document.getElementById('sidebarGuideMeta').textContent = `${t('cover_page', 'Voorblad')} · ${steps.length} ${diaWord(steps.length)}`;
   document.getElementById('btnSelectOverview').classList.toggle(
     'active',
     state.view === 'editor' && state.editorMode === 'step' && state.editingOverview
@@ -752,6 +889,8 @@ function renderEditor() {
   const contBtn = document.getElementById('btnContinueRecord');
   if (contBtn) contBtn.hidden = steps.length === 0;
 
+  syncActiveStepIdToBackend();
+  syncAiMenuState();
   renderOutlineList(steps);
 
   const emptyEl = document.getElementById('emptyStage');
@@ -819,7 +958,7 @@ function renderOutlineList(steps) {
           : '')
       : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--ink-muted)"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
 
-    const metaParts = [KIND_LABELS[step.kind] || step.kind];
+    const metaParts = [kindLabel(step.kind)];
     if (step.blur_rects?.length) metaParts.push(`${step.blur_rects.length} vervaagd`);
 
     item.innerHTML = `
@@ -944,7 +1083,7 @@ function computeNormalizedCrop(step) {
       let x = Math.min(1 - cw, Math.max(0, cx - cw / 2));
       const y = Math.min(1 - ch, Math.max(0, cy - ch / 2));
 
-      if (step.kind === 'TypeText' && step.ui_info?.element_rect) {
+      if (step.kind === 'TypeText' && step.ui_info?.element_rect && !state.panDrag) {
         const er = step.ui_info.element_rect;
         const focusNearEr = !step.click_pos || (
           step.click_pos[0] >= er.x - 0.05 &&
@@ -1012,7 +1151,7 @@ function renderFocusStage(steps) {
   const { step, idx } = sel;
 
   // Step Sheet Header
-  document.getElementById('sheetStepBadge').textContent = `Dia ${idx + 1}`;
+  document.getElementById('sheetStepBadge').textContent = `${t('dia_badge', 'Dia')} ${idx + 1}`;
   document.getElementById('inspKind').value = step.kind;
   const appName = step.ui_info?.app_name || '';
   const appCrumb = document.getElementById('sheetAppCrumb');
@@ -1026,8 +1165,8 @@ function renderFocusStage(steps) {
   document.getElementById('misclickAlert').hidden = !showAlert;
   if (showAlert) {
     document.getElementById('misclickTitle').textContent = step.flagged_misclick
-      ? 'Foto-controle · Aandachtspunt'
-      : 'Foto-controle · Tip';
+      ? `${t('photo_check', 'Foto-controle')} · Aandachtspunt`
+      : `${t('photo_check', 'Foto-controle')} · Tip`;
     document.getElementById('misclickMsg').textContent =
       checkNote || 'Dit lijkt op een dubbele klik op dezelfde plek.';
   }
@@ -1043,14 +1182,17 @@ function renderFocusStage(steps) {
   document.getElementById('btnPrevStep').disabled = idx === 0;
   document.getElementById('btnNextStep').disabled = idx === steps.length - 1;
 
-  // Hero Media Block (hidden cleanly on text-only notes)
+  // Hero Media Block (with clean '+ Foto toevoegen of plakken' slot on text-only Notitie dia's!)
   const mediaBlock = document.getElementById('heroMediaBlock');
+  const emptyShotCard = document.getElementById('emptyShotCard');
   if (!step.screenshot_file) {
     ++state.stageLoadToken;
     mediaBlock.hidden = true;
+    if (emptyShotCard) emptyShotCard.hidden = false;
     refreshFallbackTextareas(stSheet);
     return;
   }
+  if (emptyShotCard) emptyShotCard.hidden = true;
   mediaBlock.hidden = false;
 
   // Sync Docked Media Strip
@@ -1077,7 +1219,11 @@ function renderFocusStage(steps) {
   if (clearBoxBtn) clearBoxBtn.hidden = !hasCustomBox;
 
   const moveLbl = document.getElementById('toolMoveClickLabel');
-  if (moveLbl) moveLbl.textContent = step.show_click_indicator ? 'Klikpunt' : 'Focus';
+  if (moveLbl) {
+    moveLbl.textContent = step.show_click_indicator
+      ? t('tool_clickpoint', 'Klikpunt')
+      : t('tool_focus', 'Focus');
+  }
 
   const canPanZoom = state.tool === 'move' && !step.show_click_indicator && step.crop_mode === 'SmartZoom' && (step.zoom_level || 1.55) > 1.05;
   const maskEl = document.getElementById('shotCropMask');
@@ -1089,13 +1235,13 @@ function renderFocusStage(steps) {
   document.getElementById('stageHint').textContent =
     state.tool === 'move'
       ? step.show_click_indicator
-        ? 'Klik op de afbeelding om het klikpunt en de zoomfocus te verplaatsen.'
+        ? t('hint_click', 'Klik op de afbeelding om het klikpunt en de zoomfocus te verplaatsen.')
         : canPanZoom
-          ? 'Klik om te centreren of sleep over de afbeelding om het zoomgebied te verschuiven (zonder cirkel).'
-          : 'Klik op de afbeelding om het focuspunt te verplaatsen (zonder cirkel).'
+          ? t('hint_pan', 'Klik om te centreren of sleep over de afbeelding om het zoomgebied te verschuiven (zonder cirkel).')
+          : t('hint_focus', 'Klik op de afbeelding om het focuspunt te verplaatsen (zonder cirkel).')
       : state.tool === 'box'
-        ? 'Sleep een kader om een invoerveld of stuk tekst (zoals een code) te omranden.'
-        : 'Sleep een vak over namen, bedragen of gevoelige gegevens om ze onleesbaar te maken.';
+        ? t('hint_box', 'Sleep een kader om een invoerveld of stuk tekst (zoals een code) te omranden.')
+        : t('hint_blur', 'Sleep een vak over namen, bedragen of gevoelige gegevens om ze onleesbaar te maken.');
 
   const img = document.getElementById('stageImage');
   const nextSrc = stepShotUrl(step, false);
@@ -1112,7 +1258,7 @@ function renderFocusStage(steps) {
     loader.decoding = 'async';
     loader.src = nextSrc;
     const commit = () => {
-      preloadedShots.set(nextSrc, loader);
+      setPreloadedShot(nextSrc, loader);
       if (token !== state.stageLoadToken) return;
       img.dataset.srcKey = nextSrc;
       img.src = nextSrc;
@@ -1167,12 +1313,12 @@ function syncClickDotToggle(step) {
     const on = shouldShowFieldHighlight(step);
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     btn.title = 'Kader rond het invoerveld tonen of verbergen';
-    lbl.textContent = on ? 'Kader aan' : 'Kader uit';
+    lbl.textContent = on ? t('box_on', 'Kader aan') : t('box_off', 'Kader uit');
   } else {
     const on = Boolean(step.show_click_indicator);
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     btn.title = 'Klik-cirkel op deze dia tonen of verbergen';
-    lbl.textContent = on ? 'Cirkel aan' : 'Cirkel uit';
+    lbl.textContent = on ? t('circle_on', 'Cirkel aan') : t('circle_off', 'Cirkel uit');
   }
 }
 
@@ -1638,11 +1784,13 @@ function collectSettingsDraftFromDom() {
   }
   const toneEl = document.getElementById('setAiTone');
   const instrEl = document.getElementById('setAiInstructions');
+  const langEl = document.getElementById('setLanguage');
   const cropEl = document.getElementById('setDefCrop');
   const scEl = document.getElementById('setCaptureShortcuts');
   const updEl = document.getElementById('setAutoCheckUpdates');
   if (toneEl) s.ai.tone = toneEl.value;
   if (instrEl) s.ai.custom_instructions = instrEl.value.trim();
+  if (langEl) s.language = langEl.value || 'auto';
   if (cropEl) s.default_crop_mode = cropEl.value;
   if (scEl) s.capture_shortcuts = scEl.checked;
   if (updEl) s.auto_check_updates = updEl.checked;
@@ -1759,7 +1907,12 @@ function syncSettingsDialogValues() {
   }
   setValSafe('setAiInstructions', s.ai?.custom_instructions || '');
 
-  // Tab 3: Opnemen
+  // Tab 3: Algemeen & Opnemen (20-Language Picker + Capture Defaults)
+  const langSel = document.getElementById('setLanguage');
+  if (langSel && window.GS_I18N) {
+    window.GS_I18N.populateLanguageSelect(langSel, state.detectedSystemLanguage);
+    langSel.value = s.language || 'auto';
+  }
   document.getElementById('setDefCrop').value = s.default_crop_mode || 'SmartZoom';
   document.getElementById('setCaptureShortcuts').checked = Boolean(s.capture_shortcuts);
 
@@ -1871,19 +2024,19 @@ function syncExportDialogValues() {
   }
 
   const wordName = b.docx_template_path ? (b.docx_source_name || b.template_source_name || 'Word-sjabloon') : null;
-  const pptxName = b.pptx_template_path ? (b.pptx_source_name || b.template_source_name || 'PowerPoint-thema') : null;
+  const pptxName = b.pptx_template_path ? (b.pptx_source_name || b.template_source_name || 'PowerPoint-sjabloon') : null;
 
   const docxDesc = document.getElementById('docxCardDesc');
   if (docxDesc) {
     docxDesc.textContent = wordName
       ? `Plaatst je handleiding direct in '${wordName}' met behoud van kop- en voettekst.`
-      : 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en optioneel jouw eigen sjabloon.';
+      : t('exp_docx_desc', 'Bewerkbaar Word-document met genummerde stappen, afbeeldingen en jouw eigen sjabloon.');
   }
   const pptxDesc = document.getElementById('pptxCardDesc');
   if (pptxDesc) {
     pptxDesc.textContent = pptxName
       ? `Gebruikt het kleurenpalet en lettertype van '${pptxName}' met bewerkbare vormen.`
-      : 'Presentatie waarin je elke afbeelding, cirkel en tekst nog los kunt aanpassen.';
+      : t('exp_pptx_desc', 'Presentatie waarin je elke afbeelding, cirkel en tekst nog los kunt aanpassen.');
   }
 }
 
@@ -2125,6 +2278,15 @@ function flushAllPendingSaves() {
   flushPendingStepTextSave();
 }
 
+function cancelAllPendingSaves() {
+  clearTimeout(pendingMetaTimer);
+  pendingMetaTimer = null;
+  pendingMetaDirty = false;
+  clearTimeout(pendingStepSaveTimer);
+  pendingStepSaveTimer = null;
+  pendingStepSaves.clear();
+}
+
 function saveStepTextDebounced(step) {
   pendingStepSaves.set(step.id, {
     id: step.id,
@@ -2173,7 +2335,8 @@ function wireEvents() {
 
   function performRedo() {
     if (!state.canRedo) return;
-    flushAllPendingSaves();
+    // Discard stale debounce timers so redo_stack is NEVER wiped right before redo!
+    cancelAllPendingSaves();
     state.forceSyncInputs = true;
     sendIpc('redo');
   }
@@ -2241,8 +2404,13 @@ function wireEvents() {
   document.getElementById('headerTitleInput').addEventListener('input', (e) => {
     if (!state.project) return;
     state.project.title = e.target.value;
-    document.getElementById('sidebarGuideTitle').textContent = e.target.value || 'Naamloze handleiding';
+    document.getElementById('sidebarGuideTitle').textContent = e.target.value || t('untitled_manual', 'Naamloze handleiding');
     setValSafe('ovTitleInput', e.target.value);
+    const docTitleEl = document.querySelector('[data-doc-meta="title"]');
+    if (docTitleEl && document.activeElement !== docTitleEl) {
+      docTitleEl.value = e.target.value;
+      autoResizeFallback(docTitleEl);
+    }
     setSaveChipState(false);
     scheduleMetaSave();
   });
@@ -2267,6 +2435,15 @@ function wireEvents() {
     flushAllPendingSaves();
     hidePopoverSafe('aiPopover');
     sendIpc('smart_offline_polish');
+  });
+  document.getElementById('btnPopAiSingle')?.addEventListener('click', () => {
+    const sel = getSelectedStep();
+    if (!sel) return;
+    const ctxVal = document.getElementById('popAiContext')?.value ?? state.project?.ai_context ?? '';
+    if (state.project) state.project.ai_context = ctxVal;
+    flushAllPendingSaves();
+    hidePopoverSafe('aiPopover');
+    sendIpc('polish_single_step_ai', { step_id: sel.step.id, ai_context: ctxVal });
   });
   document.getElementById('btnPopAiPrimary').addEventListener('click', () => {
     const ctxVal = document.getElementById('popAiContext')?.value ?? state.project?.ai_context ?? '';
@@ -2481,6 +2658,7 @@ function wireEvents() {
     } else {
       sel.step.show_click_indicator = !sel.step.show_click_indicator;
       renderFocusStage(state.project.steps);
+      syncOutlineClickDot(sel.step);
       sendIpc('update_step', {
         id: sel.step.id,
         show_click_indicator: sel.step.show_click_indicator,
@@ -2488,17 +2666,30 @@ function wireEvents() {
     }
   });
 
+  const replaceCurrentStepImage = () => {
+    flushAllPendingSaves();
+    const sel = getSelectedStep();
+    if (!sel) return;
+    sendIpc('replace_step_image', { id: sel.step.id });
+  };
+  document.getElementById('btnReplaceShot')?.addEventListener('click', replaceCurrentStepImage);
+  document.getElementById('emptyShotCard')?.addEventListener('click', replaceCurrentStepImage);
+
   const clearFieldHighlight = () => {
     const sel = getSelectedStep();
     if (!sel) return;
     sel.step.show_field_highlight = false;
-    if (sel.step.ui_info) sel.step.ui_info.element_rect = null;
-    renderFocusStage(state.project.steps);
-    sendIpc('update_step', {
+    const payload = {
       id: sel.step.id,
       show_field_highlight: false,
-      element_rect: null,
-    });
+    };
+    // Preserve real UIA element_rect on TypeText steps so toggling 'Kader aan' restores the exact input box!
+    if (sel.step.kind !== 'TypeText') {
+      if (sel.step.ui_info) sel.step.ui_info.element_rect = null;
+      payload.element_rect = null;
+    }
+    renderFocusStage(state.project.steps);
+    sendIpc('update_step', payload);
   };
   document.getElementById('btnClearBox')?.addEventListener('click', clearFieldHighlight);
   document.getElementById('btnRemoveFieldHighlight')?.addEventListener('click', (ev) => {
@@ -2593,6 +2784,7 @@ function wireEvents() {
         // Move focus / click position ONLY — NEVER reactivate `show_click_indicator` when turned off!
         sel.step.click_pos = [pt.ox, pt.oy];
         applyStageOverlays(sel.step, sel.idx + 1);
+        syncOutlineClickDot(sel.step);
         sendIpc('update_step', {
           id: sel.step.id,
           click_pos: [pt.ox, pt.oy],
@@ -2951,6 +3143,13 @@ function wireEvents() {
     if (state.settingsDraft) state.settingsDraft.ai.custom_instructions = e.target.value;
   });
 
+  document.getElementById('setLanguage')?.addEventListener('change', (e) => {
+    if (!state.settingsDraft) return;
+    state.settingsDraft.language = e.target.value || 'auto';
+    applyBrandingAndTheme();
+    renderAll();
+  });
+
   document.getElementById('setDefCrop').addEventListener('change', (e) => {
     if (state.settingsDraft) state.settingsDraft.default_crop_mode = e.target.value;
   });
@@ -2974,7 +3173,7 @@ function wireEvents() {
   });
 
   document.getElementById('btnOpenReleasesPage').addEventListener('click', () => {
-    const url = state.latestUpdate?.release_url || 'https://github.com/chendo24/Guideslide-releases/releases';
+    const url = state.latestUpdate?.release_url || 'https://github.com/chendo24/Guideslide/releases';
     sendIpc('open_url', { url });
   });
 
@@ -3010,7 +3209,35 @@ function wireEvents() {
     applyBrandingAndTheme();
     sendIpc('update_settings', state.settings);
     closeDialogAnimated(document.getElementById('settingsDialog'));
-    showToast('success', 'Instellingen opgeslagen', 'Je voorkeuren zijn direct toegepast.');
+    showToast(
+      'success',
+      t('settings_saved_title', 'Instellingen opgeslagen'),
+      t('settings_saved_msg', 'Je voorkeuren zijn direct toegepast.')
+    );
+  });
+
+  // Global Clipboard Image Paste (Ctrl+V from Windows Snipping Tool Win+Shift+S / PrintScreen!)
+  document.addEventListener('paste', (e) => {
+    if (state.recording || document.querySelector('dialog[open]')) return;
+    if (state.view !== 'editor' || state.editingOverview) return;
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgItem = items.find((it) => it.kind === 'file' && it.type.startsWith('image/'));
+    if (!imgItem) return;
+    const file = imgItem.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    const sel = getSelectedStep();
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        flushAllPendingSaves();
+        sendIpc('paste_step_image', {
+          id: sel ? sel.step.id : null,
+          image_base64: reader.result,
+        });
+      }
+    };
+    reader.readAsDataURL(file);
   });
 
   // Global Keyboard Shortcuts (Ctrl+Z / Ctrl+Y now work reliably across the entire editor!)
@@ -3045,10 +3272,10 @@ function wireEvents() {
       toggleRail();
     } else if (e.key === 'Escape' && state.railOverlayOpen) {
       closeRailOverlayIfNarrow();
-    } else if (e.altKey && e.key === 'ArrowLeft') {
+    } else if (state.view === 'editor' && e.altKey && e.key === 'ArrowLeft') {
       e.preventDefault();
       stepBy(-1);
-    } else if (e.altKey && e.key === 'ArrowRight') {
+    } else if (state.view === 'editor' && e.altKey && e.key === 'ArrowRight') {
       e.preventDefault();
       stepBy(1);
     }

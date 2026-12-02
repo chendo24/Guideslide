@@ -1,7 +1,7 @@
 use crate::local_llm;
 use crate::local_ocr::{self, ScreenshotAnalysis};
 use crate::model::{truncate_str, AiConfig, BuiltInModelPreset, NormRect, Project, Step, StepKind};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::time::Duration;
 
 pub use crate::local_llm::CANCELLED_ERR;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiPolishedStep {
     pub index: usize,
     #[serde(default)]
@@ -24,7 +24,7 @@ pub struct AiPolishedStep {
     pub check_note: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiPolishResult {
     #[serde(default)]
     pub project_id: String,
@@ -491,7 +491,7 @@ pub fn smart_offline_polish_with_progress(
     Ok(res)
 }
 
-fn build_offline_polish_from_analyses(
+pub fn build_offline_polish_from_analyses(
     project: &Project,
     analyses: &[ScreenshotAnalysis],
 ) -> AiPolishResult {
@@ -721,17 +721,18 @@ pub fn polish_project_with_ai(
     project_dir: &Path,
     cfg: &AiConfig,
 ) -> Result<AiPolishResult, String> {
-    polish_project_with_ai_with_progress(project, project_dir, cfg, |_, _| {})
+    polish_project_with_ai_with_progress(project, project_dir, cfg, "nl", |_, _| {})
 }
 
-/// Fast, resilient, screenshot-aware 100% local Dutch rewriting & visual quality audit.
-/// - Runs Windows OCR + visual checks on every photo (~0.1s/photo)
-/// - Uses prefix KV-cache + Q4_K_M repack_x86 SIMD kernels (4-10x faster on 1.5B & 3B!)
+/// Fast, resilient, screenshot-aware 100% local rewriting & visual quality audit (20 languages).
+/// - Runs local OCR + visual checks on every photo (~0.1s/photo)
+/// - Uses prefix KV-cache + Q4_K_M SIMD / Apple Metal kernels
 /// - NEVER crashes/aborts the whole manual if a single step times out — falls back cleanly per step!
 pub fn polish_project_with_ai_with_progress(
     project: &Project,
     project_dir: &Path,
     cfg: &AiConfig,
+    lang: &str,
     mut on_progress: impl FnMut(f32, String),
 ) -> Result<AiPolishResult, String> {
     if project.steps.is_empty() {
@@ -741,7 +742,6 @@ pub fn polish_project_with_ai_with_progress(
     }
 
     cleanup_legacy_llama_binaries();
-    let model_path = builtin_model_path(cfg.builtin_preset);
     if !is_builtin_ai_installed(cfg.builtin_preset) {
         return Err(
             "Download eerst eenmalig de schrijfhulp via 'Schrijfhulp' rechtsboven.".to_string(),
@@ -749,7 +749,6 @@ pub fn polish_project_with_ai_with_progress(
     }
 
     // Phase 1: Inspect & check every screenshot locally (cancellable per step!)
-    let total_steps = project.steps.len();
     on_progress(0.03, "Foto's bekijken en controleren…".to_string());
     let analyses = local_ocr::analyze_project_screenshots(
         project,
@@ -767,6 +766,78 @@ pub fn polish_project_with_ai_with_progress(
         return Err(CANCELLED_ERR.to_string());
     }
 
+    polish_project_with_precomputed_analyses(project, cfg, lang, &analyses, None, on_progress)
+}
+
+/// Rewrites ONLY one single dia (~4s!) with local OCR + local LLM, keeping all other dia's and cover untouched.
+pub fn polish_single_step_with_ai_with_progress(
+    project: &Project,
+    step_id: &str,
+    project_dir: &Path,
+    cfg: &AiConfig,
+    lang: &str,
+    mut on_progress: impl FnMut(f32, String),
+) -> Result<AiPolishResult, String> {
+    let Some(target_idx) = project.steps.iter().position(|s| s.id == step_id) else {
+        return Err("De geselecteerde dia werd niet gevonden.".to_string());
+    };
+
+    cleanup_legacy_llama_binaries();
+    if !is_builtin_ai_installed(cfg.builtin_preset) {
+        return Err(
+            "Download eerst eenmalig de schrijfhulp via 'Schrijfhulp' rechtsboven.".to_string(),
+        );
+    }
+
+    on_progress(0.08, "Foto van deze dia bekijken…".to_string());
+    let mut analyses = vec![ScreenshotAnalysis::default(); project.steps.len()];
+    analyses[target_idx] = local_ocr::analyze_single_step_screenshot(project, target_idx, project_dir);
+    if target_idx + 1 < project.steps.len() {
+        analyses[target_idx + 1] =
+            local_ocr::analyze_single_step_screenshot(project, target_idx + 1, project_dir);
+    }
+    if local_llm::is_cancelled() {
+        return Err(CANCELLED_ERR.to_string());
+    }
+
+    polish_project_with_precomputed_analyses(
+        project,
+        cfg,
+        lang,
+        &analyses,
+        Some(target_idx),
+        on_progress,
+    )
+}
+
+/// Core shared AI rewrite pipeline accepting precomputed OCR analyses (used by both Windows WinRT OCR
+/// and macOS Apple Vision OCR). When `single_step_idx` is `Some(i)`, rewrites ONLY dia `i`!
+pub fn polish_project_with_precomputed_analyses(
+    project: &Project,
+    cfg: &AiConfig,
+    lang: &str,
+    analyses_in: &[ScreenshotAnalysis],
+    single_step_idx: Option<usize>,
+    mut on_progress: impl FnMut(f32, String),
+) -> Result<AiPolishResult, String> {
+    if project.steps.is_empty() {
+        return Err(
+            "Voeg eerst minstens één dia toe voordat je de teksten laat verbeteren.".to_string(),
+        );
+    }
+    let model_path = builtin_model_path(cfg.builtin_preset);
+    if !is_builtin_ai_installed(cfg.builtin_preset) {
+        return Err(
+            "Download eerst eenmalig de schrijfhulp via 'Schrijfhulp' rechtsboven.".to_string(),
+        );
+    }
+
+    let mut analyses = analyses_in.to_vec();
+    if analyses.len() < project.steps.len() {
+        analyses.resize_with(project.steps.len(), ScreenshotAnalysis::default);
+    }
+
+    let total_steps = project.steps.len();
     on_progress(0.16, "Lokale schrijfhulp voorbereiden…".to_string());
     local_llm::ensure_model_loaded(cfg.builtin_preset, &model_path)?;
     if local_llm::is_cancelled() {
@@ -781,9 +852,17 @@ pub fn polish_project_with_ai_with_progress(
         .map(|(i, s)| resolve_effective_label(s, &analyses[i]))
         .collect();
 
-    let step_sys = build_step_system_prompt(project, cfg);
+    let step_sys = build_step_system_prompt(project, cfg, lang);
+    let step_prefix = if lang == "nl" { "Titel:" } else { "Title:" };
 
-    let mut polished_steps: Vec<AiPolishedStep> = Vec::with_capacity(total_steps);
+    let target_indices: Vec<usize> = match single_step_idx {
+        Some(i) if i < total_steps => vec![i],
+        Some(_) => return Err("De geselecteerde dia werd niet gevonden.".to_string()),
+        None => (0..total_steps).collect(),
+    };
+    let is_single = single_step_idx.is_some();
+
+    let mut polished_steps: Vec<AiPolishedStep> = Vec::with_capacity(target_indices.len());
     let step_timeout = match cfg.builtin_preset {
         BuiltInModelPreset::Qwen3B => Duration::from_secs(120),
         BuiltInModelPreset::Qwen15B => Duration::from_secs(60),
@@ -794,21 +873,33 @@ pub fn polish_project_with_ai_with_progress(
     let mut consecutive_timeouts = 0usize;
     let mut llm_rewritten_steps = 0usize;
 
-    for (i, step) in project.steps.iter().enumerate() {
+    for (pos, &i) in target_indices.iter().enumerate() {
+        let step = &project.steps[i];
         if local_llm::is_cancelled() {
             return Err(CANCELLED_ERR.to_string());
         }
 
-        let frac_start = 0.20 + 0.66 * (i as f32 / total_steps as f32);
-        let frac_span = 0.66 / total_steps as f32;
-        let label_msg = format!("Tekst van dia {} van {} herschrijven…", i + 1, total_steps);
+        let frac_start = if is_single {
+            0.22
+        } else {
+            0.20 + 0.66 * (pos as f32 / target_indices.len().max(1) as f32)
+        };
+        let frac_span = if is_single {
+            0.74
+        } else {
+            0.66 / target_indices.len().max(1) as f32
+        };
+        let label_msg = if is_single {
+            format!("Tekst van dia {} herschrijven…", i + 1)
+        } else {
+            format!("Tekst van dia {} van {} herschrijven…", i + 1, total_steps)
+        };
         on_progress(frac_start, label_msg.clone());
 
         let an = &analyses[i];
         let (eff_label, _from_photo) = &resolved_labels[i];
         let fallback = &baseline.steps[i];
 
-        // If 2 consecutive steps already timed out on a very slow PC, finish the rest cleanly with baseline
         if consecutive_timeouts >= 2 {
             timed_out_steps += 1;
             polished_steps.push(fallback.clone());
@@ -826,8 +917,14 @@ pub fn polish_project_with_ai_with_progress(
                         .and_then(|ns| resolve_step_screen_name(ns, na))
                 })
             })
-            .filter(|nh| cur_screen.as_deref().map_or(true, |cur| !cur.eq_ignore_ascii_case(nh)));
-        let prev_title = polished_steps.last().map(|ps| ps.title.as_str());
+            .filter(|nh| cur_screen.as_deref().is_none_or(|cur| !cur.eq_ignore_ascii_case(nh)));
+        let prev_title = if is_single {
+            i.checked_sub(1)
+                .and_then(|pi| project.steps.get(pi))
+                .map(|s| s.title.as_str())
+        } else {
+            polished_steps.last().map(|ps| ps.title.as_str())
+        };
         let typed_shown = format_typed_for_prompt(step);
 
         let user_prompt = build_step_user_prompt(
@@ -846,18 +943,20 @@ pub fn polish_project_with_ai_with_progress(
             &model_path,
             &step_sys,
             &user_prompt,
-            "Titel:",
+            step_prefix,
             150,
             step_timeout,
             has_complete_step_lines,
             |sub| {
-                on_progress((frac_start + sub * frac_span).min(0.86), label_msg.clone());
+                on_progress(
+                    (frac_start + sub * frac_span).min(if is_single { 0.98 } else { 0.86 }),
+                    label_msg.clone(),
+                );
             },
         ) {
             Ok(out) => out,
             Err(e) if e == CANCELLED_ERR => return Err(e),
             Err(_) => {
-                // Resilient per-step fallback: NEVER throw away the rest of the manual!
                 timed_out_steps += 1;
                 consecutive_timeouts += 1;
                 polished_steps.push(fallback.clone());
@@ -865,7 +964,6 @@ pub fn polish_project_with_ai_with_progress(
             }
         };
 
-        // If decode timed out before finishing cleanly, fall back rather than saving half a word!
         if outcome.timed_out && !has_complete_step_lines(&outcome.text) {
             timed_out_steps += 1;
             consecutive_timeouts += 1;
@@ -876,14 +974,18 @@ pub fn polish_project_with_ai_with_progress(
 
         let (ai_title, ai_desc, ai_tip) = parse_step_lines(&outcome.text);
 
+        let min_title_chars = if matches!(lang, "zh" | "ja" | "ko") { 2 } else { 4 };
+        let min_desc_chars = if matches!(lang, "zh" | "ja" | "ko") { 8 } else { 16 };
+        let min_tip_chars = if matches!(lang, "zh" | "ja" | "ko") { 6 } else { 12 };
+
         let accepted_title = ai_title.filter(|t| {
-            is_valid_dutch_output(t, 4)
+            is_valid_output_for_lang(t, min_title_chars, lang)
                 && t.chars().count() <= 68
                 && !is_mostly_uppercase(t)
                 && !t.eq_ignore_ascii_case(project.title.trim())
                 && cur_screen
                     .as_deref()
-                    .map_or(true, |scr| !t.eq_ignore_ascii_case(scr.trim()))
+                    .is_none_or(|scr| !t.eq_ignore_ascii_case(scr.trim()))
         });
         let action_hint = if step.kind == StepKind::Shortcut && !step.mask_typed_text {
             step.clipboard_text
@@ -895,13 +997,14 @@ pub fn polish_project_with_ai_with_progress(
             typed_shown.as_deref()
         };
         let accepted_desc = ai_desc.filter(|d| {
-            is_valid_dutch_output(d, 18)
-                && description_matches_action_or_context(
-                    d,
-                    eff_label,
-                    action_hint,
-                    &an.context_snippets,
-                )
+            is_valid_output_for_lang(d, min_desc_chars, lang)
+                && (lang != "nl"
+                    || description_matches_action_or_context(
+                        d,
+                        eff_label,
+                        action_hint,
+                        &an.context_snippets,
+                    ))
         });
         if accepted_title.is_some() || accepted_desc.is_some() {
             llm_rewritten_steps += 1;
@@ -913,6 +1016,7 @@ pub fn polish_project_with_ai_with_progress(
             && !final_desc.ends_with('.')
             && !final_desc.ends_with('!')
             && !final_desc.ends_with('?')
+            && !final_desc.ends_with('。')
         {
             final_desc.push('.');
         }
@@ -923,7 +1027,7 @@ pub fn polish_project_with_ai_with_progress(
             .filter(|t| !is_empty_tip_sentinel(t))
             .filter(|t| {
                 let low = t.to_lowercase();
-                is_valid_dutch_output(t, 14)
+                is_valid_output_for_lang(t, min_tip_chars, lang)
                     && t.chars().count() <= 170
                     && !t.eq_ignore_ascii_case(&final_desc)
                     && !low.contains("neem contact")
@@ -935,13 +1039,13 @@ pub fn polish_project_with_ai_with_progress(
         let final_tip = if let Some(t) = accepted_tip {
             t
         } else if !step.tip.trim().is_empty() {
-            // Preserve the author's existing tip if the model omitted or invalidated it
             step.tip.trim().to_string()
         } else if explicit_no_tip {
-            // Respect the AI's judgment: only include a tip when it genuinely adds value
             String::new()
-        } else {
+        } else if lang == "nl" {
             smart_contextual_tip(step, eff_label)
+        } else {
+            String::new()
         };
 
         polished_steps.push(AiPolishedStep {
@@ -959,7 +1063,37 @@ pub fn polish_project_with_ai_with_progress(
         return Err(CANCELLED_ERR.to_string());
     }
 
-    // Phase 3: Cover summary (uses user's context & global instructions too!)
+    if is_single {
+        on_progress(1.0, "Dia bijgewerkt met Schrijfhulp!".to_string());
+        return Ok(AiPolishResult {
+            project_id: project.id.clone(),
+            title: None,
+            subtitle: None,
+            introduction: None,
+            steps: polished_steps,
+            photos_checked: usize::from(
+                single_step_idx
+                    .and_then(|idx| analyses.get(idx))
+                    .is_some_and(|a| a.photo_checked),
+            ),
+            labels_from_photos: usize::from(
+                single_step_idx
+                    .and_then(|idx| resolved_labels.get(idx))
+                    .is_some_and(|(_, from_ocr)| *from_ocr),
+            ),
+            warnings_found: usize::from(
+                single_step_idx
+                    .and_then(|idx| analyses.get(idx))
+                    .is_some_and(|a| a.should_flag || !a.check_warning.is_empty()),
+            ),
+            timed_out_steps,
+            used_llm: true,
+            llm_rewritten_steps,
+            tone_label: cfg.tone.clone(),
+        });
+    }
+
+    // Phase 3: Cover summary (uses user's context, active language & global instructions!)
     let cover_label = "Voorblad en inleiding schrijven…".to_string();
     on_progress(0.88, cover_label.clone());
 
@@ -980,25 +1114,46 @@ pub fn polish_project_with_ai_with_progress(
     let global_instr = cfg.custom_instructions.trim();
     if !global_instr.is_empty() {
         cover_guidance.push_str(&format!(
-            " Volg deze schrijfinstructie: {}.",
+            " Follow this writing instruction: {}.",
             truncate_str(global_instr, 220)
         ));
     }
 
-    let (cover_sys, cover_prefix) = if keep_existing_title {
-        (
-            format!(
-                "Nederlandse handleidingschrijver ({tone_nl}). Vat de gegeven stappen concreet samen zonder details te verzinnen.{cover_guidance} Geen HTML.\nOndertitel: max 7 woorden\nInleiding: 1 of 2 heldere zinnen die beginnen met 'In deze handleiding'."
-            ),
-            "Ondertitel:",
-        )
+    let (cover_sys, cover_prefix) = if lang == "nl" {
+        if keep_existing_title {
+            (
+                format!(
+                    "Nederlandse handleidingschrijver ({tone_nl}). Vat de gegeven stappen concreet samen zonder details te verzinnen.{cover_guidance} Geen HTML.\nOndertitel: max 7 woorden\nInleiding: 1 of 2 heldere zinnen die beginnen met 'In deze handleiding'."
+                ),
+                "Ondertitel:",
+            )
+        } else {
+            (
+                format!(
+                    "Nederlandse handleidingschrijver ({tone_nl}). Vat de gegeven stappen concreet samen zonder details te verzinnen.{cover_guidance} Geen HTML.\nTitel: korte concrete titel\nOndertitel: max 7 woorden\nInleiding: 1 of 2 heldere zinnen die beginnen met 'In deze handleiding'."
+                ),
+                "Titel:",
+            )
+        }
     } else {
-        (
-            format!(
-                "Nederlandse handleidingschrijver ({tone_nl}). Vat de gegeven stappen concreet samen zonder details te verzinnen.{cover_guidance} Geen HTML.\nTitel: korte concrete titel\nOndertitel: max 7 woorden\nInleiding: 1 of 2 heldere zinnen die beginnen met 'In deze handleiding'."
-            ),
-            "Titel:",
-        )
+        let meta = crate::i18n::language_meta(lang);
+        if keep_existing_title {
+            (
+                format!(
+                    "Technical guide writer writing strictly in {} ({}). Summarize the steps concretely without inventing details.{cover_guidance} No HTML.\nSubtitle: max 7 words in {}\nIntroduction: 1 or 2 clear sentences in {}.",
+                    meta.english_name, meta.native_name, meta.english_name, meta.english_name
+                ),
+                "Subtitle:",
+            )
+        } else {
+            (
+                format!(
+                    "Technical guide writer writing strictly in {} ({}). Summarize the steps concretely without inventing details.{cover_guidance} No HTML.\nTitle: short concrete title in {}\nSubtitle: max 7 words in {}\nIntroduction: 1 or 2 clear sentences in {}.",
+                    meta.english_name, meta.native_name, meta.english_name, meta.english_name, meta.english_name
+                ),
+                "Title:",
+            )
+        }
     };
     let mut cover_user = format!(
         "Onderwerp: '{}'. Stappen: {}",
@@ -1037,22 +1192,24 @@ pub fn polish_project_with_ai_with_progress(
         }
     };
 
+    let min_sub_len = if matches!(lang, "zh" | "ja" | "ko") { 3 } else { 6 };
+    let min_intro_len = if matches!(lang, "zh" | "ja" | "ko") { 10 } else { 20 };
     let final_title = if keep_existing_title {
         None
     } else {
         cov_title
-            .filter(|t| is_valid_dutch_output(t, 4) && t.chars().count() <= 72)
+            .filter(|t| is_valid_output_for_lang(t, 3, lang) && t.chars().count() <= 72)
             .or(baseline.title)
     };
     let final_sub = cov_sub
         .filter(|s| {
-            is_valid_dutch_output(s, 6)
+            is_valid_output_for_lang(s, min_sub_len, lang)
                 && s.chars().count() <= 92
                 && !s.eq_ignore_ascii_case(project.title.trim())
         })
         .or(baseline.subtitle);
     let final_intro = cov_intro
-        .filter(|s| is_valid_dutch_output(s, 20))
+        .filter(|s| is_valid_output_for_lang(s, min_intro_len, lang))
         .map(ensure_sentence_end)
         .or(baseline.introduction);
 
@@ -1075,17 +1232,37 @@ pub fn polish_project_with_ai_with_progress(
 }
 
 /// Builds the KV-cached system prompt for all steps in a manual, injecting the manual's goal,
-/// user-provided steering context (`project.ai_context`), and global writing instructions.
-fn build_step_system_prompt(project: &Project, cfg: &AiConfig) -> String {
-    let tone_nl = tone_instruction(&cfg.tone);
-    let mut sys = format!(
-        "Je bent een Nederlandse handleidingschrijver ({tone_nl}). \
+/// active UI language, user-provided steering context (`project.ai_context`), and global writing instructions.
+fn build_step_system_prompt(project: &Project, cfg: &AiConfig, lang: &str) -> String {
+    let mut sys = if lang == "nl" {
+        let tone_nl = tone_instruction(&cfg.tone);
+        format!(
+            "Je bent een Nederlandse handleidingschrijver ({tone_nl}). \
 Schrijf concreet, natuurlijk Nederlands in de gebiedende wijs (nooit 'Je zult', 'De gebruiker' of vage zinnen zoals 'om de actie te volgen'). \
 Gebruik de context van de handleiding en de zichtbare schermtekst om duidelijk uit te leggen wat iemand doet en waarom, maar verzin niets wat niet op het scherm staat. Herhaal nooit het woord 'schermnaam' of losse veldlabels met dubbele punten. Geen HTML. \
 Geef exact drie regels: eerst 'Titel:' met een korte concrete actietitel van 3 tot 6 woorden zonder punt (niet de schermnaam), \
 daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop-, link- of veldnaam, \
 en als derde regel 'Tip:' — schrijf bij gewone klikstappen meestal letterlijk 'Tip: geen'; geef alleen een korte praktische tip bij een echt aandachtspunt, waarschuwing of bestaande auteurstip (herhaal nooit de uitleg en verzin geen extra e-mails of personen)."
-    );
+        )
+    } else {
+        let meta = crate::i18n::language_meta(lang);
+        let style_en = if cfg.tone.to_lowercase().contains("zakelijk") {
+            "formal and polite"
+        } else if cfg.tone.to_lowercase().contains("kort") {
+            "ultra-concise and direct"
+        } else {
+            "clear, friendly, imperative"
+        };
+        format!(
+            "You are a technical guide writer writing strictly in {} ({}) with a {style_en} tone. \
+Use the guide context and visible screen text to explain clearly what the user does and why, without inventing UI elements not shown on screen. No HTML. \
+Return exactly three lines using these exact key labels: \
+first 'Title:' with a short concrete action title (3 to 6 words, no trailing period), \
+second 'Description:' with 1 or 2 clear sentences in {} mentioning the exact button, link, or field label, \
+and third 'Tip:' — write literally 'Tip: none' for routine clicks; only include a brief practical tip for an important caveat, warning, or existing author tip (never repeat the description).",
+            meta.english_name, meta.native_name, meta.english_name
+        )
+    };
 
     let title = project.title.trim();
     if !title.is_empty()
@@ -1343,7 +1520,7 @@ fn description_matches_action(desc: &str, eff_label: &str, typed: Option<&str>) 
     }
 }
 
-fn is_valid_dutch_output(s: &str, min_len: usize) -> bool {
+fn is_valid_output_for_lang(s: &str, min_len: usize, lang: &str) -> bool {
     let t = s.trim();
     if t.chars().count() < min_len {
         return false;
@@ -1375,10 +1552,18 @@ fn is_valid_dutch_output(s: &str, min_len: usize) -> bool {
     {
         return false;
     }
-    if t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+    // Reject stray Chinese characters in non-CJK languages (Qwen2.5 fallback hallucination guard)
+    if !matches!(lang, "zh" | "ja" | "ko")
+        && t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+fn is_valid_dutch_output(s: &str, min_len: usize) -> bool {
+    is_valid_output_for_lang(s, min_len, "nl")
 }
 
 /// Strips accidental HTML tags, Markdown markers, and surrounding quotes (UTF-8 char-safe!).
@@ -1732,10 +1917,15 @@ mod tests {
             custom_instructions: "Gebruik geen Engelse vaktermen.".to_string(),
         };
 
-        let sys = build_step_system_prompt(&proj, &cfg);
+        let sys = build_step_system_prompt(&proj, &cfg, "nl");
         assert!(sys.contains("Nieuws lezen op Reddit"));
         assert!(sys.contains("Voor collega's: leg uit hoe je een nieuwsartikel opent en leest."));
         assert!(sys.contains("Gebruik geen Engelse vaktermen."));
+
+        let sys_en = build_step_system_prompt(&proj, &cfg, "en");
+        assert!(sys_en.contains("English"));
+        assert!(is_valid_output_for_lang("点击保存按钮", 2, "zh"));
+        assert!(!is_valid_output_for_lang("Klik op 点击", 4, "nl"));
 
         let mut step = Step::new_manual("Stap", "");
         step.kind = StepKind::LeftClick;
@@ -1830,7 +2020,7 @@ mod tests {
 
             let t0 = Instant::now();
             let mut last_pct = 0.0f32;
-            let res = polish_project_with_ai_with_progress(&proj, &tmp, &cfg, |frac, text| {
+            let res = polish_project_with_ai_with_progress(&proj, &tmp, &cfg, "nl", |frac, text| {
                 if frac > last_pct + 0.12 || frac >= 1.0 {
                     println!(
                         "[PROGRESS {:3.0}% @ {:4.1}s] {}",
@@ -1887,7 +2077,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(600));
             cancel_active_ai_task();
         });
-        let cancel_res = polish_project_with_ai_with_progress(&proj2, &tmp, &cfg2, |_, _| {});
+        let cancel_res = polish_project_with_ai_with_progress(&proj2, &tmp, &cfg2, "nl", |_, _| {});
         cancel_handle.join().unwrap();
         let cancel_elapsed = t_cancel_start.elapsed().as_secs_f32();
         println!(

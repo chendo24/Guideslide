@@ -666,6 +666,9 @@ pub struct AppSettings {
     pub video_pace: VideoPace,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    /// UI & AI language preference: `"auto"` (detect Windows OS language) or one of the 20 ISO codes.
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 fn default_capture_shortcuts() -> bool {
@@ -674,6 +677,10 @@ fn default_capture_shortcuts() -> bool {
 
 fn default_auto_check_updates() -> bool {
     true
+}
+
+fn default_language() -> String {
+    "auto".to_string()
 }
 
 impl Default for AppSettings {
@@ -696,6 +703,7 @@ impl Default for AppSettings {
             mp4_quality: Mp4Quality::FullHd1080p,
             video_pace: VideoPace::Normal,
             auto_check_updates: true,
+            language: default_language(),
         }
     }
 }
@@ -793,19 +801,19 @@ impl Project {
         }
     }
 
-    /// Resolve screenshot path against a project base directory
+    /// Resolve screenshot path against a project base directory (cross-platform `/` & `\` safe).
     pub fn resolve_screenshot_path(project_dir: &Path, step: &Step) -> Option<PathBuf> {
-        let rel = step.screenshot_file.as_ref()?;
-        let p = PathBuf::from(rel);
-        if p.is_absolute() && p.exists() {
-            Some(p)
+        let rel = step.screenshot_file.as_ref()?.trim();
+        if rel.is_empty() {
+            return None;
+        }
+        let normalized = rel.replace('\\', "/");
+        let p = PathBuf::from(&normalized);
+        if p.is_absolute() {
+            p.exists().then_some(p)
         } else {
-            let joined = project_dir.join(rel);
-            if joined.exists() {
-                Some(joined)
-            } else {
-                Some(p)
-            }
+            let joined = project_dir.join(&normalized);
+            joined.exists().then_some(joined)
         }
     }
 

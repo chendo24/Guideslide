@@ -5,7 +5,7 @@
 ; - Gives the user an explicit, crystal-clear Dutch choice to KEEP or DELETE their saved manuals
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.13"
+  #define MyAppVersion "0.6.0"
 #endif
 
 #ifndef AppExePath
@@ -14,7 +14,7 @@
 
 #define MyAppName "GuideSlide"
 #define MyAppPublisher "GuideSlide"
-#define MyAppURL "https://github.com/chendo24/Guideslide-releases"
+#define MyAppURL "https://github.com/chendo24/Guideslide"
 #define MyAppExeName "Guideslide.exe"
 
 [Setup]

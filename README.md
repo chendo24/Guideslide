@@ -6,59 +6,106 @@
   </picture>
 </p>
 
-# GuideSlide (v0.5.8)
+# GuideSlide (v0.6.0)
 
-**Eenvoudige, 100% lokale Windows-app om snel duidelijke handleidingen te maken.**
+**Open-source, 100% lokale desktop-app (Windows x64 & macOS Apple Silicon M-series) om razendsnel duidelijke stap-voor-stap handleidingen te maken.**
 
-Klik op **Nieuwe opname**, voer je gewone stappen uit in elk Windows-programma en exporteer direct naar **Word (.docx)**, **PDF**, **bewerkbare PowerPoint (.pptx)**, **Video (.mp4)** of een losse **Webpagina (.html)**. Alles blijft op jouw eigen computer — zonder account, zonder cloud en zonder losse `.dll`-bestanden.
+Klik op **Nieuwe opname**, doorloop rustig je stappen en exporteer direct naar **Word (`.docx`)**, **PDF (`.pdf`)**, **bewerkbare PowerPoint (`.pptx`)**, **Video (`.mp4`)**, een losse **Webpagina (`.html`)** of een deelbaar **GuideSlide-bestand (`.guideslide`)** dat collega's op zowel **Windows als macOS** direct kunnen openen en verder bewerken. Alles draait 100% lokaal — zonder account, zonder cloud en zonder abonnement.
+
+---
+
+## Downloads (Windows & macOS Apple Silicon)
+
+Download de nieuwste release direct vanaf [GitHub Releases](https://github.com/chendo24/Guideslide/releases/latest):
+
+| Platform | Bestand | Omschrijving |
+|---|---|---|
+| **Windows 10/11 (x64)** | `GuideSlide-Setup-0.6.0.exe` | Aanbevolen installatieprogramma (geen admin nodig, `.guideslide`/`.gsconfig` dubbelklik, schone de-installatie & automatische OTA-updates). |
+| **Windows 10/11 (x64) Portable** | `Guideslide.exe` | Losse single-file executable — geen installatie en geen losse `.dll`-bestanden. |
+| **macOS 14+ Apple Silicon (M1/M2/M3/M4)** | `GuideSlide-0.6.0-macOS-arm64.dmg` | Native SwiftUI + Rust app met Metal GPU AI, ScreenCaptureKit, Apple Vision OCR en hardware H.264-video. |
+
+> **Let op bij eerste keer openen op macOS (ongetekende open-source build):** open de `.dmg`, sleep **GuideSlide** naar **Programma's**, klik eenmalig met **Rechtsklik → Open** (of sta de app toe onder *Systeeminstellingen → Privacy en beveiliging*).
 
 ---
 
 ## Belangrijkste functies
 
-- **Document-eerst werkruimte (Licht & Donker)**: Geïnspireerd op Craft — werk direct op de rustige witte pagina zelf met inline bewerkbare titels, uitleg en tips, een inklapbare warme zijbalk, schakelen tussen **Stap**- en **Document**-weergave, en een uitschuifbaar **Opties**-paneel zonder drukke formulierkolommen.
-- **Compacte opnamebalk bovenaan het scherm (onzichtbaar op screenshots)**: Blijft tijdens het opnemen altijd zichtbaar voor jouw ogen bovenaan je scherm met live stapteller, pauze en stop, terwijl Windows de balk automatisch uit alle screenshots weglaat zodat de tabbladen en adresbalk erachter altijd volledig zichtbaar blijven.
-- **Ingebouwde Bibliotheek**: Al je handleidingen worden automatisch bewaard in `Documenten\Guideslide-Projecten\`.
-- **Ingebouwde Schrijfhulp met foto-lezer & foto-controle (100% op je eigen computer)**:
-  - Bekijkt en controleert automatisch elke schermafbeelding via lokale Windows-tekstherkenning (~0,1 s per foto, 0 MB extra download): leest echte knop- en veldnamen direct van de foto en controleert op dubbele schermen, lege kliks, ontbrekende invoer en onvervaagde privacygevoelige gegevens (zoals IBAN of e-mailadressen).
-  - Kies met één klik voor **Snel & licht (~400 MB)**, **Aanbevolen · Mooi Nederlands (~1 GB)** of **Extra slim & grondig (~1,9 GB)** — draait volledig binnen GuideSlide zelf (geen losse servers, geen account, geen Windows-beveiligingsmeldingen).
-  - **Foto's controleren & snel netjes maken** werkt direct zonder iets te downloaden.
-- **Huisstijl & Sjabloon Importeren**:
-  - Importeer direct vanuit een **Word-sjabloon (`.dotx`, `.dotm`, `.docx`, `.docm`)**, **PowerPoint-sjabloon (`.potx`, `.potm`, `.pptx`, `.pptm`)**, **Office-thema (`.thmx`)**, **PDF** of **logo (`.png`, `.jpg`)**.
-  - Haalt automatisch je **accentkleur, lettertype en bedrijfslogo** op, en laat je een actieve huisstijl met één klik weer verwijderen vanuit **Exporteren** of **Instellingen**.
-  - Bij een **Word-sjabloon (`.dotx` / `.dotm` / `.docx`)** zet Guideslide het pakket netjes om naar een 100% ECMA-376 geldig `.docx`-bestand (zonder macro-conflicten) met behoud van jouw koptekst, voettekst, marges en briefpapier.
-  - Bij een **PowerPoint-sjabloon (`.potx` / `.potm` / `.pptx`)** neemt Guideslide het thema (`theme1.xml`), de huisstijlkleuren, het lettertype en het logo automatisch mee in je `.pptx`-presentatie.
-- **5 Lokale Exports met Kwaliteitskeuze (geen Office of FFmpeg nodig)**:
-  1. **Word Document (`.docx`)** — Bewerkbaar Word-document (standaard of direct in jouw eigen `.docx` sjabloon).
-  2. **PDF (`.pdf`)** — Strakke A4-handleiding met voorblad, geïmporteerd bedrijfslogo, tip-blokken en paginanummers.
-  3. **PowerPoint (`.pptx`)** — ECMA-376 spec-compliant 16:9 presentatie met bewerkbare vormen voor klik-cirkels, knop-kaders en tekstvakken.
-  4. **MP4 Video (`.mp4`)** — Native Windows Media Foundation H.264 walkthrough met keuze uit **720p HD**, **1080p Full HD (10 Mbps)**, **1080p Ultra 60fps (16 Mbps)** en **1440p 2K Haarscherp (20 Mbps)**.
-  5. **Web Handleiding (`.html`)** — Zelfstandig deelbaar bestand met Slide-weergave, Alle-stappen overzicht, licht/donker thema en Print-modus.
+- **100% Cross-Platform Uitwisselbaarheid (Windows ↔ macOS)**:
+  - **`.guideslide`**: Deel een volledige, bewerkbare handleiding (alle dia's, screenshots, blur-vlakken, klikpunten, kaders en tips) tussen Windows en macOS — dubbelklik of sleep in het venster om direct verder te werken.
+  - **`.gsconfig`**: Deel sjablonen, huisstijlkleuren, bedrijfslogo's en Word/PowerPoint-templates in één bestand tussen collega's op Windows en Mac.
+- **Automatische Systeemtaal & 20 Talen**: Detecteert automatisch de taal van Windows of macOS (`Nederlands`, `English`, `Deutsch`, `Français`, `Español`, `Português`, `Italiano`, `Polski`, `Türkçe`, `Русский`, `Українська`, `العربية` met RTL, `हिन्दी`, `简体中文`, `日本語`, `한국어`, `Bahasa Indonesia`, `Tiếng Việt`, `Svenska`, `Dansk`) en stuurt zowel de interface als de lokale schrijfhulp aan.
+- **Lokale Schrijfhulp (100% offline, geen cloud)**:
+  - Ingebouwde **Qwen 2.5** taalmodellen (0.5B / 1.5B / 3B) in pure Rust (`candle`): **AVX2/SIMD** op Windows en **Apple Silicon Metal GPU** op macOS.
+  - Automatische foto-herkenning en privacy-controle (IBAN / e-mail) via **Windows OCR** (Windows) en **Apple Vision Neural Engine** (macOS).
+  - Herschrijf de hele handleiding, **alleen de huidige dia (~2–4 sec)**, of voer direct een foto-controle uit.
+- **6 Lokale Exports (geen Office of FFmpeg nodig)**:
+  1. **Word (`.docx`)** — Met eigen huisstijl-sjabloon (`.dotx`/`.docx`) of strakke standaardopmaak.
+  2. **PDF (`.pdf`)** — Print- en mailklaar A4-document met voorblad, logo, tip-blokken en paginanummers.
+  3. **PowerPoint (`.pptx`)** — 16:9 presentatie met bewerkbare klik-cirkels, knop-kaders (`Kader`) en tekstvakken.
+  4. **Video (`.mp4`)** — Hardware-versnelde H.264 walkthrough (**Media Foundation** op Windows, **AVFoundation / Apple Media Engine** op macOS) in 720p, 1080p of 1440p.
+  5. **Webpagina (`.html`)** — Zelfstandig bestand met Slide- & Lijstweergave, donkere modus en printstijl.
+  6. **GuideSlide (`.guideslide`)** — Bewerkbaar bronpakket voor samenwerking tussen Windows en macOS.
+- **Slimme Editor**: Dia- & Document-weergave, Smart Zoom, Focus/Klikpunt/Kader/Privacy-vervaging, foto vervangen of direct plakken vanaf klembord (`Ctrl+V` / `Cmd+Shift+V`), en slepen-en-neerzetten van bestanden.
+- **Open-Source OTA-Updates**: Automatische SHA-256 geverifieerde updates rechtstreeks vanaf GitHub Releases op `chendo24/Guideslide`.
 
 ---
 
-## Direct gebruiken (Windows x64 Release)
+## Architectuur (Rust + Swift)
 
-- **Aanbevolen — Installatieprogramma (`GuideSlide-Setup-0.5.8.exe`)**: Installeert GuideSlide netjes in één map (standaard `%LOCALAPPDATA%\Programs\GuideSlide`, zonder beheerdersrechten), maakt snelkoppelingen aan en voegt GuideSlide toe aan **Windows Instellingen → Apps**. Bij het verwijderen ruimt GuideSlide automatisch alle overige bestanden op (instellingen, WebView2-cache, huisstijl-sjablonen en gedownloade AI-modellen) en geeft je de duidelijke keuze om je opgeslagen handleidingen in `Documenten\Guideslide-Projecten\` te **bewaren** of **ook te verwijderen**.
-- **Portable (`Guideslide.exe`)**: Wil je niets installeren? Download dan de losse `Guideslide.exe` en dubbelklik om direct te starten — geen `.zip` en geen losse `.dll`-bestanden nodig.
-
-> Vereist Windows 10/11 (x64) met Microsoft Edge WebView2 Runtime (standaard aanwezig op Windows 11 en up-to-date Windows 10). Het optionele lokale AI-model (~398 MB) download je desgewenst met één klik vanuit de app zelf.
+```
+Guideslide/
+├── src/                    # Gedeelde Rust core-library (`guideslide_core`) + Windows binary
+│   ├── lib.rs / ffi.rs     # C-ABI bridge (`libguideslide_core.a`) voor macOS SwiftUI
+│   ├── render.rs           # Parallelle pixel-renderer, Smart Zoom, blur, cirkels & kaders
+│   ├── export/             # DOCX, PDF, PPTX, HTML & cross-platform MP4 frame-generator
+│   ├── manual_bundle.rs    # Cross-platform `.guideslide` formaat (Windows <-> macOS)
+│   ├── settings_bundle.rs  # Cross-platform `.gsconfig` sjabloonpakket
+│   ├── local_llm.rs / ai.rs# Lokale Qwen 2.5 engine (SIMD CPU op Windows, Metal GPU op macOS)
+│   ├── i18n.rs             # Automatische OS-taaldetectie + gedeelde 20-talen woordenlijst
+│   ├── updater.rs          # Open-source SHA-256 geverifieerde OTA-updater
+│   ├── capture/            # Windows UI Automation, hooks & DPI-aware screen capture
+│   └── ui/                 # Windows WebView2 + Craft-geïnspireerde Studio UI
+├── macos/                  # Native macOS 14+ Apple Silicon SwiftUI-app (SwiftPM)
+│   ├── Package.swift       # Linkt direct met `libguideslide_core.a` + Apple frameworks
+│   ├── Sources/CGuideSlide/# C-header & modulemap voor Rust FFI
+│   ├── Sources/GuideSlideApp/ # SwiftUI Studio, ScreenCaptureKit, Vision OCR, AVAssetWriter
+│   └── scripts/package_dmg.sh # Bouwt & verpakt `GuideSlide-<ver>-macOS-arm64.dmg`
+└── installer/              # Windows Inno Setup 6 installer (`GuideSlide.iss`)
+```
 
 ---
 
 ## Zelf bouwen vanuit broncode
 
-Vereist Rust (`stable-x86_64-pc-windows-gnullvm` + LLVM-MinGW, of MSVC toolchain).
+### Windows (x64)
 
 ```powershell
-# Start de geoptimaliseerde Windows-app
-.\start-guideslide.ps1
-
-# Of rechtstreeks bouwen (build.rs kopieert WebView2Loader.dll automatisch mee)
-cargo build --release
-# Output: target\release\guideslide.exe + target\release\WebView2Loader.dll
-
-# Alle unit tests + end-to-end export self-test (PDF, DOCX, PPTX, MP4 1080p, HTML)
+# Unit tests uitvoeren
 cargo test
+
+# Geoptimaliseerde Windows-app bouwen
+cargo build --release
+
+# End-to-end export self-test (PDF, DOCX, PPTX, HTML, MP4)
 .\target\release\guideslide.exe --test-exports .\voorbeeld-exports
 ```
+
+### macOS Apple Silicon (M1/M2/M3/M4, macOS 14+)
+
+Vereist Xcode Command Line Tools (`swift`) en Rust (`rustup target add aarch64-apple-darwin`).
+
+```bash
+# Rust core unit tests
+cargo test --lib
+
+# Bouw Rust core (met Metal GPU) + native SwiftUI GuideSlide.app + DMG
+chmod +x macos/scripts/package_dmg.sh
+./macos/scripts/package_dmg.sh
+# Output: target/macos-dist/GuideSlide-0.6.0-macOS-arm64.dmg
+```
+
+---
+
+## Licentie
+
+Uitgebracht onder de [MIT-licentie](LICENSE).

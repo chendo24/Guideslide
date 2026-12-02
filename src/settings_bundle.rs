@@ -19,6 +19,8 @@ const MAX_TOTAL_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SettingsBundleManifest {
     app: String,
+    #[serde(default)]
+    kind: String,
     format_version: u32,
     exported_by_version: String,
     exported_at: String,
@@ -311,6 +313,7 @@ pub fn export_settings_bundle(
 
         let manifest = SettingsBundleManifest {
             app: BUNDLE_APP_ID.to_string(),
+            kind: "settings".to_string(),
             format_version: BUNDLE_FORMAT_VERSION,
             exported_by_version: env!("CARGO_PKG_VERSION").to_string(),
             exported_at: Local::now().to_rfc3339(),
@@ -383,6 +386,12 @@ pub fn import_settings_bundle_into(
     if manifest.app != BUNDLE_APP_ID {
         return Err("Dit bestand hoort niet bij GuideSlide.".to_string());
     }
+    if !manifest.kind.is_empty() && manifest.kind != "settings" {
+        return Err(
+            "Dit is een GuideSlide-handleiding (.guideslide), geen instellingenbestand (.gsconfig). Importeer deze via Bibliotheek → Handleiding importeren."
+                .to_string(),
+        );
+    }
     if manifest.format_version > BUNDLE_FORMAT_VERSION {
         return Err(
             "Dit instellingenbestand is gemaakt met een nieuwere versie van GuideSlide. Werk GuideSlide eerst bij via Instellingen → Updates."
@@ -402,15 +411,15 @@ pub fn import_settings_bundle_into(
     })?;
     settings.ensure_profiles_consistent();
 
-    // 3. Sanitize & deduplicate every profile ID before touching disk
-    let mut used_ids: HashSet<String> = HashSet::new();
+    // 3. Sanitize & deduplicate every profile ID case-insensitively (safe on Windows NTFS & APFS!)
+    let mut used_ids_lower: HashSet<String> = HashSet::new();
     for prof in &mut settings.profiles {
         let old_id = prof.id.clone();
         let mut candidate = sanitize_profile_id(&old_id);
-        if used_ids.contains(&candidate) {
+        if used_ids_lower.contains(&candidate.to_ascii_lowercase()) {
             candidate = uuid::Uuid::new_v4().to_string();
         }
-        used_ids.insert(candidate.clone());
+        used_ids_lower.insert(candidate.to_ascii_lowercase());
         if settings.active_profile_id == old_id {
             settings.active_profile_id = candidate.clone();
         }
@@ -489,13 +498,40 @@ pub fn import_settings_bundle_into(
         }
     }
 
-    // 5. Phase B: Clean old brand files/folders & write all newly staged assets cleanly
+    // 5. Phase B: Stage into a temporary sibling directory first so an I/O failure never wipes existing templates
     fs::create_dir_all(target_brand_root)
         .map_err(|e| format!("Kan sjabloonmap niet voorbereiden: {e}"))?;
+
+    let staging_dir = target_brand_root.join(format!(".staging-{}", uuid::Uuid::new_v4()));
+    let stage_res = (|| -> Result<(), String> {
+        fs::create_dir_all(&staging_dir)
+            .map_err(|e| format!("Kan tijdelijke sjabloonmap niet aanmaken: {e}"))?;
+        for sf in &staged_files {
+            let rel = sf
+                .dest
+                .strip_prefix(target_brand_root)
+                .map_err(|_| "Ongeldig sjabloonpad.".to_string())?;
+            let tmp_dest = staging_dir.join(rel);
+            if let Some(parent) = tmp_dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Kan sjabloonmap niet aanmaken: {e}"))?;
+            }
+            fs::write(&tmp_dest, &sf.bytes)
+                .map_err(|e| format!("Kan sjabloonbestand niet opslaan: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = stage_res {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(e);
+    }
 
     if let Ok(entries) = fs::read_dir(target_brand_root) {
         for entry in entries.flatten() {
             let p = entry.path();
+            if p == staging_dir {
+                continue;
+            }
             if p.is_dir() {
                 let _ = fs::remove_dir_all(&p);
             } else {
@@ -504,14 +540,15 @@ pub fn import_settings_bundle_into(
         }
     }
 
-    for sf in staged_files {
-        if let Some(parent) = sf.dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Kan sjabloonmap niet aanmaken: {e}"))?;
+    if let Ok(entries) = fs::read_dir(&staging_dir) {
+        for entry in entries.flatten() {
+            let src = entry.path();
+            let dst = target_brand_root.join(entry.file_name());
+            fs::rename(&src, &dst)
+                .map_err(|e| format!("Kan sjabloonbestand niet verplaatsen: {e}"))?;
         }
-        fs::write(&sf.dest, &sf.bytes)
-            .map_err(|e| format!("Kan sjabloonbestand niet opslaan: {e}"))?;
     }
+    let _ = fs::remove_dir_all(&staging_dir);
 
     settings.ui_theme_v3 = true;
     settings.ensure_profiles_consistent();
@@ -591,6 +628,7 @@ mod tests {
             mp4_quality: Mp4Quality::Qhd1440p,
             video_pace: VideoPace::Calm,
             auto_check_updates: false,
+            language: "de".to_string(),
         };
         settings.ensure_profiles_consistent();
 
@@ -630,6 +668,7 @@ mod tests {
         assert_eq!(imported.mp4_quality, Mp4Quality::Qhd1440p);
         assert_eq!(imported.video_pace, VideoPace::Calm);
         assert!(!imported.auto_check_updates);
+        assert_eq!(imported.language, "de");
 
         // Verify remapped local files exist under PC B's brand folder with identical bytes
         let p1 = imported.profile_by_id("default").unwrap();
@@ -674,6 +713,7 @@ mod tests {
             let opts = SimpleFileOptions::default();
             let m = SettingsBundleManifest {
                 app: BUNDLE_APP_ID.to_string(),
+                kind: "settings".to_string(),
                 format_version: 1,
                 exported_by_version: "0.5.12".to_string(),
                 exported_at: "2026-12-01T00:00:00Z".to_string(),

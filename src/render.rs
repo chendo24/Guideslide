@@ -3,6 +3,7 @@ use fontdue::{Font, FontSettings};
 use image::{imageops, Rgba, RgbaImage};
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub struct FontSet {
     pub regular: Option<Font>,
@@ -10,31 +11,59 @@ pub struct FontSet {
     pub fallback: Option<Font>,
 }
 
+static GLOBAL_FONT_SET: OnceLock<FontSet> = OnceLock::new();
+
 impl FontSet {
+    /// Returns a process-wide cached `FontSet` (avoids re-reading ~4 MB of TTFs on every export).
+    pub fn global() -> &'static Self {
+        GLOBAL_FONT_SET.get_or_init(Self::load)
+    }
+
     pub fn load() -> Self {
-        let regular = load_first_font(&[
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-            r"C:\Windows\Fonts\calibri.ttf",
-            r"C:\Windows\Fonts\tahoma.ttf",
-        ]);
-        let bold = load_first_font(&[
-            r"C:\Windows\Fonts\segoeuib.ttf",
-            r"C:\Windows\Fonts\arialbd.ttf",
-            r"C:\Windows\Fonts\calibrib.ttf",
-            r"C:\Windows\Fonts\tahomabd.ttf",
-        ])
-        .or_else(|| {
-            load_first_font(&[
+        #[cfg(target_os = "macos")]
+        let (reg_paths, bold_paths, fb_paths): (&[&str], &[&str], &[&str]) = (
+            &[
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/System/Library/Fonts/SFNS.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/System/Library/Fonts/HelveticaNeue.ttc",
+            ],
+            &[
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                "/System/Library/Fonts/SFNS.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+            ],
+            &[
+                "/System/Library/Fonts/Apple Symbols.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+            ],
+        );
+
+        #[cfg(not(target_os = "macos"))]
+        let (reg_paths, bold_paths, fb_paths): (&[&str], &[&str], &[&str]) = (
+            &[
                 r"C:\Windows\Fonts\segoeui.ttf",
                 r"C:\Windows\Fonts\arial.ttf",
-            ])
-        });
-        let fallback = load_first_font(&[
-            r"C:\Windows\Fonts\seguisym.ttf",
-            r"C:\Windows\Fonts\cambria.ttc",
-            r"C:\Windows\Fonts\arial.ttf",
-        ]);
+                r"C:\Windows\Fonts\calibri.ttf",
+                r"C:\Windows\Fonts\tahoma.ttf",
+            ],
+            &[
+                r"C:\Windows\Fonts\segoeuib.ttf",
+                r"C:\Windows\Fonts\arialbd.ttf",
+                r"C:\Windows\Fonts\calibrib.ttf",
+                r"C:\Windows\Fonts\tahomabd.ttf",
+            ],
+            &[
+                r"C:\Windows\Fonts\seguisym.ttf",
+                r"C:\Windows\Fonts\cambria.ttc",
+                r"C:\Windows\Fonts\arial.ttf",
+            ],
+        );
+
+        let regular = load_first_font(reg_paths);
+        let bold = load_first_font(bold_paths).or_else(|| load_first_font(reg_paths));
+        let fallback = load_first_font(fb_paths);
         Self {
             regular,
             bold,
@@ -257,22 +286,35 @@ pub fn render_step_image(
     let orig_w = source.width();
     let orig_h = source.height();
 
-    // 1. Apply genuine destructive privacy blur rects onto a copy before cropping
-    let mut blurred = source.clone();
-    for br in &step.blur_rects {
-        let bx = (br.x * orig_w as f32).round() as u32;
-        let by = (br.y * orig_h as f32).round() as u32;
-        let bw = (br.w * orig_w as f32).round() as u32;
-        let bh = (br.h * orig_h as f32).round() as u32;
-        apply_privacy_blur(&mut blurred, bx, by, bw, bh);
-    }
-
-    // 2. Crop according to SmartZoom / ActiveWindow / FullScreen
+    // 1. Crop first to avoid cloning full 4K buffers when blur_rects is empty!
     let crop = compute_crop_box(step, orig_w, orig_h);
-    let mut out = if crop.x == 0 && crop.y == 0 && crop.w == orig_w && crop.h == orig_h {
-        blurred
+    let is_full = crop.x == 0 && crop.y == 0 && crop.w == orig_w && crop.h == orig_h;
+    let mut out = if step.blur_rects.is_empty() {
+        if is_full {
+            source.clone()
+        } else {
+            imageops::crop_imm(source, crop.x, crop.y, crop.w, crop.h).to_image()
+        }
     } else {
-        imageops::crop_imm(&blurred, crop.x, crop.y, crop.w, crop.h).to_image()
+        // Apply privacy blur on cropped output by mapping each blur rect into crop space
+        let mut img = if is_full {
+            source.clone()
+        } else {
+            imageops::crop_imm(source, crop.x, crop.y, crop.w, crop.h).to_image()
+        };
+        let (ow, oh) = (img.width() as f32, img.height() as f32);
+        for br in &step.blur_rects {
+            if let Some(mb) = crop.map_rect(*br, orig_w, orig_h) {
+                apply_privacy_blur(
+                    &mut img,
+                    (mb.x * ow).round() as u32,
+                    (mb.y * oh).round() as u32,
+                    (mb.w * ow).round() as u32,
+                    (mb.h * oh).round() as u32,
+                );
+            }
+        }
+        img
     };
 
     // 3. Map click_pos and element_rect into the cropped image coordinate system
@@ -565,16 +607,42 @@ pub fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, src: Rgba<u8>) {
 }
 
 pub fn draw_filled_rect(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, color: Rgba<u8>) {
-    if w <= 0 || h <= 0 {
+    if w <= 0 || h <= 0 || color[3] == 0 {
         return;
     }
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w).min(img.width() as i32);
-    let y1 = (y + h).min(img.height() as i32);
-    for py in y0..y1 {
-        for px in x0..x1 {
-            blend_pixel(img, px, py, color);
+    let img_w = img.width() as i32;
+    let img_h = img.height() as i32;
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + w).min(img_w).max(0) as usize;
+    let y1 = (y + h).min(img_h).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let stride = img.width() as usize * 4;
+    let buf = img.as_mut();
+    let a = color[3] as u32;
+    if a == 255 {
+        let px_bytes = [color[0], color[1], color[2], 255];
+        for py in y0..y1 {
+            let row = &mut buf[py * stride + x0 * 4..py * stride + x1 * 4];
+            for chunk in row.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&px_bytes);
+            }
+        }
+    } else {
+        let inv = 255 - a;
+        let sr = color[0] as u32 * a;
+        let sg = color[1] as u32 * a;
+        let sb = color[2] as u32 * a;
+        for py in y0..y1 {
+            let row = &mut buf[py * stride + x0 * 4..py * stride + x1 * 4];
+            for chunk in row.chunks_exact_mut(4) {
+                chunk[0] = ((sr + chunk[0] as u32 * inv) / 255) as u8;
+                chunk[1] = ((sg + chunk[1] as u32 * inv) / 255) as u8;
+                chunk[2] = ((sb + chunk[2] as u32 * inv) / 255) as u8;
+                chunk[3] = 255;
+            }
         }
     }
 }
@@ -627,14 +695,29 @@ pub fn draw_rounded_rect_filled_aa(
     let min_y = (y - 1.5).floor().max(0.0) as i32;
     let max_y = (y + h + 1.5).ceil().min(img.height() as f32 - 1.0) as i32;
 
+    // Fast-path solid interior band (guaranteed coverage == 1.0 -> zero SDF/sqrt calls!)
+    let inner_x0 = (x + r + 1.5).ceil() as i32;
+    let inner_x1 = (x + w - r - 1.5).floor() as i32;
+    let inner_y0 = (y + 1.5).ceil() as i32;
+    let inner_y1 = (y + h - 1.5).floor() as i32;
+
     for py in min_y..=max_y {
-        for px in min_x..=max_x {
+        let in_y = py >= inner_y0 && py <= inner_y1;
+        let mut px = min_x;
+        while px <= max_x {
+            if in_y && inner_x0 <= inner_x1 && px >= inner_x0 && px <= inner_x1 {
+                let span_end = inner_x1.min(max_x);
+                draw_filled_rect(img, px, py, span_end - px + 1, 1, color);
+                px = span_end + 1;
+                continue;
+            }
             let d = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, cx, cy, half_w, half_h, r);
             let cov = (0.5 - d).clamp(0.0, 1.0);
             if cov > 0.0 {
                 let a = (color[3] as f32 * cov).round() as u8;
                 blend_pixel(img, px, py, Rgba([color[0], color[1], color[2], a]));
             }
+            px += 1;
         }
     }
 }
@@ -664,8 +747,21 @@ pub fn draw_rounded_rect_outline_aa(
     let min_y = (y - half_t - 1.5).floor().max(0.0) as i32;
     let max_y = (y + h + half_t + 1.5).ceil().min(img.height() as f32 - 1.0) as i32;
 
+    // Skip interior pixels strictly farther than `half_t + 2.0` from all 4 edges & corners (>90% fewer SDF evals!)
+    let inset = half_t + 2.0;
+    let inner_x0 = (x + inset).ceil() as i32;
+    let inner_x1 = (x + w - inset).floor() as i32;
+    let inner_y0 = (y + r.max(inset)).ceil() as i32;
+    let inner_y1 = (y + h - r.max(inset)).floor() as i32;
+
     for py in min_y..=max_y {
-        for px in min_x..=max_x {
+        let can_skip_mid = py >= inner_y0 && py <= inner_y1 && inner_x0 <= inner_x1;
+        let mut px = min_x;
+        while px <= max_x {
+            if can_skip_mid && px == inner_x0 {
+                px = inner_x1 + 1;
+                continue;
+            }
             let d = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, cx, cy, half_w, half_h, r);
             let dist_to_stroke = d.abs() - half_t;
             let cov = (0.5 - dist_to_stroke).clamp(0.0, 1.0);
@@ -673,25 +769,39 @@ pub fn draw_rounded_rect_outline_aa(
                 let a = (color[3] as f32 * cov).round() as u8;
                 blend_pixel(img, px, py, Rgba([color[0], color[1], color[2], a]));
             }
+            px += 1;
         }
     }
 }
 
 pub fn draw_filled_circle_aa(img: &mut RgbaImage, cx: f32, cy: f32, radius: f32, color: Rgba<u8>) {
-    let min_x = (cx - radius - 1.5).floor() as i32;
-    let max_x = (cx + radius + 1.5).ceil() as i32;
-    let min_y = (cy - radius - 1.5).floor() as i32;
-    let max_y = (cy + radius + 1.5).ceil() as i32;
+    if radius <= 0.1 || color[3] == 0 {
+        return;
+    }
+    let min_x = (cx - radius - 1.5).floor().max(0.0) as i32;
+    let max_x = (cx + radius + 1.5).ceil().min(img.width() as f32 - 1.0) as i32;
+    let min_y = (cy - radius - 1.5).floor().max(0.0) as i32;
+    let max_y = (cy + radius + 1.5).ceil().min(img.height() as f32 - 1.0) as i32;
+    let outer_sq = (radius + 1.0) * (radius + 1.0);
+    let inner_sq = (radius - 1.0).max(0.0) * (radius - 1.0).max(0.0);
 
     for py in min_y..=max_y {
+        let dy = py as f32 + 0.5 - cy;
+        let dy2 = dy * dy;
         for px in min_x..=max_x {
             let dx = px as f32 + 0.5 - cx;
-            let dy = py as f32 + 0.5 - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                let a = ((color[3] as f32) * cov).round() as u8;
-                blend_pixel(img, px, py, Rgba([color[0], color[1], color[2], a]));
+            let d2 = dx * dx + dy2;
+            if d2 > outer_sq {
+                continue;
+            }
+            if d2 <= inner_sq {
+                blend_pixel(img, px, py, color);
+            } else {
+                let cov = (radius + 0.5 - d2.sqrt()).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let a = ((color[3] as f32) * cov).round() as u8;
+                    blend_pixel(img, px, py, Rgba([color[0], color[1], color[2], a]));
+                }
             }
         }
     }
@@ -705,19 +815,29 @@ pub fn draw_ring_aa(
     thickness: f32,
     color: Rgba<u8>,
 ) {
+    if color[3] == 0 {
+        return;
+    }
     let half = thickness * 0.5;
     let outer = radius + half;
-    let min_x = (cx - outer - 1.5).floor() as i32;
-    let max_x = (cx + outer + 1.5).ceil() as i32;
-    let min_y = (cy - outer - 1.5).floor() as i32;
-    let max_y = (cy + outer + 1.5).ceil() as i32;
+    let inner = (radius - half - 1.2).max(0.0);
+    let outer_sq = (outer + 1.2) * (outer + 1.2);
+    let inner_sq = inner * inner;
+    let min_x = (cx - outer - 1.5).floor().max(0.0) as i32;
+    let max_x = (cx + outer + 1.5).ceil().min(img.width() as f32 - 1.0) as i32;
+    let min_y = (cy - outer - 1.5).floor().max(0.0) as i32;
+    let max_y = (cy + outer + 1.5).ceil().min(img.height() as f32 - 1.0) as i32;
 
     for py in min_y..=max_y {
+        let dy = py as f32 + 0.5 - cy;
+        let dy2 = dy * dy;
         for px in min_x..=max_x {
             let dx = px as f32 + 0.5 - cx;
-            let dy = py as f32 + 0.5 - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let d = (dist - radius).abs();
+            let d2 = dx * dx + dy2;
+            if d2 > outer_sq || d2 < inner_sq {
+                continue;
+            }
+            let d = (d2.sqrt() - radius).abs();
             let cov = (half + 0.6 - d).clamp(0.0, 1.0);
             if cov > 0.0 {
                 let a = ((color[3] as f32) * cov).round() as u8;

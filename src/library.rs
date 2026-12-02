@@ -26,6 +26,49 @@ pub fn library_root_dir() -> PathBuf {
     dir
 }
 
+/// Path to the single-instance file-handoff queue (used when double-clicking `.guideslide`
+/// or `.gsconfig` while GuideSlide is already running).
+pub fn pending_open_file_path() -> PathBuf {
+    directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
+        .map(|d| d.data_local_dir().join("pending_open.txt"))
+        .unwrap_or_else(|| std::env::temp_dir().join("guideslide-pending-open.txt"))
+}
+
+pub fn enqueue_pending_open_files(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let queue_path = pending_open_file_path();
+    if let Some(parent) = queue_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut existing = fs::read_to_string(&queue_path).unwrap_or_default();
+    for p in paths {
+        let s = p.to_string_lossy();
+        if !s.trim().is_empty() {
+            existing.push_str(s.trim());
+            existing.push('\n');
+        }
+    }
+    let _ = fs::write(&queue_path, existing);
+}
+
+pub fn take_pending_open_files() -> Vec<PathBuf> {
+    let queue_path = pending_open_file_path();
+    if !queue_path.exists() {
+        return Vec::new();
+    }
+    let content = fs::read_to_string(&queue_path).unwrap_or_default();
+    let _ = fs::remove_file(&queue_path);
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect()
+}
+
 pub fn list_library() -> Vec<LibraryEntry> {
     let root = library_root_dir();
     let Ok(entries) = fs::read_dir(&root) else {

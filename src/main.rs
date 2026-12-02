@@ -1,23 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod ai;
-mod brand_import;
+pub use guideslide_core::{
+    ai, brand_import, export, i18n, library, local_llm, local_ocr, manual_bundle, model, render,
+    sample, settings_bundle, updater,
+};
+
+#[cfg(windows)]
 mod capture;
-mod export;
-mod library;
-mod local_llm;
-mod local_ocr;
-mod manual_bundle;
-mod model;
-mod render;
-mod sample;
-mod settings_bundle;
+#[cfg(windows)]
 mod ui;
-mod updater;
 
 use std::path::PathBuf;
 
 fn main() {
+    #[cfg(windows)]
     capture::screen::enable_per_monitor_dpi_awareness();
 
     let args: Vec<String> = std::env::args().collect();
@@ -36,25 +32,47 @@ fn main() {
         return;
     }
 
-    let is_preview = args.iter().any(|a| a.starts_with("--open="));
+    #[cfg(not(windows))]
+    {
+        println!(
+            "GuideSlide Core v{} — start de native macOS SwiftUI-app (GuideSlide.app) uit macos/.",
+            env!("CARGO_PKG_VERSION")
+        );
+        return;
+    }
 
     #[cfg(windows)]
-    let _running_mutex = if is_preview {
-        None
-    } else {
-        match acquire_app_running_mutex() {
-            SingleInstanceResult::Primary(guard) => Some(guard),
-            SingleInstanceResult::AlreadyRunning => {
-                focus_existing_window();
-                return;
-            }
-            SingleInstanceResult::Unavailable => None,
-        }
-    };
+    {
+        let is_preview = args.iter().any(|a| a.starts_with("--open="));
 
-    if let Err(e) = ui::webview::run_app() {
-        eprintln!("GuideSlide kon niet starten: {e}");
-        show_startup_error(&e);
+        let _running_mutex = if is_preview {
+            None
+        } else {
+            match acquire_app_running_mutex() {
+                SingleInstanceResult::Primary(guard) => Some(guard),
+                SingleInstanceResult::AlreadyRunning => {
+                    // Forward any double-clicked `.guideslide` / `.gsconfig` / image files to the running window!
+                    let handoff_paths: Vec<PathBuf> = args
+                        .iter()
+                        .skip(1)
+                        .filter(|a| !a.starts_with("--"))
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_file())
+                        .collect();
+                    if !handoff_paths.is_empty() {
+                        library::enqueue_pending_open_files(&handoff_paths);
+                    }
+                    focus_existing_window();
+                    return;
+                }
+                SingleInstanceResult::Unavailable => None,
+            }
+        };
+
+        if let Err(e) = ui::webview::run_app() {
+            eprintln!("GuideSlide kon niet starten: {e}");
+            show_startup_error(&e);
+        }
     }
 }
 

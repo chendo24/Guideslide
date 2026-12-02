@@ -517,9 +517,20 @@ fn import_from_logo_image(
     })
 }
 
+fn safe_slice_from(s: &str, start: usize, max_bytes: usize) -> &str {
+    if start >= s.len() || !s.is_char_boundary(start) {
+        return "";
+    }
+    let mut end = (start + max_bytes).min(s.len());
+    while end > start && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
 fn extract_ooxml_accent_color(xml: &str) -> Option<[u8; 3]> {
     if let Some(pos) = xml.find("<a:accent1>") {
-        let slice = &xml[pos..(pos + 220).min(xml.len())];
+        let slice = safe_slice_from(xml, pos, 220);
         if let Some(c) = extract_first_hex_attr(slice, "val=\"") {
             return Some(c);
         }
@@ -529,7 +540,7 @@ fn extract_ooxml_accent_color(xml: &str) -> Option<[u8; 3]> {
 
 fn extract_ooxml_major_font(xml: &str) -> Option<String> {
     let pos = xml.find("<a:majorFont>")?;
-    let slice = &xml[pos..(pos + 280).min(xml.len())];
+    let slice = safe_slice_from(xml, pos, 280);
     let tp = slice.find("typeface=\"")?;
     let rest = &slice[tp + 10..];
     let end = rest.find('"')?;

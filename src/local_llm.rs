@@ -710,10 +710,33 @@ impl LocalQwen2Weights {
 
 struct LoadedLocalLlm {
     preset: BuiltInModelPreset,
+    device: Device,
     model: LocalQwen2Weights,
     tokenizer: GgufBpeTokenizer,
     cached_prefix_tokens: Vec<u32>,
     cached_prefix_kv: Vec<Option<(Tensor, Tensor)>>,
+}
+
+/// Selects Apple Silicon Metal GPU on macOS (falling back gracefully to CPU on headless VMs/CI),
+/// and multi-threaded SIMD CPU on Windows.
+fn preferred_inference_device() -> Device {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(dev) = Device::new_metal(0) {
+            return dev;
+        }
+    }
+    Device::Cpu
+}
+
+pub fn active_backend_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        if Device::new_metal(0).is_ok() {
+            return "Apple Silicon Metal GPU";
+        }
+    }
+    "CPU (SIMD)"
 }
 
 static LOCAL_LLM: OnceLock<Mutex<Option<LoadedLocalLlm>>> = OnceLock::new();
@@ -782,13 +805,29 @@ pub fn ensure_model_loaded(preset: BuiltInModelPreset, model_path: &Path) -> Res
             return Err(CANCELLED_ERR.to_string());
         }
         let tokenizer = GgufBpeTokenizer::from_gguf(&ct)?;
-        let mut model = LocalQwen2Weights::from_gguf(&ct, &mut reader, &Device::Cpu)?;
+        let preferred = preferred_inference_device();
+        let (device, mut model) = match LocalQwen2Weights::from_gguf(&ct, &mut reader, &preferred) {
+            Ok(m) => (preferred, m),
+            Err(_) if !matches!(preferred, Device::Cpu) => {
+                // Fallback cleanly to CPU if Metal GPU lacks memory or quantized kernel support
+                let file_retry = File::open(model_path)
+                    .map_err(|_| "Kon het bestand van de schrijfhulp niet openen.".to_string())?;
+                let mut reader_retry = BufReader::with_capacity(256 * 1024, file_retry);
+                let ct_retry = gguf_file::Content::read(&mut reader_retry).map_err(|_| {
+                    "Het bestand van de schrijfhulp lijkt beschadigd. Download het even opnieuw via Instellingen."
+                        .to_string()
+                })?;
+                let m = LocalQwen2Weights::from_gguf(&ct_retry, &mut reader_retry, &Device::Cpu)?;
+                (Device::Cpu, m)
+            }
+            Err(e) => return Err(e),
+        };
         if is_cancelled() {
             return Err(CANCELLED_ERR.to_string());
         }
 
-        // Pre-warm Q4_K_M repack_x86 tiles once during startup (2 tokens trigger both prefill & decode paths)
-        if let Ok(warm) = Tensor::new(&[tokenizer.im_start_id, tokenizer.eos_id], &Device::Cpu)
+        // Pre-warm Q4_K_M / Metal kernels once during startup (2 tokens trigger both prefill & decode paths)
+        if let Ok(warm) = Tensor::new(&[tokenizer.im_start_id, tokenizer.eos_id], &device)
             .and_then(|t| t.unsqueeze(0))
         {
             let _ = model.forward(&warm, 0, false);
@@ -797,6 +836,7 @@ pub fn ensure_model_loaded(preset: BuiltInModelPreset, model_path: &Path) -> Res
 
         *guard = Some(LoadedLocalLlm {
             preset,
+            device,
             model,
             tokenizer,
             cached_prefix_tokens: Vec::new(),
@@ -868,7 +908,7 @@ pub fn run_inprocess_qwen_chat_streaming(
             }
             let end = (pos + chunk_size).min(plen);
             let chunk = &prefix_tokens[pos..end];
-            let input = Tensor::new(chunk, &Device::Cpu)
+            let input = Tensor::new(chunk, &loaded.device)
                 .and_then(|t| t.unsqueeze(0))
                 .map_err(|_| "Kon de invoer niet verwerken.".to_string())?;
             loaded
@@ -901,7 +941,7 @@ pub fn run_inprocess_qwen_chat_streaming(
         let end = (s_pos + chunk_size).min(slen);
         let is_last = end >= slen;
         let chunk = &suffix_tokens[s_pos..end];
-        let input = Tensor::new(chunk, &Device::Cpu)
+        let input = Tensor::new(chunk, &loaded.device)
             .and_then(|t| t.unsqueeze(0))
             .map_err(|_| "Kon de invoer niet verwerken.".to_string())?;
         let out = loaded
@@ -959,7 +999,7 @@ pub fn run_inprocess_qwen_chat_streaming(
             break;
         }
 
-        let next_input = Tensor::new(&[next_token], &Device::Cpu)
+        let next_input = Tensor::new(&[next_token], &loaded.device)
             .and_then(|t| t.unsqueeze(0))
             .map_err(|_| "Kon het volgende woord niet voorbereiden.".to_string())?;
         logits = loaded

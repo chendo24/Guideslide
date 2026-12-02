@@ -56,7 +56,7 @@ enum RawHookEvent {
     KeyCommit, // Enter / Tab
     Shortcut(String),
     ManualScreenshot,
-    Stop,
+    Stop(mpsc::Sender<Vec<RecorderEvent>>),
 }
 
 static GLOBAL_HOOK_TX: OnceLock<Mutex<Option<mpsc::Sender<RawHookEvent>>>> = OnceLock::new();
@@ -136,14 +136,15 @@ impl RecorderSession {
         let _ = self.raw_tx.send(RawHookEvent::ManualScreenshot);
     }
 
-    fn shutdown_internal(&mut self) {
+    fn shutdown_internal(&mut self) -> Vec<RecorderEvent> {
         HOOK_PAUSED.store(true, Ordering::SeqCst);
         if let Some(slot) = GLOBAL_HOOK_TX.get() {
             if let Ok(mut guard) = slot.lock() {
                 *guard = None;
             }
         }
-        let _ = self.raw_tx.send(RawHookEvent::Stop);
+        let (flush_tx, flush_rx) = mpsc::channel::<Vec<RecorderEvent>>();
+        let _ = self.raw_tx.send(RawHookEvent::Stop(flush_tx));
 
         #[cfg(windows)]
         {
@@ -173,12 +174,12 @@ impl RecorderSession {
         if let Some(w) = self._worker_join.take() {
             let _ = w.join();
         }
+        flush_rx.try_recv().unwrap_or_default()
     }
 
     /// Stops recording, flushes any pending typing step synchronously, and returns all remaining events!
     pub fn stop(mut self) -> Vec<RecorderEvent> {
-        self.shutdown_internal();
-        let mut remaining = Vec::new();
+        let mut remaining = self.shutdown_internal();
         while let Ok(evt) = self.events_rx.try_recv() {
             remaining.push(evt);
         }
@@ -189,7 +190,7 @@ impl RecorderSession {
 impl Drop for RecorderSession {
     fn drop(&mut self) {
         if self._hook_join.is_some() || self._worker_join.is_some() {
-            self.shutdown_internal();
+            let _ = self.shutdown_internal();
         }
     }
 }
@@ -431,7 +432,8 @@ fn run_capture_worker(
         // Fast 140ms tick lets us take an off-hook rolling screenshot while typing (zero GDI inside LL hooks!)
         // and flush idle typing bursts automatically after ~1.8 seconds.
         match raw_rx.recv_timeout(Duration::from_millis(140)) {
-            Ok(RawHookEvent::Stop) => {
+            Ok(RawHookEvent::Stop(flush_tx)) => {
+                let (tmp_tx, tmp_rx) = mpsc::channel::<RecorderEvent>();
                 flush_typing(
                     &mut typing_buf,
                     &mut typing_last_key,
@@ -442,9 +444,11 @@ fn run_capture_worker(
                     &mut last_click,
                     false,
                     &uia,
-                    &event_tx,
+                    &tmp_tx,
                     &config,
                 );
+                let flushed: Vec<RecorderEvent> = tmp_rx.try_iter().collect();
+                let _ = flush_tx.send(flushed);
                 break;
             }
             Ok(RawHookEvent::KeyChar(ch)) => {
@@ -985,11 +989,30 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
                 let mut out_buf = [0u16; 4];
                 let count = ToUnicode(info.vkCode, info.scanCode, Some(&kb_state), &mut out_buf, 0x4);
+                let mut produced_char = false;
                 if count == 1 {
                     if let Some(ch) = char::from_u32(out_buf[0] as u32) {
                         if !ch.is_control() {
                             send_hook_event(RawHookEvent::KeyChar(ch));
+                            produced_char = true;
                         }
+                    }
+                }
+                // Fall back to shortcut capture for non-character Ctrl+Alt combos (e.g. Ctrl+Alt+V Paste Special)
+                if !produced_char && HOOK_CAPTURE_SHORTCUTS.load(Ordering::Relaxed) {
+                    if let Some(key_name) = vk_to_shortcut_name(vk) {
+                        let mut parts = Vec::new();
+                        if ctrl {
+                            parts.push("Ctrl");
+                        }
+                        if alt || ralt {
+                            parts.push("Alt");
+                        }
+                        if shift {
+                            parts.push("Shift");
+                        }
+                        parts.push(key_name);
+                        send_hook_event(RawHookEvent::Shortcut(parts.join(" + ")));
                     }
                 }
             } else if (ctrl || alt) && !is_modifier_vk(vk) {

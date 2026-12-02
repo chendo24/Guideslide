@@ -32,42 +32,56 @@ pub fn export_docx(
     output_path: &Path,
     jpeg_quality: u8,
 ) -> Result<(), String> {
-    let fonts = FontSet::load();
+    let fonts = FontSet::global();
     let jq = jpeg_quality.clamp(65, 98);
+    let step_count = project.steps.len();
 
-    let mut prepared = Vec::with_capacity(project.steps.len());
-    for (idx, step) in project.steps.iter().enumerate() {
-        let mut jpeg_bytes = None;
-        let mut img_w = 0u32;
-        let mut img_h = 0u32;
-
-        if let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) {
-            if let Ok(dyn_img) = image::open(&shot_path) {
-                let rgba = dyn_img.to_rgba8();
-                let rendered =
-                    render_step_image(&rgba, step, idx + 1, &project.branding, &fonts, true);
-                let rgb = image::DynamicImage::ImageRgba8(rendered.image).to_rgb8();
-                img_w = rgb.width();
-                img_h = rgb.height();
-                let mut buf = Vec::new();
-                let mut enc = JpegEncoder::new_with_quality(&mut buf, jq);
-                enc.encode_image(&rgb)
-                    .map_err(|e| format!("JPEG fout bij Word-export: {e}"))?;
-                jpeg_bytes = Some(buf);
+    // Parallel per-step screenshot rendering & JPEG encoding across CPU cores (zero extra crates!)
+    let mut results: Vec<Result<PreparedDocxStep, String>> = std::thread::scope(|scope| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(step_count.max(1));
+        if step_count <= 2 || workers <= 1 {
+            return project
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(idx, step)| prepare_docx_step(idx, step, project_dir, &project.branding, fonts, jq))
+                .collect();
+        }
+        let chunk_size = step_count.div_ceil(workers);
+        let handles: Vec<_> = project
+            .steps
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, slice)| {
+                let start_idx = chunk_idx * chunk_size;
+                let branding = &project.branding;
+                scope.spawn(move || {
+                    slice
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, step)| {
+                            prepare_docx_step(start_idx + offset, step, project_dir, branding, fonts, jq)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut merged = Vec::with_capacity(step_count);
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
             }
         }
+        merged
+    });
 
-        prepared.push(PreparedDocxStep {
-            step_num: idx + 1,
-            title: step.title.clone(),
-            description: step.description.clone(),
-            tip: step.tip.clone(),
-            action_label: step.kind.label_nl().to_string(),
-            app_name: step.ui_info.app_name.clone(),
-            jpeg_bytes,
-            img_w,
-            img_h,
-        });
+    let mut prepared = Vec::with_capacity(results.len());
+    for r in results.drain(..) {
+        prepared.push(r?);
     }
 
     if let Some(ref tpl_str) = project.branding.docx_template_path {
@@ -78,6 +92,46 @@ pub fn export_docx(
     }
 
     export_standalone_docx(project, &prepared, output_path)
+}
+
+fn prepare_docx_step(
+    idx: usize,
+    step: &crate::model::Step,
+    project_dir: &Path,
+    branding: &crate::model::BrandingConfig,
+    fonts: &FontSet,
+    jq: u8,
+) -> Result<PreparedDocxStep, String> {
+    let mut jpeg_bytes = None;
+    let mut img_w = 0u32;
+    let mut img_h = 0u32;
+
+    if let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) {
+        if let Ok(dyn_img) = image::open(&shot_path) {
+            let rgba = dyn_img.to_rgba8();
+            let rendered = render_step_image(&rgba, step, idx + 1, branding, fonts, true);
+            let rgb = image::DynamicImage::ImageRgba8(rendered.image).to_rgb8();
+            img_w = rgb.width();
+            img_h = rgb.height();
+            let mut buf = Vec::new();
+            let mut enc = JpegEncoder::new_with_quality(&mut buf, jq);
+            enc.encode_image(&rgb)
+                .map_err(|e| format!("JPEG fout bij Word-export: {e}"))?;
+            jpeg_bytes = Some(buf);
+        }
+    }
+
+    Ok(PreparedDocxStep {
+        step_num: idx + 1,
+        title: step.title.clone(),
+        description: step.description.clone(),
+        tip: step.tip.clone(),
+        action_label: step.kind.label_nl().to_string(),
+        app_name: step.ui_info.app_name.clone(),
+        jpeg_bytes,
+        img_w,
+        img_h,
+    })
 }
 
 /// Injects the entire guide cleanly into an imported company `.docx` letterhead template,
@@ -358,15 +412,31 @@ fn export_standalone_docx(
 "#,
     );
 
+    let opts_stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     if let Some(ref lp) = project.branding.logo_path {
         let p = Path::new(lp);
         if p.exists() {
             if let Ok(img) = image::open(p) {
                 let (lw, lh) = img.dimensions();
-                if let Ok(raw_bytes) = std::fs::read(p) {
-                    zip.start_file("word/media/company_logo.png", opts)
+                let rgba = img.to_rgba8();
+                let mut png_bytes = Vec::new();
+                let enc = image::codecs::png::PngEncoder::new_with_quality(
+                    std::io::Cursor::new(&mut png_bytes),
+                    image::codecs::png::CompressionType::Fast,
+                    image::codecs::png::FilterType::NoFilter,
+                );
+                if image::ImageEncoder::write_image(
+                    enc,
+                    rgba.as_raw(),
+                    lw,
+                    lh,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .is_ok()
+                {
+                    zip.start_file("word/media/company_logo.png", opts_stored)
                         .map_err(|e| e.to_string())?;
-                    zip.write_all(&raw_bytes).map_err(|e| e.to_string())?;
+                    zip.write_all(&png_bytes).map_err(|e| e.to_string())?;
                     doc_rels.push_str(
                         r#"  <Relationship Id="rIdGsLogo" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/company_logo.png"/>"#,
                     );
@@ -390,7 +460,7 @@ fn export_standalone_docx(
     for s in steps {
         if let Some(ref bytes) = s.jpeg_bytes {
             let media_rel = format!("media/gs_step_{}.jpg", s.step_num);
-            zip.start_file(format!("word/{media_rel}"), opts)
+            zip.start_file(format!("word/{media_rel}"), opts_stored)
                 .map_err(|e| e.to_string())?;
             zip.write_all(bytes).map_err(|e| e.to_string())?;
             let rid = format!("rIdGsStep{}", s.step_num);
@@ -496,7 +566,7 @@ fn build_guide_body_xml(
   <w:tr><w:tc>
     <w:tcPr><w:tcW w:w="9360" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/></w:tcPr>
     <w:p><w:pPr><w:spacing w:after="60"/></w:pPr>
-      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="{accent}"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">HANDLEIDING  •  {comp}  •  {cnt} STAPPEN  •  {date}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="{accent}"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">HANDLEIDING  •  {comp}  •  {cnt} {step_word}  •  {date}</w:t></w:r>
     </w:p>
     <w:p><w:pPr><w:spacing w:after="80"/></w:pPr>
       <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="0F172A"/><w:sz w:val="44"/></w:rPr>{title}</w:r>
@@ -511,6 +581,7 @@ fn build_guide_body_xml(
         f = xml_escape(font),
         comp = xml_escape(&company.to_uppercase()),
         cnt = steps.len(),
+        step_word = if steps.len() == 1 { "STAP" } else { "STAPPEN" },
         date = date_str,
         title = xml_multiline_text(&project.title),
         sub = xml_multiline_text(&project.subtitle),

@@ -1,4 +1,4 @@
-use crate::model::Project;
+use crate::model::{NormRect, Project, StepKind};
 use crate::render::{render_step_image, FontSet};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use image::codecs::jpeg::JpegEncoder;
@@ -18,63 +18,133 @@ struct HtmlStepPayload {
     click_x: Option<f32>,
     click_y: Option<f32>,
     show_click: bool,
+    field_box: Option<NormRect>,
+    show_field: bool,
+}
+
+fn prepare_html_step(
+    idx: usize,
+    step: &crate::model::Step,
+    project_dir: &Path,
+    branding: &crate::model::BrandingConfig,
+    fonts: &FontSet,
+    jq: u8,
+) -> Result<HtmlStepPayload, String> {
+    let mut image_data_uri = None;
+    let mut click_x = None;
+    let mut click_y = None;
+    let mut field_box = None;
+
+    if let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) {
+        if let Ok(dyn_img) = image::open(&shot_path) {
+            let rgba = dyn_img.to_rgba8();
+            let rendered = render_step_image(&rgba, step, idx + 1, branding, fonts, false);
+            let rgb = image::DynamicImage::ImageRgba8(rendered.image).to_rgb8();
+            let mut jpg = Vec::new();
+            let mut enc = JpegEncoder::new_with_quality(&mut jpg, jq);
+            enc.encode_image(&rgb)
+                .map_err(|e| format!("JPEG fout voor HTML export: {e}"))?;
+            image_data_uri = Some(format!("data:image/jpeg;base64,{}", B64.encode(&jpg)));
+            if let Some((cx, cy)) = rendered.click_pos {
+                click_x = Some(cx);
+                click_y = Some(cy);
+            }
+            if step.should_show_field_highlight() {
+                field_box = rendered.element_rect.or_else(|| {
+                    if step.kind == StepKind::TypeText {
+                        rendered.click_pos.map(|(cx, cy)| {
+                            let rw = 0.26f32;
+                            let rh = 0.062f32;
+                            NormRect {
+                                x: (cx - rw * 0.5).clamp(0.015, 1.0 - rw - 0.015),
+                                y: (cy - rh * 0.5).clamp(0.015, 1.0 - rh - 0.015),
+                                w: rw,
+                                h: rh,
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(HtmlStepPayload {
+        num: idx + 1,
+        title: step.title.clone(),
+        description: step.description.clone(),
+        tip: step.tip.clone(),
+        action: step.kind.label_nl().to_string(),
+        app_name: step.ui_info.app_name.clone(),
+        image_data_uri,
+        click_x,
+        click_y,
+        show_click: step.show_click_indicator,
+        show_field: step.should_show_field_highlight() && field_box.is_some(),
+        field_box,
+    })
 }
 
 /// Exports a single self-contained modern HTML Web Guide (no practice mode):
 /// - Slide-weergave (step-by-step with keyboard arrows)
 /// - Overzichtsweergave (all steps stacked cleanly for scrolling & crisp printing)
-/// Click circles & step number badges automatically stay inside frame bounds (never clipped at top/edges!).
+/// Click circles, rounded `Kader` field highlights & step number badges stay inside frame bounds.
 pub fn export_interactive_html(
     project: &Project,
     project_dir: &Path,
     output_path: &Path,
     jpeg_quality: u8,
 ) -> Result<(), String> {
-    let fonts = FontSet::load();
+    let fonts = FontSet::global();
     let jq = jpeg_quality.clamp(60, 98);
-    let mut payloads = Vec::with_capacity(project.steps.len());
+    let step_count = project.steps.len();
 
-    for (idx, step) in project.steps.iter().enumerate() {
-        let mut image_data_uri = None;
-        let mut click_x = None;
-        let mut click_y = None;
-
-        if let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) {
-            if let Ok(dyn_img) = image::open(&shot_path) {
-                let rgba = dyn_img.to_rgba8();
-                let rendered = render_step_image(
-                    &rgba,
-                    step,
-                    idx + 1,
-                    &project.branding,
-                    &fonts,
-                    false,
-                );
-                let rgb = image::DynamicImage::ImageRgba8(rendered.image).to_rgb8();
-                let mut jpg = Vec::new();
-                let mut enc = JpegEncoder::new_with_quality(&mut jpg, jq);
-                enc.encode_image(&rgb)
-                    .map_err(|e| format!("JPEG fout voor HTML export: {e}"))?;
-                image_data_uri = Some(format!("data:image/jpeg;base64,{}", B64.encode(&jpg)));
-                if let Some((cx, cy)) = rendered.click_pos {
-                    click_x = Some(cx);
-                    click_y = Some(cy);
-                }
+    let results: Vec<Result<HtmlStepPayload, String>> = std::thread::scope(|scope| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(step_count.max(1));
+        if step_count <= 2 || workers <= 1 {
+            return project
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(idx, step)| prepare_html_step(idx, step, project_dir, &project.branding, fonts, jq))
+                .collect();
+        }
+        let chunk_size = step_count.div_ceil(workers);
+        let handles: Vec<_> = project
+            .steps
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, slice)| {
+                let start_idx = chunk_idx * chunk_size;
+                let branding = &project.branding;
+                scope.spawn(move || {
+                    slice
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, step)| {
+                            prepare_html_step(start_idx + offset, step, project_dir, branding, fonts, jq)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut merged = Vec::with_capacity(step_count);
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
             }
         }
+        merged
+    });
 
-        payloads.push(HtmlStepPayload {
-            num: idx + 1,
-            title: step.title.clone(),
-            description: step.description.clone(),
-            tip: step.tip.clone(),
-            action: step.kind.label_nl().to_string(),
-            app_name: step.ui_info.app_name.clone(),
-            image_data_uri,
-            click_x,
-            click_y,
-            show_click: step.show_click_indicator,
-        });
+    let mut payloads = Vec::with_capacity(results.len());
+    for r in results {
+        payloads.push(r?);
     }
 
     let raw_steps_json = serde_json::to_string(&payloads).map_err(|e| e.to_string())?;
@@ -191,7 +261,7 @@ pub fn export_interactive_html(
   }}
   .seg .btn {{ border: none; background: transparent; padding: 6px 12px; border-radius: 6px; }}
   .seg .btn.active {{ background: var(--accent); color: #fff; }}
-  .btn:hover {{ border-color: rgba(255,255,255,0.22); }}
+  .btn:hover {{ border-color: color-mix(in srgb, var(--text) 24%, transparent); }}
   .btn.primary {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
   .btn:disabled {{ opacity: 0.4; cursor: not-allowed; }}
   main {{ flex: 1; max-width: 1240px; width: 100%; margin: 0 auto; padding: 24px 24px 48px; }}
@@ -233,6 +303,21 @@ pub fn export_interactive_html(
   }}
   .click-badge.flip-bottom {{ top: auto; bottom: -11px; }}
   .click-badge.flip-left {{ right: auto; left: -11px; }}
+  .field-highlight {{
+    position: absolute; border-radius: 9px;
+    border: 3px solid var(--accent); background: rgba({ar},{ag},{ab},0.10);
+    box-shadow: 0 0 0 2.5px rgba(255,255,255,0.92), 0 4px 16px rgba(0,0,0,0.35);
+    pointer-events: none;
+  }}
+  .field-highlight-badge {{
+    position: absolute; width: 22px; height: 22px; border-radius: 50%;
+    background: var(--accent); color: #fff; font-weight: 700; font-size: 11px;
+    display: flex; align-items: center; justify-content: center; border: 2px solid #fff;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.4); line-height: 1;
+    top: -12px; right: -12px;
+  }}
+  .field-highlight-badge.flip-bottom {{ top: auto; bottom: -12px; }}
+  .field-highlight-badge.flip-left {{ right: auto; left: -12px; }}
   @keyframes pulse {{
     0%, 100% {{ box-shadow: 0 0 0 2.5px rgba(255,255,255,0.92), 0 0 0 4px var(--accent-soft); }}
     50% {{ box-shadow: 0 0 0 2.5px rgba(255,255,255,0.92), 0 0 0 11px rgba({ar},{ag},{ab},0.05); }}
@@ -249,7 +334,10 @@ pub fn export_interactive_html(
   .step-desc {{ margin: 0; color: var(--muted); line-height: 1.6; font-size: 0.94rem; }}
   .tip-box {{
     background: rgba(245,158,11,0.12); border-left: 3px solid #f59e0b; padding: 10px 13px;
-    border-radius: 7px; color: #f59e0b; font-size: 0.87rem; line-height: 1.48;
+    border-radius: 7px; color: #fbbf24; font-size: 0.87rem; line-height: 1.48;
+  }}
+  :root[data-theme="light"] .tip-box {{
+    background: rgba(180,83,9,0.09); border-left-color: #b45309; color: #92400e;
   }}
   .nav-row {{ display: flex; gap: 8px; margin-top: 4px; }}
   .nav-row .btn {{ flex: 1; justify-content: center; }}
@@ -300,6 +388,9 @@ pub fn export_interactive_html(
       <div class="stage-card">
         <div class="stage-inner" id="stageInner">
           <img id="stepImg" alt="Screenshot stap">
+          <div class="field-highlight" id="fieldHighlight" style="display:none">
+            <span class="field-highlight-badge" id="fieldBadge">1</span>
+          </div>
           <div class="click-marker" id="clickMarker" style="display:none">
             <span class="click-badge" id="clickBadge">1</span>
           </div>
@@ -343,7 +434,33 @@ function toggleTheme() {{
   root.dataset.theme = root.dataset.theme === 'light' ? 'dark' : 'light';
 }}
 
-function applyMarker(markerEl, badgeEl, s) {{
+function applyMarker(markerEl, badgeEl, fieldEl, fieldBadgeEl, s) {{
+  if (fieldEl && s.show_field && s.field_box) {{
+    const r = s.field_box;
+    const padX = 0.005, padY = 0.008;
+    const bx = Math.max(0.005, r.x - padX);
+    const by = Math.max(0.006, r.y - padY);
+    const bw = Math.min(0.99 - bx, r.w + padX * 2);
+    const bh = Math.min(0.988 - by, r.h + padY * 2);
+    fieldEl.style.display = 'block';
+    fieldEl.style.left = (bx * 100) + '%';
+    fieldEl.style.top = (by * 100) + '%';
+    fieldEl.style.width = (bw * 100) + '%';
+    fieldEl.style.height = (bh * 100) + '%';
+    if (fieldBadgeEl) {{
+      if (SHOW_STEP_NUMBERS && !s.show_click) {{
+        fieldBadgeEl.style.display = 'flex';
+        fieldBadgeEl.textContent = s.num;
+        fieldBadgeEl.classList.toggle('flip-bottom', by < 0.08);
+        fieldBadgeEl.classList.toggle('flip-left', bx + bw > 0.94);
+      }} else {{
+        fieldBadgeEl.style.display = 'none';
+      }}
+    }}
+  }} else if (fieldEl) {{
+    fieldEl.style.display = 'none';
+  }}
+
   if (s.show_click && s.click_x !== null && s.click_y !== null) {{
     const cx = Math.min(0.98, Math.max(0.02, s.click_x));
     const cy = Math.min(0.98, Math.max(0.02, s.click_y));
@@ -395,6 +512,8 @@ function renderSlide() {{
   applyMarker(
     document.getElementById('clickMarker'),
     document.getElementById('clickBadge'),
+    document.getElementById('fieldHighlight'),
+    document.getElementById('fieldBadge'),
     s
   );
 
@@ -426,7 +545,7 @@ function renderList() {{
       </div>
       <p class="step-desc"></p>
       ${{s.tip && s.tip.trim() ? '<div class="tip-box" style="margin-top:10px"></div>' : ''}}
-      ${{s.image_data_uri ? '<div class="stage-card"><div class="stage-inner"><img alt="Stap screenshot"><div class="click-marker" style="display:none"><span class="click-badge"></span></div></div></div>' : ''}}
+      ${{s.image_data_uri ? '<div class="stage-card"><div class="stage-inner"><img alt="Stap screenshot"><div class="field-highlight" style="display:none"><span class="field-highlight-badge"></span></div><div class="click-marker" style="display:none"><span class="click-badge"></span></div></div></div>' : ''}}
     `;
     card.querySelector('.step-title').textContent = s.title;
     card.querySelector('.list-meta').textContent = s.app_name ? (s.action + ' • ' + s.app_name) : s.action;
@@ -438,6 +557,8 @@ function renderList() {{
       applyMarker(
         card.querySelector('.click-marker'),
         card.querySelector('.click-badge'),
+        card.querySelector('.field-highlight'),
+        card.querySelector('.field-highlight-badge'),
         s
       );
     }}
