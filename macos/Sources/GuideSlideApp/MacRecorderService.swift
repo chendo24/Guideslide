@@ -493,6 +493,6 @@ final class MacRecorderService {
 
 private extension Float {
     func clamped(to range: ClosedRange<Float>) -> Float {
-        min(max(self, range.lowerBound), range.upperBound)
+        Swift.min(Swift.max(self, range.lowerBound), range.upperBound)
     }
 }

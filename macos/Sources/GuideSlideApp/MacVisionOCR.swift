@@ -106,17 +106,17 @@ enum MacVisionOCR {
             }
 
             // Nearby context snippets (up to 6 closest lines)
-            let nearby = lines
-                .map { item -> (String, CGFloat) in
-                    let dx = item.rectTopLeft.midX - pt.x
-                    let dy = item.rectTopLeft.midY - pt.y
-                    return (item.text, sqrt(dx * dx + dy * dy))
+            var scoredNearby: [(text: String, dist: CGFloat)] = []
+            for item in lines {
+                let dx = item.rectTopLeft.midX - pt.x
+                let dy = item.rectTopLeft.midY - pt.y
+                let dist = hypot(dx, dy)
+                if dist < 0.28 {
+                    scoredNearby.append((item.text, dist))
                 }
-                .filter { $0.1 < 0.28 }
-                .sorted { $0.1 < $1.1 }
-                .prefix(6)
-                .map { String($0.0.prefix(84)) }
-            analysis.context_snippets = Array(nearby)
+            }
+            scoredNearby.sort { $0.dist < $1.dist }
+            analysis.context_snippets = scoredNearby.prefix(6).map { String($0.text.prefix(84)) }
         }
 
         // 2. Top-of-screen headings
