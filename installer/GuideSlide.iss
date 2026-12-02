@@ -5,7 +5,7 @@
 ; - Gives the user an explicit, crystal-clear Dutch choice to KEEP or DELETE their saved manuals
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.12"
+  #define MyAppVersion "0.5.13"
 #endif
 
 #ifndef AppExePath
@@ -51,6 +51,7 @@ OutputBaseFilename=GuideSlide-Setup-{#MyAppVersion}
 VersionInfoVersion={#MyAppVersion}.0
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription={#MyAppName} Installatieprogramma
+ChangesAssociations=yes
 
 [Languages]
 Name: "nl"; MessagesFile: "compiler:Languages\Dutch.isl"
@@ -67,6 +68,18 @@ Source: "{#AppExePath}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: i
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "Maak stap-voor-stap handleidingen (100% lokaal)"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "Maak stap-voor-stap handleidingen (100% lokaal)"
+
+[Registry]
+; Per-user Windows file associations for GuideSlide's two native portable formats (.guideslide & .gsconfig)
+Root: HKCU; Subkey: "Software\Classes\.guideslide"; ValueType: string; ValueName: ""; ValueData: "GuideSlide.Manual"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\GuideSlide.Manual"; ValueType: string; ValueName: ""; ValueData: "GuideSlide Handleiding"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\GuideSlide.Manual\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\GuideSlide.Manual\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+
+Root: HKCU; Subkey: "Software\Classes\.gsconfig"; ValueType: string; ValueName: ""; ValueData: "GuideSlide.Settings"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\GuideSlide.Settings"; ValueType: string; ValueName: ""; ValueData: "GuideSlide Instellingen"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\GuideSlide.Settings\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\GuideSlide.Settings\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} direct starten"; Flags: nowait postinstall skipifsilent

@@ -207,8 +207,11 @@
           <div class="lib-list-head">
             <span class="rail-kicker">Opgeslagen documenten</span>
             <div class="lib-list-links">
+              <button type="button" class="btn btn-surface btn-xs" id="btnLibOpenFile" title="Importeer een .guideslide-handleiding van een collega om direct verder te bewerken">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span>Handleiding importeren…</span>
+              </button>
               <button type="button" class="btn btn-surface btn-xs" id="btnLibNewEmpty">+ Lege handleiding</button>
-              <button type="button" class="text-link" id="btnLibOpenFile">Open bestand…</button>
             </div>
           </div>
 
@@ -546,6 +549,19 @@
               <span>Eén los bestand dat iedereen direct in de browser kan bekijken of uitprinten.</span>
             </div>
           </button>
+
+          <button type="button" class="export-card" id="btnDoExportGuideslide">
+            <div class="export-icon guideslide">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+            </div>
+            <div class="export-info">
+              <span class="export-title-row">
+                <strong>GuideSlide (.guideslide)</strong>
+                <span class="export-badge">Bewerkbaar</span>
+              </span>
+              <span>Deelbaar bestand met alle dia's en foto's zodat een collega verder kan werken.</span>
+            </div>
+          </button>
         </div>
 
         <!-- Compact Video-Only Options -->
@@ -818,7 +834,7 @@
           <div class="update-card">
             <div class="update-card-head">
               <div>
-                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.5.12</strong>
+                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.5.13</strong>
                 <span class="update-mode-sub" id="updateInstallMode">Geïnstalleerde app</span>
               </div>
               <span class="ai-pill-status" id="updateStatusBadge">Nog niet gecontroleerd</span>

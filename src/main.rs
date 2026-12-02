@@ -7,6 +7,7 @@ mod export;
 mod library;
 mod local_llm;
 mod local_ocr;
+mod manual_bundle;
 mod model;
 mod render;
 mod sample;

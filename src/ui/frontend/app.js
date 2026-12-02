@@ -18,7 +18,7 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.5.12',
+  appVersion: '0.5.13',
   installModeLabel: '',
   latestUpdate: null,
   updateChecking: false,
@@ -390,13 +390,18 @@ window.__gs_receive = function (msg) {
     case 'progress':
       showProgress(data.progress, data.text, Boolean(data.cancellable));
       break;
-    case 'export_done':
+    case 'export_done': {
       hideProgress();
-      showToast('success', `${data.label} opgeslagen`, data.path, [
-        { label: 'Open bestand', onClick: () => sendIpc('open_path', { path: data.path }) },
-        { label: 'Open map', onClick: () => sendIpc('open_path', { path: data.folder }) },
-      ]);
+      const isGuideSlideBundle = String(data.path || '').toLowerCase().endsWith('.guideslide');
+      const actions = isGuideSlideBundle
+        ? [{ label: 'Open map', onClick: () => sendIpc('open_path', { path: data.folder }) }]
+        : [
+            { label: 'Open bestand', onClick: () => sendIpc('open_path', { path: data.path }) },
+            { label: 'Open map', onClick: () => sendIpc('open_path', { path: data.folder }) },
+          ];
+      showToast('success', `${data.label} opgeslagen`, data.path, actions);
       break;
+    }
     case 'ai_install_done':
       hideProgress();
       showToast('success', 'Schrijfhulp klaar!', data.message);
@@ -2818,6 +2823,10 @@ function wireEvents() {
   document.getElementById('btnDoExportHtml').addEventListener('click', () => {
     closeDialogAnimated(exportDlg);
     sendIpc('export_html');
+  });
+  document.getElementById('btnDoExportGuideslide')?.addEventListener('click', () => {
+    closeDialogAnimated(exportDlg);
+    sendIpc('export_guideslide');
   });
 
   // Settings Modal: Tabs, Multi-Profile Sjablonen, Draft-Buffered Controls & Updates

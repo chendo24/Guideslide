@@ -3,6 +3,7 @@ use crate::brand_import;
 use crate::capture::hooks::{RecorderConfig, RecorderEvent, RecorderSession};
 use crate::export::{docx, html, mp4, pdf, pptx};
 use crate::library::{self, LibraryEntry};
+use crate::manual_bundle;
 use crate::model::{
     AppSettings, BrandingConfig, BuiltInModelPreset, CropMode, Mp4Quality, NormRect, Project, Step,
     StepKind, StyleProfile, VideoPace,
@@ -62,6 +63,7 @@ struct SharedState {
     redo_stack: Vec<Project>,
     last_undo_coalesce: Option<(String, std::time::Instant)>,
     latest_update: Option<UpdateCheckResult>,
+    startup_toast: Option<(String, String, String)>,
 }
 
 impl SharedState {
@@ -184,11 +186,65 @@ pub fn run_app() -> Result<(), String> {
     ai::cleanup_legacy_llama_binaries();
     updater::cleanup_old_update_files();
 
-    let settings = AppSettings::load();
+    let mut settings = AppSettings::load();
+    let mut startup_toast: Option<(String, String, String)> = None;
+    let mut imported_startup_guide: Option<(Project, PathBuf)> = None;
 
-    // Load newest guide from library, or create the built-in Dutch demo guide on first launch
+    // Handle double-clicked `.guideslide` manual or `.gsconfig` settings bundle passed via CLI args
+    for arg in std::env::args().skip(1) {
+        if arg.starts_with("--") {
+            continue;
+        }
+        let path = PathBuf::from(&arg);
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "gsconfig" {
+            match settings_bundle::import_settings_bundle(&path) {
+                Ok((imported, summary)) => {
+                    settings = imported;
+                    let _ = settings.save();
+                    startup_toast = Some((
+                        "success".to_string(),
+                        "Instellingen overgenomen".to_string(),
+                        format!("Geïmporteerd: {}.", summary.summary_nl()),
+                    ));
+                }
+                Err(e) => {
+                    startup_toast = Some(("error".to_string(), "Kon instellingen niet openen".to_string(), e));
+                }
+            }
+        } else if ext == "guideslide" {
+            match manual_bundle::import_manual_bundle(&path, settings.branding.clone()) {
+                Ok((proj, dir, summary)) => {
+                    startup_toast = Some((
+                        "success".to_string(),
+                        "Handleiding geïmporteerd".to_string(),
+                        format!(
+                            "'{}' ({}) is toegevoegd aan je bibliotheek en klaar om te bewerken.",
+                            summary.title,
+                            summary.summary_nl()
+                        ),
+                    ));
+                    imported_startup_guide = Some((proj, dir));
+                }
+                Err(e) => {
+                    startup_toast = Some(("error".to_string(), "Kon handleiding niet openen".to_string(), e));
+                }
+            }
+        }
+    }
+
+    // Load imported guide, or newest guide from library, or create the built-in Dutch demo guide on first launch
     let lib = library::list_library();
-    let (project, project_dir) = if let Some(first) = lib.first() {
+    let (project, project_dir) = if let Some((proj, dir)) = imported_startup_guide {
+        (proj, dir)
+    } else if let Some(first) = lib.first() {
         library::load_guide_by_dir_name(&first.dir_name).unwrap_or_else(|_| {
             let demo_dir = library::library_root_dir().join("demo-factuurportaal");
             let p = sample::create_demo_project(&demo_dir, settings.branding.clone())
@@ -212,6 +268,7 @@ pub fn run_app() -> Result<(), String> {
         redo_stack: Vec::new(),
         last_undo_coalesce: None,
         latest_update: None,
+        startup_toast,
     }));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -746,6 +803,15 @@ fn handle_ipc(
     match msg.cmd.as_str() {
         "init" => {
             push_snapshot(shared, webview, recorder.as_ref());
+            if let Some((kind, title, message)) =
+                shared.lock().ok().and_then(|mut s| s.startup_toast.take())
+            {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({ "kind": kind, "title": title, "message": message }),
+                );
+            }
             let mut has_preview_arg = false;
             for arg in std::env::args() {
                 if let Some(target) = arg.strip_prefix("--open=") {
@@ -1321,20 +1387,77 @@ fn handle_ipc(
         }
         "open_project_file" => {
             if let Some(p) = parented_dialog(window)
-                .add_filter("GuideSlide Handleiding", &["json"])
+                .add_filter("GuideSlide Handleiding (*.guideslide)", &["guideslide", "json"])
+                .add_filter("GuideSlide Instellingen (*.gsconfig)", &["gsconfig"])
                 .pick_file()
             {
-                match Project::load_from_file(&p) {
-                    Ok((proj, dir)) => {
-                        if let Ok(mut st) = shared.lock() {
-                            st.project = proj;
-                            st.project_dir = dir;
-                            st.clear_caches_and_history();
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "guideslide" {
+                    let local_branding = shared
+                        .lock()
+                        .map(|st| st.settings.branding.clone())
+                        .unwrap_or_default();
+                    match manual_bundle::import_manual_bundle(&p, local_branding) {
+                        Ok((proj, dir, summary)) => {
+                            if let Ok(mut st) = shared.lock() {
+                                st.project = proj;
+                                st.project_dir = dir;
+                                st.clear_caches_and_history();
+                            }
+                            push_snapshot(shared, webview, recorder.as_ref());
+                            push_js(webview, "switch_view", json!({ "view": "editor" }));
+                            push_js(
+                                webview,
+                                "toast",
+                                json!({
+                                    "kind": "success",
+                                    "title": "Handleiding geïmporteerd",
+                                    "message": format!("'{}' ({}) staat nu in je bibliotheek en is klaar om te bewerken.", summary.title, summary.summary_nl())
+                                }),
+                            );
                         }
-                        push_snapshot(shared, webview, recorder.as_ref());
-                        push_js(webview, "switch_view", json!({ "view": "editor" }));
+                        Err(e) => push_js(webview, "error", json!({ "message": e })),
                     }
-                    Err(e) => push_js(webview, "error", json!({ "message": e })),
+                } else if ext == "gsconfig" {
+                    match settings_bundle::import_settings_bundle(&p) {
+                        Ok((imported, summary)) => {
+                            if let Ok(mut st) = shared.lock() {
+                                st.project.branding = imported.branding.clone();
+                                st.settings = imported;
+                                let _ = st.settings.save();
+                                let dir = st.project_dir.clone();
+                                let _ = st.project.save_to_dir(&dir);
+                            }
+                            push_snapshot(shared, webview, recorder.as_ref());
+                            push_js(
+                                webview,
+                                "toast",
+                                json!({
+                                    "kind": "success",
+                                    "title": "Instellingen overgenomen",
+                                    "message": format!("Geïmporteerd: {}.", summary.summary_nl())
+                                }),
+                            );
+                        }
+                        Err(e) => push_js(webview, "error", json!({ "message": e })),
+                    }
+                } else {
+                    match Project::load_from_file(&p) {
+                        Ok((proj, dir)) => {
+                            if let Ok(mut st) = shared.lock() {
+                                st.project = proj;
+                                st.project_dir = dir;
+                                st.clear_caches_and_history();
+                            }
+                            push_snapshot(shared, webview, recorder.as_ref());
+                            push_js(webview, "switch_view", json!({ "view": "editor" }));
+                        }
+                        Err(e) => push_js(webview, "error", json!({ "message": e })),
+                    }
                 }
             }
         }
@@ -2256,6 +2379,61 @@ fn handle_ipc(
                 }
             });
         }
+        "export_guideslide" => {
+            let (mut proj, pdir) = {
+                let Ok(st) = shared.lock() else { return };
+                let mut pr = st.project.clone();
+                pr.branding = st.settings.branding.clone();
+                (pr, st.project_dir.clone())
+            };
+            if proj.steps.is_empty() {
+                push_js(webview, "error", json!({ "message": "Geen dia's om te exporteren." }));
+                return;
+            }
+            let def_name = format!("{}.guideslide", library::slugify(&proj.title));
+            let Some(raw_path) = parented_dialog(window)
+                .add_filter("GuideSlide Handleiding (*.guideslide)", &["guideslide"])
+                .set_file_name(&def_name)
+                .save_file()
+            else {
+                return;
+            };
+            let path = if raw_path.extension().is_none() {
+                raw_path.with_extension("guideslide")
+            } else {
+                raw_path
+            };
+            let p = proxy.clone();
+            let _ = p.send_event(UserEvent::BgProgress {
+                task: "export".to_string(),
+                progress: 0.4,
+                text: "Bewerkbaar GuideSlide-bestand (.guideslide) inpakken…".to_string(),
+            });
+            proj.updated_at = chrono::Local::now();
+            thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    manual_bundle::export_manual_bundle(&proj, &pdir, &path)
+                }));
+                match outcome {
+                    Ok(Ok(_summary)) => {
+                        let _ = p.send_event(UserEvent::BgExportDone {
+                            label: "GuideSlide-bestand (.guideslide)".to_string(),
+                            path,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let _ = p.send_event(UserEvent::BgError(format!(
+                            "GuideSlide-export mislukt: {e}"
+                        )));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError(
+                            "GuideSlide-export liep onverwacht vast.".to_string(),
+                        ));
+                    }
+                }
+            });
+        }
         "open_path" => {
             if let Some(p) = msg.payload["path"].as_str() {
                 open_in_windows(Path::new(p));
@@ -2831,6 +3009,7 @@ mod tests {
             redo_stack: Vec::new(),
             last_undo_coalesce: None,
             latest_update: None,
+            startup_toast: None,
         };
 
         // Change 1: move click point
