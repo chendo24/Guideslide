@@ -984,7 +984,7 @@ private struct StepDetailView: View {
             HStack(spacing: 8) {
                 Image(systemName: "lightbulb.fill")
                     .font(.caption)
-                    .foregroundStyle(tip.isEmpty ? .secondary.opacity(0.55) : .orange)
+                    .foregroundStyle(tip.isEmpty ? Color.secondary.opacity(0.55) : Color.orange)
                 TextField(store.l10n.t("slide_tip_ph", fallback: "Tip of aandachtspunt toevoegen (optioneel)…"), text: $tip)
                     .textFieldStyle(.plain)
                     .font(.caption)

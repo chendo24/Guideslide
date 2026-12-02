@@ -459,12 +459,12 @@ final class MacRecorderService {
                 let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
                 let png = Self.encodeCGImagePNG(cgImg)
 
-                box.lock.lock()
-                box.data = png
-                box.width = cgImg.width
-                box.height = cgImg.height
-                box.frame = display.frame
-                box.lock.unlock()
+                box.lock.withLock {
+                    box.data = png
+                    box.width = cgImg.width
+                    box.height = cgImg.height
+                    box.frame = display.frame
+                }
             } catch {
                 // Keep defaults cleanly
             }

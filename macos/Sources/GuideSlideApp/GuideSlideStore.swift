@@ -112,6 +112,19 @@ final class GSImageCache: @unchecked Sendable {
     }
 }
 
+private final class GSAtomicCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func set(_ value: Bool) {
+        lock.withLock { cancelled = value }
+    }
+
+    func isSet() -> Bool {
+        lock.withLock { cancelled }
+    }
+}
+
 @Observable
 @MainActor
 final class GuideSlideStore {
@@ -125,9 +138,8 @@ final class GuideSlideStore {
     // Pending text save flush callback registered by active editor view
     @ObservationIgnored var pendingTextFlush: (() -> Void)?
 
-    // Active task cancellation flag for MP4 & Vision OCR
-    @ObservationIgnored private let taskCancelLock = NSLock()
-    @ObservationIgnored private var mp4Cancelled = false
+    // Active task cancellation flag for MP4 export (thread-safe & Swift 6 Sendable)
+    @ObservationIgnored private let mp4CancelFlag = GSAtomicCancelFlag()
 
     var snapshot: GSCoreSnapshot
     var screen: GSStudioScreen = .editor
@@ -703,6 +715,7 @@ final class GuideSlideStore {
         )
 
         let bridge = self.bridge
+        let cancelFlag = self.mp4CancelFlag
         let outPath = url.path
         // Exact match with Rust `VideoPace::seconds_per_step`: Fast=3.0, Normal=4.0, Calm=6.0
         let paceSecs: Float = switch videoPace {
@@ -720,7 +733,7 @@ final class GuideSlideStore {
                         quality: mp4Quality,
                         paceSecs: paceSecs,
                         profileId: profileId,
-                        isCancelled: { [weak self] in self?.isMp4Cancelled() ?? true }
+                        isCancelled: { cancelFlag.isSet() }
                     ) { frac, msg in
                         Task { @MainActor [weak self] in
                             guard let self, self.activeTask?.taskId == taskId else { return }
@@ -902,16 +915,7 @@ final class GuideSlideStore {
     }
 
     private func setMp4Cancelled(_ value: Bool) {
-        taskCancelLock.lock()
-        mp4Cancelled = value
-        taskCancelLock.unlock()
-    }
-
-    private func isMp4Cancelled() -> Bool {
-        taskCancelLock.lock()
-        let v = mp4Cancelled
-        taskCancelLock.unlock()
-        return v
+        mp4CancelFlag.set(value)
     }
 
     // MARK: - Automatic Updates

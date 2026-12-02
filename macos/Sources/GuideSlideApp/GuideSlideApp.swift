@@ -102,20 +102,20 @@ struct GuideSlideApp: App {
 
             CommandGroup(replacing: .pasteboard) {
                 Button("Knippen") {
-                    NSApp.sendAction(Selector(("cut:")), to: nil, from: nil)
+                    NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil)
                 }
                 .keyboardShortcut("x", modifiers: .command)
 
                 Button("Kopiëren") {
-                    NSApp.sendAction(Selector(("copy:")), to: nil, from: nil)
+                    NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
                 }
                 .keyboardShortcut("c", modifiers: .command)
 
                 Button("Plakken") {
                     if isEditingTextField {
-                        NSApp.sendAction(Selector(("paste:")), to: nil, from: nil)
+                        NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
                     } else if !store.pasteImageFromClipboard() {
-                        NSApp.sendAction(Selector(("paste:")), to: nil, from: nil)
+                        NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
                     }
                 }
                 .keyboardShortcut("v", modifiers: .command)
