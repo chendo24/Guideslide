@@ -277,6 +277,7 @@ fn looks_like_truncated_prose_label(s: &str) -> bool {
 /// Strictly clips the OCR region inside `window_rect` (never bleeds into background windows!)
 /// and requires the click to physically hit the label (or sit immediately beside an icon on the same row).
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn quick_ocr_label_at(
     shot: &RgbaImage,
     nx: f32,
@@ -284,6 +285,56 @@ pub fn quick_ocr_label_at(
     window_rect: Option<NormRect>,
 ) -> Option<(String, Option<NormRect>)> {
     let (img_w, img_h) = shot.dimensions();
+    quick_ocr_label_from_cropper(img_w, img_h, nx, ny, window_rect, |x0, y0, cw, ch| {
+        Some(imageops::crop_imm(shot, x0, y0, cw, ch).to_image())
+    })
+}
+
+/// Zero-swizzle variant of `quick_ocr_label_at` that decodes ONLY the tiny cropped tile directly
+/// from a `RawBgraFrame` (~0.05ms instead of swizzling all 33MB of a 4K frame!).
+#[cfg(windows)]
+pub fn quick_ocr_label_at_bgra(
+    bgra: &[u8],
+    img_w: u32,
+    img_h: u32,
+    nx: f32,
+    ny: f32,
+    window_rect: Option<NormRect>,
+) -> Option<(String, Option<NormRect>)> {
+    let expected = (img_w as usize)
+        .checked_mul(img_h as usize)?
+        .checked_mul(4)?;
+    if bgra.len() < expected {
+        return None;
+    }
+    let stride = (img_w as usize) * 4;
+    quick_ocr_label_from_cropper(img_w, img_h, nx, ny, window_rect, |x0, y0, cw, ch| {
+        let mut out = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        for row in 0..ch as usize {
+            let src_off = (y0 as usize + row) * stride + (x0 as usize) * 4;
+            let dst_off = row * (cw as usize) * 4;
+            let src_row = &bgra[src_off..src_off + (cw as usize) * 4];
+            let dst_row = &mut out[dst_off..dst_off + (cw as usize) * 4];
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        }
+        RgbaImage::from_raw(cw, ch, out)
+    })
+}
+
+#[cfg(windows)]
+fn quick_ocr_label_from_cropper(
+    img_w: u32,
+    img_h: u32,
+    nx: f32,
+    ny: f32,
+    window_rect: Option<NormRect>,
+    crop_rgba: impl FnOnce(u32, u32, u32, u32) -> Option<RgbaImage>,
+) -> Option<(String, Option<NormRect>)> {
     if img_w < 32 || img_h < 32 {
         return None;
     }
@@ -321,7 +372,7 @@ pub fn quick_ocr_label_at(
     let x0 = bx0 as u32;
     let y0 = by0 as u32;
 
-    let cropped = imageops::crop_imm(shot, x0, y0, cw, ch).to_image();
+    let cropped = crop_rgba(x0, y0, cw, ch)?;
     let scale = 2u32;
     let up = imageops::resize(
         &cropped,
@@ -384,8 +435,21 @@ pub fn quick_ocr_label_at(
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn quick_ocr_label_at(
     _shot: &RgbaImage,
+    _nx: f32,
+    _ny: f32,
+    _window_rect: Option<NormRect>,
+) -> Option<(String, Option<NormRect>)> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn quick_ocr_label_at_bgra(
+    _bgra: &[u8],
+    _img_w: u32,
+    _img_h: u32,
     _nx: f32,
     _ny: f32,
     _window_rect: Option<NormRect>,

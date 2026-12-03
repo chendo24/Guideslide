@@ -187,8 +187,13 @@
           </div>
         </div>
 
-        <!-- Right Action Duo -->
+        <!-- Right Action Trio -->
         <div class="header-right" id="editorHeaderActions">
+          <button type="button" class="btn btn-ghost-pill guide-lang-pill" id="btnGuideLang" data-i18n-title="guide_lang_tooltip" title="Taal van deze handleiding wijzigen of vertalen">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            <span id="guideLangCode">NL</span>
+          </button>
+
           <button type="button" class="btn btn-ghost-pill" id="btnAiMenu" popovertarget="aiPopover">
             <span class="ai-status-dot" id="aiStatusDot"></span>
             <span class="btn-hide-xs" data-i18n="ai_assistant">Schrijfhulp</span>
@@ -259,7 +264,13 @@
           <article class="craft-sheet cover-sheet" id="overviewSheet" hidden>
             <div class="cover-accent-strip" id="ovAccentLine"></div>
             <div class="cover-top-row">
-              <span class="sheet-kicker" id="ovBrandPill">HANDLEIDING</span>
+              <div class="cover-top-left">
+                <span class="sheet-kicker" id="ovBrandPill">HANDLEIDING</span>
+                <button type="button" class="cover-lang-btn" id="btnCoverLang" data-i18n-title="guide_lang_tooltip" title="Taal van deze handleiding wijzigen of vertalen">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                  <span id="coverLangLabel">Nederlands</span>
+                </button>
+              </div>
               <img id="ovLogoImg" class="cover-logo" alt="" hidden>
             </div>
             <textarea id="ovTitleInput" class="inline-field cover-title-field" rows="1" data-i18n-placeholder="cover_title_ph" placeholder="Titel van je handleiding…"></textarea>
@@ -516,6 +527,19 @@
             <span class="pop-mode-badge accent" id="popAiPrimaryBadge">Eenmalig ~1,1 GB</span>
           </span>
           <span id="popAiPrimarySub">Herschrijft elke titel, uitleg en inleiding vlot in jouw gekozen schrijfstijl (100% lokaal).</span>
+        </span>
+      </button>
+
+      <button type="button" class="pop-item" id="btnPopTranslate">
+        <span class="pop-item-icon">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        </span>
+        <span class="pop-item-text">
+          <span class="pop-item-head">
+            <strong data-i18n="translate_pop_title">Handleiding vertalen…</strong>
+            <span class="pop-mode-badge" data-i18n="translate_pop_badge">20 talen · lokaal</span>
+          </span>
+          <span data-i18n="translate_pop_desc">Zet stappen direct om of vertaal elke dia volledig lokaal met AI.</span>
         </span>
       </button>
     </div>
@@ -918,7 +942,7 @@
           <div class="update-card">
             <div class="update-card-head">
               <div>
-                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.7.6</strong>
+                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.7.7</strong>
                 <span class="update-mode-sub" id="updateInstallMode">Geïnstalleerde app</span>
               </div>
               <span class="ai-pill-status" id="updateStatusBadge">Nog niet gecontroleerd</span>
@@ -1027,6 +1051,94 @@
       <div class="modal-foot">
         <button type="button" class="btn btn-quiet" data-close-dialog="consentDialog" data-i18n="cancel">Annuleren</button>
         <button type="button" class="btn btn-ink-pill" id="btnConsentAllow" disabled data-i18n="consent_allow_btn">Toestemming geven &amp; starten</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- PER-GUIDE LANGUAGE & LOCAL TRANSLATION DIALOG -->
+  <dialog id="translateDialog" closedby="any" aria-labelledby="translateTitle">
+    <div class="modal-shell modal-md">
+      <div class="modal-head">
+        <div class="translate-head-title">
+          <span class="translate-globe-icon" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          </span>
+          <div>
+            <h2 id="translateTitle" data-i18n="translate_title">Taal van deze handleiding</h2>
+            <p class="modal-sub" data-i18n="translate_sub">Wijzig de taal of maak direct een vertaalde versie — 100% lokaal op je pc.</p>
+          </div>
+        </div>
+        <button type="button" class="icon-btn" data-close-dialog="translateDialog" aria-label="Sluiten">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-body translate-body">
+        <div class="translate-lang-row">
+          <div class="translate-from-box">
+            <span class="translate-lang-kicker" data-i18n="translate_current">Huidige taal</span>
+            <strong id="translateCurrentLang" class="translate-current-pill">Nederlands</strong>
+          </div>
+          <span class="translate-arrow" aria-hidden="true">→</span>
+          <div class="field-group translate-to-box">
+            <label for="translateTargetLang" data-i18n="translate_target">Doeltaal</label>
+            <select id="translateTargetLang" class="input craft-select" autofocus>
+              <button><selectedcontent></selectedcontent></button>
+            </select>
+          </div>
+        </div>
+
+        <div class="translate-modes" role="radiogroup" aria-label="Vertaalmethode">
+          <label class="preset-card translate-mode-card" id="translateModeAiCard">
+            <input type="radio" name="translateMode" value="ai" id="translateModeAi">
+            <div class="preset-card-body">
+              <div class="preset-card-head">
+                <strong data-i18n="translate_mode_ai_title">Volledig vertalen met lokale AI</strong>
+                <span class="preset-state-pill" id="translateAiBadge" data-i18n="translate_mode_ai_badge">Aanbevolen · 100% lokaal</span>
+              </div>
+              <span data-i18n="translate_mode_ai_desc">Vertaalt voorblad, alle dia's, eigen notities en tips natuurlijk. Knopnamen op het scherm ('Opslaan') blijven exact behouden.</span>
+            </div>
+          </label>
+
+          <div class="translate-ai-notice" id="translateAiNotice" hidden>
+            <span data-i18n="translate_ai_missing">Download eenmalig de lokale schrijfhulp om complete teksten en notities lokaal te vertalen.</span>
+            <button type="button" class="btn btn-surface btn-xs" id="btnTranslateInstallAi" data-i18n="translate_ai_download_btn">Lokale AI downloaden…</button>
+          </div>
+
+          <label class="preset-card translate-mode-card">
+            <input type="radio" name="translateMode" value="quick" id="translateModeQuick">
+            <div class="preset-card-body">
+              <div class="preset-card-head">
+                <strong data-i18n="translate_mode_quick_title">Snel omzetten zonder AI</strong>
+                <span class="preset-state-pill" data-i18n="translate_mode_quick_badge">Direct · &lt;1 sec</span>
+              </div>
+              <span data-i18n="translate_mode_quick_desc">Zet automatisch opgenomen klik-, typ-, sleep- en sneltoetsstappen en Windows-appnamen direct om. Eigen notities en tips blijven ongewijzigd.</span>
+            </div>
+          </label>
+
+          <label class="preset-card translate-mode-card">
+            <input type="radio" name="translateMode" value="meta" id="translateModeMeta">
+            <div class="preset-card-body">
+              <div class="preset-card-head">
+                <strong data-i18n="translate_mode_meta_title">Alleen taal voor export &amp; verder opnemen</strong>
+              </div>
+              <span data-i18n="translate_mode_meta_desc">Past alleen de taalkoppen bij Word/PDF/PPTX/HTML-export en nieuw op te nemen dia's aan. Bestaande teksten blijven exact zoals ze zijn.</span>
+            </div>
+          </label>
+        </div>
+
+        <label class="translate-copy-card">
+          <input type="checkbox" id="translateCreateCopy">
+          <div class="translate-copy-text">
+            <strong data-i18n="translate_copy_title">Opslaan als nieuwe vertaalde kopie in Bibliotheek</strong>
+            <span data-i18n="translate_copy_desc">Je originele handleiding blijft ongewijzigd bewaard en de kopie krijgt automatisch de taalcode (bijv. [EN]).</span>
+          </div>
+        </label>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn btn-quiet" data-close-dialog="translateDialog" data-i18n="cancel">Annuleren</button>
+        <button type="button" class="btn btn-ink-pill" id="btnTranslateApply" data-i18n="translate_apply_quick">Toepassen</button>
       </div>
     </div>
   </dialog>

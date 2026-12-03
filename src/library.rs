@@ -62,6 +62,7 @@ pub struct LibraryEntry {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+    pub language: String,
     pub step_count: usize,
     pub updated_at: DateTime<Local>,
     pub updated_label: String,
@@ -147,12 +148,14 @@ pub fn list_library() -> Vec<LibraryEntry> {
             .any(|s| Project::resolve_screenshot_path(&dir, s).is_some_and(|p| p.exists()));
         let updated_label = proj.updated_at.format("%d-%m-%Y %H:%M").to_string();
 
+        let language = proj.effective_language().to_string();
         items.push(LibraryEntry {
             dir_name,
             path: dir.to_string_lossy().to_string(),
             id: proj.id,
             title: proj.title,
             subtitle: proj.subtitle,
+            language,
             step_count: proj.steps.len(),
             updated_at: proj.updated_at,
             updated_label,
@@ -195,16 +198,8 @@ pub fn load_guide_by_dir_name(dir_name: &str) -> Result<(Project, PathBuf), Stri
     Project::load_from_file(&proj_file)
 }
 
-pub fn duplicate_guide(dir_name: &str) -> Result<(Project, PathBuf), String> {
-    let (mut orig, orig_dir) = load_guide_by_dir_name(dir_name)?;
-    let stamp = Local::now().format("%Y%m%d_%H%M%S");
-    let new_title = format!("{} (kopie)", orig.title);
-    let new_id = uuid::Uuid::new_v4().to_string();
-    let short_id = &new_id[..6];
-    let new_dir = library_root_dir().join(format!("{}_{stamp}_{short_id}", slugify(&orig.title)));
+fn copy_screenshots_dir(orig_dir: &Path, new_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(new_dir.join("screenshots")).map_err(|e| e.to_string())?;
-
-    // Copy screenshots cleanly (including pre-generated .thumbs cache when present)
     let src_shots = orig_dir.join("screenshots");
     if src_shots.exists() {
         if let Ok(read) = fs::read_dir(&src_shots) {
@@ -233,12 +228,87 @@ pub fn duplicate_guide(dir_name: &str) -> Result<(Project, PathBuf), String> {
             }
         }
     }
+    Ok(())
+}
+
+/// Strips a trailing ` (XX)` ISO language tag if `XX` is one of the 20 supported language codes
+/// (e.g. `"Factuur versturen (EN)"` -> `"Factuur versturen"`).
+pub fn strip_lang_tag_suffix(title: &str) -> &str {
+    let trimmed = title.trim_end();
+    if let Some(base) = trimmed.strip_suffix(')') {
+        if let Some((prefix, tag)) = base.rsplit_once(" (") {
+            let tag_low = tag.trim().to_ascii_lowercase();
+            if crate::i18n::SUPPORTED_LANGUAGES
+                .iter()
+                .any(|l| l.code == tag_low)
+            {
+                let clean = prefix.trim_end();
+                if !clean.is_empty() {
+                    return clean;
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+/// Appends a clean uppercase ISO language tag (`"Factuur versturen"` + `"en"` -> `"Factuur versturen (EN)"`),
+/// replacing any prior language tag so repeated translations never stack ` (EN) (DE)`.
+pub fn append_lang_tag_suffix(title: &str, target_lang: &str) -> String {
+    let code = crate::i18n::language_meta(target_lang).code;
+    let base = strip_lang_tag_suffix(title);
+    format!("{base} ({})", code.to_ascii_uppercase())
+}
+
+pub fn duplicate_guide(dir_name: &str) -> Result<(Project, PathBuf), String> {
+    let (mut orig, orig_dir) = load_guide_by_dir_name(dir_name)?;
+    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let new_title = format!("{} (kopie)", orig.title);
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let short_id = &new_id[..6];
+    let new_dir = library_root_dir().join(format!("{}_{stamp}_{short_id}", slugify(&orig.title)));
+    copy_screenshots_dir(&orig_dir, &new_dir)?;
 
     orig.id = new_id;
     orig.title = new_title;
     orig.created_at = Local::now();
     orig.save_to_dir(&new_dir)?;
     Ok((orig, new_dir))
+}
+
+/// Duplicates an in-memory `Project` (plus all screenshots & `.thumbs/` from `source_dir`) into
+/// `dest_root` as a new translated copy tagged with ` (XX)` and `language = target_lang`.
+pub fn duplicate_project_as_translation_into(
+    source_project: &Project,
+    source_dir: &Path,
+    dest_root: &Path,
+    target_lang: &str,
+) -> Result<(Project, PathBuf), String> {
+    let lang = crate::i18n::language_meta(target_lang).code;
+    let mut copy = source_project.clone();
+    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let short_id = &new_id[..6];
+    let base_title = strip_lang_tag_suffix(&copy.title).to_string();
+    let new_dir = dest_root.join(format!("{}_{lang}_{stamp}_{short_id}", slugify(&base_title)));
+    copy_screenshots_dir(source_dir, &new_dir)?;
+
+    copy.id = new_id;
+    copy.title = append_lang_tag_suffix(&base_title, lang);
+    copy.language = lang.to_string();
+    copy.created_at = Local::now();
+    copy.save_to_dir(&new_dir)?;
+    Ok((copy, new_dir))
+}
+
+/// Duplicates the currently open guide into the user's Library as a translated copy (`Handleiding (EN)`),
+/// preserving the original guide completely untouched.
+pub fn duplicate_project_as_translation(
+    source_project: &Project,
+    source_dir: &Path,
+    target_lang: &str,
+) -> Result<(Project, PathBuf), String> {
+    duplicate_project_as_translation_into(source_project, source_dir, &library_root_dir(), target_lang)
 }
 
 pub fn delete_guide(dir_name: &str) -> Result<(), String> {
@@ -409,5 +479,36 @@ mod tests {
         remove_thumbnails_for_shot(&shot);
         assert!(read_cached_thumbnail_jpg(&shot, "").is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_project_as_translation_copies_screenshots_thumbs_and_replaces_lang_tag() {
+        let root = std::env::temp_dir().join(format!("gs_trans_copy_{}", uuid::Uuid::new_v4()));
+        let src_dir = root.join("src_guide");
+        fs::create_dir_all(src_dir.join("screenshots")).unwrap();
+
+        let mut proj = Project::new_localized("Factuur versturen (EN)", BrandingConfig::default(), "en");
+        let shot = src_dir.join("screenshots").join("step_1.png");
+        let img = image::RgbaImage::from_pixel(320, 180, image::Rgba([20, 80, 200, 255]));
+        img.save(&shot).unwrap();
+        encode_and_cache_thumbnail_from_rgba(&img, &shot, 160, 90, "", 82).unwrap();
+        let mut s = crate::model::Step::new_manual("Click Save", "Click Save.");
+        s.screenshot_file = Some("screenshots/step_1.png".to_string());
+        proj.steps.push(s);
+        proj.save_to_dir(&src_dir).unwrap();
+
+        let (copy, copy_dir) = duplicate_project_as_translation_into(&proj, &src_dir, &root, "de")
+            .expect("translation copy");
+        assert_ne!(copy.id, proj.id);
+        assert_eq!(copy.title, "Factuur versturen (DE)");
+        assert_eq!(copy.language, "de");
+        let copied_shot = copy_dir.join("screenshots").join("step_1.png");
+        assert!(copied_shot.is_file());
+        assert!(read_cached_thumbnail_jpg(&copied_shot, "").is_some());
+
+        // Original remains completely untouched
+        assert_eq!(proj.title, "Factuur versturen (EN)");
+        assert_eq!(proj.language, "en");
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -18,7 +18,7 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.7.6',
+  appVersion: '0.7.7',
   installModeLabel: '',
   isMsix: false,
   isElevated: false,
@@ -518,6 +518,8 @@ window.__gs_receive = function (msg) {
         openDialogSafe(document.getElementById('exportDialog'));
       } else if (data.modal === 'settings') {
         openSettingsModal(data.stab || 'branding');
+      } else if (data.modal === 'translate') {
+        openTranslateDialog();
       } else if (data.popover === 'ai') {
         requestAnimationFrame(() => showPopoverSafe('aiPopover'));
       } else if (data.open_select) {
@@ -817,6 +819,7 @@ function renderAll() {
   document.getElementById('libCountChip').textContent = state.library.length;
 
   syncAiMenuState();
+  syncGuideLanguageIndicators();
   syncHistoryButtons();
   renderUpdateIndicators();
   const adminPill = document.getElementById('adminModePill');
@@ -830,6 +833,10 @@ function renderAll() {
   renderEditor();
   if (document.getElementById('settingsDialog')?.open) {
     syncSettingsDialogValues();
+  }
+  if (document.getElementById('translateDialog')?.open) {
+    syncTranslateDialogAiState();
+    syncTranslateDialogCta();
   }
   syncExportDialogValues();
 }
@@ -885,6 +892,106 @@ function syncAiMenuState() {
       'Herschrijft elke titel, uitleg en inleiding vlot in jouw schrijfstijl (100% lokaal).'
     );
   }
+}
+
+function resolveGuideLanguage() {
+  const raw = (state.project?.language || '').trim().toLowerCase();
+  if (raw && raw !== 'auto') return raw.split(/[-_]/)[0];
+  return resolveActiveLangForUi();
+}
+
+function syncGuideLanguageIndicators() {
+  const code = resolveGuideLanguage();
+  const meta = window.GS_I18N?.getLangMeta
+    ? window.GS_I18N.getLangMeta(code)
+    : { code, native: code.toUpperCase() };
+  const hdrCode = document.getElementById('guideLangCode');
+  const hdrBtn = document.getElementById('btnGuideLang');
+  const covLbl = document.getElementById('coverLangLabel');
+  if (hdrCode) hdrCode.textContent = meta.code.toUpperCase();
+  if (hdrBtn) {
+    hdrBtn.title = `${t('guide_lang_tooltip', 'Taal van deze handleiding wijzigen of vertalen')} (${meta.native})`;
+  }
+  if (covLbl) covLbl.textContent = meta.native;
+}
+
+function syncTranslateDialogCta() {
+  const btn = document.getElementById('btnTranslateApply');
+  if (!btn) return;
+  const mode = document.querySelector('input[name="translateMode"]:checked')?.value || 'quick';
+  const copy = Boolean(document.getElementById('translateCreateCopy')?.checked);
+  let base =
+    mode === 'ai'
+      ? t('translate_apply_ai', 'Vertalen met AI')
+      : mode === 'meta'
+        ? t('translate_apply_meta', 'Taal instellen')
+        : t('translate_apply_quick', 'Snel omzetten');
+  if (copy) {
+    base += t('translate_apply_copy_suffix', ' (kopie)');
+  }
+  btn.textContent = base;
+}
+
+function syncTranslateDialogAiState() {
+  const preset = state.settings?.ai?.builtin_preset || 'Qwen15B';
+  const aiReady = state.aiInstalledPresets.includes(preset);
+  const aiRadio = document.getElementById('translateModeAi');
+  const aiCard = document.getElementById('translateModeAiCard');
+  const aiNotice = document.getElementById('translateAiNotice');
+  const aiBadge = document.getElementById('translateAiBadge');
+  if (aiRadio) aiRadio.disabled = !aiReady;
+  if (aiCard) aiCard.classList.toggle('is-disabled', !aiReady);
+  if (aiNotice) aiNotice.hidden = aiReady;
+  if (aiBadge) {
+    aiBadge.classList.toggle('ready', aiReady);
+    aiBadge.textContent = aiReady
+      ? t('translate_mode_ai_badge', 'Aanbevolen · 100% lokaal')
+      : t('translate_mode_ai_badge_missing', 'AI niet gedownload');
+  }
+  return aiReady;
+}
+
+function openTranslateDialog() {
+  if (!state.project || state.recording) return;
+  flushAllPendingSaves();
+  const dlg = document.getElementById('translateDialog');
+  const sel = document.getElementById('translateTargetLang');
+  const currentCode = resolveGuideLanguage();
+  const currentMeta = window.GS_I18N?.getLangMeta
+    ? window.GS_I18N.getLangMeta(currentCode)
+    : { code: currentCode, native: currentCode.toUpperCase() };
+
+  const curEl = document.getElementById('translateCurrentLang');
+  if (curEl) curEl.textContent = `${currentMeta.native} (${currentMeta.code.toUpperCase()})`;
+
+  if (window.GS_I18N?.populateGuideLanguageSelect) {
+    window.GS_I18N.populateGuideLanguageSelect(sel);
+  }
+  if (sel) {
+    const appLang = resolveActiveLangForUi();
+    const suggested =
+      appLang !== currentMeta.code
+        ? appLang
+        : currentMeta.code === 'nl'
+          ? 'en'
+          : 'nl';
+    sel.value = suggested;
+  }
+
+  const aiReady = syncTranslateDialogAiState();
+  const aiRadio = document.getElementById('translateModeAi');
+  const quickRadio = document.getElementById('translateModeQuick');
+  if (aiReady && aiRadio) {
+    aiRadio.checked = true;
+  } else if (quickRadio) {
+    quickRadio.checked = true;
+  }
+
+  const copyCb = document.getElementById('translateCreateCopy');
+  if (copyCb) copyCb.checked = false;
+
+  syncTranslateDialogCta();
+  openDialogSafe(dlg);
 }
 
 function renderRecorderPill() {
@@ -977,10 +1084,17 @@ function renderLibrary() {
            <span>${escapeHtml(t('empty_page', 'Lege pagina'))}</span>
          </div>`;
 
+    const itemLang = (item.language || '').trim().toLowerCase();
+    const langMeta = itemLang && window.GS_I18N?.getLangMeta ? window.GS_I18N.getLangMeta(itemLang) : null;
+    const langBadgeHtml = itemLang
+      ? `<span class="guide-lang-pill-card" title="${escapeHtml(langMeta ? langMeta.native : itemLang.toUpperCase())}">${escapeHtml(itemLang.toUpperCase())}</span>`
+      : '';
+
     card.innerHTML = `
       <div class="guide-cover${item.has_cover ? ' is-loading' : ''}">
         ${coverHtml}
         <span class="guide-step-pill">${item.step_count} ${escapeHtml(diaWord(item.step_count))}</span>
+        ${langBadgeHtml}
         <div class="guide-hover-actions">
           <button type="button" class="guide-float-btn" data-dup title="Dupliceren" aria-label="Dupliceren">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -2943,6 +3057,37 @@ function wireEvents() {
   document.getElementById('btnPopAiSettings').addEventListener('click', () => {
     hidePopoverSafe('aiPopover');
     openSettingsModal('ai');
+  });
+  document.getElementById('btnPopTranslate')?.addEventListener('click', () => {
+    hidePopoverSafe('aiPopover');
+    openTranslateDialog();
+  });
+
+  // Per-Guide Language & Local Translation Triggers + Dialog
+  document.getElementById('btnGuideLang')?.addEventListener('click', openTranslateDialog);
+  document.getElementById('btnCoverLang')?.addEventListener('click', openTranslateDialog);
+  document.getElementById('btnTranslateInstallAi')?.addEventListener('click', () => {
+    closeDialogAnimated(document.getElementById('translateDialog'));
+    openSettingsModal('ai');
+  });
+  document.querySelectorAll('input[name="translateMode"]').forEach((r) => {
+    r.addEventListener('change', syncTranslateDialogCta);
+  });
+  document.getElementById('translateCreateCopy')?.addEventListener('change', syncTranslateDialogCta);
+  document.getElementById('btnTranslateApply')?.addEventListener('click', () => {
+    const dlg = document.getElementById('translateDialog');
+    const targetLang = document.getElementById('translateTargetLang')?.value || 'en';
+    const mode = document.querySelector('input[name="translateMode"]:checked')?.value || 'quick';
+    const createCopy = Boolean(document.getElementById('translateCreateCopy')?.checked);
+    flushAllPendingSaves();
+    closeDialogAnimated(dlg);
+    if (mode === 'ai') {
+      sendIpc('translate_guide_ai', { language: targetLang, create_copy: createCopy });
+    } else if (mode === 'meta') {
+      sendIpc('set_guide_language', { language: targetLang, convert_steps: false, create_copy: createCopy });
+    } else {
+      sendIpc('set_guide_language', { language: targetLang, convert_steps: true, create_copy: createCopy });
+    }
   });
 
   // Modals Open

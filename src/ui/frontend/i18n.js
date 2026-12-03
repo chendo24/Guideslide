@@ -165,6 +165,31 @@
       admin_msix_hint: "Gebruik tijdens het opnemen de cameraknop voor een losse foto, of klik in het Startmenu met rechts op GuideSlide → 'Als administrator uitvoeren'.",
       admin_elevated_dnd_hint: "In beheerdersmodus blokkeert Windows het slepen van bestanden vanuit Verkenner. Gebruik in plaats daarvan 'Handleiding importeren…' of 'Andere foto'.",
       rec_elevated_pill: 'Beheervenster actief — klik op de camera voor een dia',
+      guide_lang_tooltip: 'Taal van deze handleiding wijzigen of vertalen',
+      translate_pop_title: 'Handleiding vertalen…',
+      translate_pop_badge: '20 talen · lokaal',
+      translate_pop_desc: 'Zet stappen direct om of vertaal elke dia volledig lokaal met AI.',
+      translate_title: 'Taal van deze handleiding',
+      translate_sub: 'Wijzig de taal of maak direct een vertaalde versie — 100% lokaal op je pc.',
+      translate_current: 'Huidige taal',
+      translate_target: 'Doeltaal',
+      translate_mode_ai_title: 'Volledig vertalen met lokale AI',
+      translate_mode_ai_badge: 'Aanbevolen · 100% lokaal',
+      translate_mode_ai_badge_missing: 'AI niet gedownload',
+      translate_mode_ai_desc: "Vertaalt voorblad, alle dia's, eigen notities en tips natuurlijk. Knopnamen op het scherm ('Opslaan') blijven exact behouden.",
+      translate_ai_missing: 'Download eenmalig de lokale schrijfhulp om complete teksten en notities lokaal te vertalen.',
+      translate_ai_download_btn: 'Lokale AI downloaden…',
+      translate_mode_quick_title: 'Snel omzetten zonder AI',
+      translate_mode_quick_badge: 'Direct · <1 sec',
+      translate_mode_quick_desc: 'Zet automatisch opgenomen klik-, typ-, sleep- en sneltoetsstappen en Windows-appnamen direct om. Eigen notities en tips blijven ongewijzigd.',
+      translate_mode_meta_title: 'Alleen taal voor export & verder opnemen',
+      translate_mode_meta_desc: 'Past alleen de taalkoppen bij Word/PDF/PPTX/HTML-export en nieuw op te nemen dia\'s aan. Bestaande teksten blijven exact zoals ze zijn.',
+      translate_copy_title: 'Opslaan als nieuwe vertaalde kopie in Bibliotheek',
+      translate_copy_desc: 'Je originele handleiding blijft ongewijzigd bewaard en de kopie krijgt automatisch de taalcode (bijv. [EN]).',
+      translate_apply_ai: 'Vertalen met AI',
+      translate_apply_quick: 'Snel omzetten',
+      translate_apply_meta: 'Taal instellen',
+      translate_apply_copy_suffix: ' (kopie)',
     },
 
     en: {
@@ -303,6 +328,31 @@
       admin_msix_hint: "Use the camera button on the recording bar for a manual slide, or right-click GuideSlide in Start → 'Run as administrator'.",
       admin_elevated_dnd_hint: "While elevated, Windows blocks drag-and-drop from File Explorer. Use 'Import guide…' or 'Replace image' instead.",
       rec_elevated_pill: 'Admin window active — click the camera button for a slide',
+      guide_lang_tooltip: 'Change or translate the language of this guide',
+      translate_pop_title: 'Translate guide…',
+      translate_pop_badge: '20 languages · local',
+      translate_pop_desc: 'Convert recorded steps instantly or translate every slide locally with AI.',
+      translate_title: 'Guide language & translation',
+      translate_sub: 'Change the language or create a translated copy — 100% locally on your PC.',
+      translate_current: 'Current language',
+      translate_target: 'Target language',
+      translate_mode_ai_title: 'Full translation with local AI',
+      translate_mode_ai_badge: 'Recommended · 100% local',
+      translate_mode_ai_badge_missing: 'AI not downloaded',
+      translate_mode_ai_desc: "Translates the cover page, every slide, custom notes, and tips naturally while keeping quoted on-screen labels ('Save') verbatim.",
+      translate_ai_missing: 'Download the local writing assistant once to translate full guides and custom notes offline.',
+      translate_ai_download_btn: 'Download local AI…',
+      translate_mode_quick_title: 'Quick convert without AI',
+      translate_mode_quick_badge: 'Instant · <1 sec',
+      translate_mode_quick_desc: 'Instantly rewrites recorded click, typing, drag, and shortcut steps plus Windows app names. Custom notes and tips stay untouched.',
+      translate_mode_meta_title: 'Language for exports & new steps only',
+      translate_mode_meta_desc: 'Updates Word/PDF/PPTX/HTML export headings and future recorded steps without changing existing slide text.',
+      translate_copy_title: 'Save as a new translated copy in Library',
+      translate_copy_desc: 'Keeps your original guide intact and automatically appends the language tag (e.g. [EN]).',
+      translate_apply_ai: 'Translate with AI',
+      translate_apply_quick: 'Quick convert',
+      translate_apply_meta: 'Set language',
+      translate_apply_copy_suffix: ' (copy)',
     },
 
     de: {
@@ -339,6 +389,25 @@
       export_settings: 'Einstellungen exportieren', import_settings: 'Importieren…', cancel: 'Abbrechen', save_close: 'Speichern & Schließen', confirm_title: 'Bestätigen',
       drop_title: 'Loslassen zum Öffnen in GuideSlide', drop_sub: 'Unterstützt .guideslide, .gsconfig und Bilder (.png / .jpg)',
       check_updates: 'Nach Updates suchen', settings_saved_title: 'Einstellungen gespeichert', settings_saved_msg: 'Deine Einstellungen wurden übernommen.',
+      guide_lang_tooltip: 'Sprache dieser Anleitung ändern oder übersetzen',
+      translate_pop_title: 'Anleitung übersetzen…',
+      translate_pop_badge: '20 Sprachen · lokal',
+      translate_pop_desc: 'Schritte sofort umstellen oder jede Folie komplett lokal mit KI übersetzen.',
+      translate_title: 'Sprache dieser Anleitung',
+      translate_sub: 'Sprache ändern oder eine übersetzte Kopie erstellen — 100% lokal auf deinem PC.',
+      translate_current: 'Aktuelle Sprache',
+      translate_target: 'Zielsprache',
+      translate_mode_ai_title: 'Vollständig mit lokaler KI übersetzen',
+      translate_mode_ai_badge: 'Empfohlen · 100% lokal',
+      translate_mode_ai_badge_missing: 'KI nicht geladen',
+      translate_mode_quick_title: 'Schnell umstellen ohne KI',
+      translate_mode_quick_badge: 'Sofort · <1 Sek.',
+      translate_mode_meta_title: 'Nur Sprache für Export & weitere Aufnahme',
+      translate_copy_title: 'Als neue übersetzte Kopie in der Bibliothek speichern',
+      translate_apply_ai: 'Mit KI übersetzen',
+      translate_apply_quick: 'Schnell umstellen',
+      translate_apply_meta: 'Sprache festlegen',
+      translate_apply_copy_suffix: ' (Kopie)',
     },
 
     fr: {
@@ -375,6 +444,25 @@
       export_settings: 'Exporter les paramètres', import_settings: 'Importer…', cancel: 'Annuler', save_close: 'Enregistrer', confirm_title: 'Confirmer',
       drop_title: 'Déposez pour ouvrir dans GuideSlide', drop_sub: 'Prend en charge .guideslide, .gsconfig et images (.png / .jpg)',
       check_updates: 'Vérifier les mises à jour', settings_saved_title: 'Paramètres enregistrés', settings_saved_msg: 'Vos préférences sont appliquées.',
+      guide_lang_tooltip: 'Changer ou traduire la langue de ce guide',
+      translate_pop_title: 'Traduire le guide…',
+      translate_pop_badge: '20 langues · local',
+      translate_pop_desc: 'Convertit les étapes instantanément ou traduit chaque diapo localement avec l’IA.',
+      translate_title: 'Langue de ce guide',
+      translate_sub: 'Changez la langue ou créez une copie traduite — 100% en local sur votre PC.',
+      translate_current: 'Langue actuelle',
+      translate_target: 'Langue cible',
+      translate_mode_ai_title: 'Traduction complète avec l’IA locale',
+      translate_mode_ai_badge: 'Recommandé · 100% local',
+      translate_mode_ai_badge_missing: 'IA non téléchargée',
+      translate_mode_quick_title: 'Conversion rapide sans IA',
+      translate_mode_quick_badge: 'Instantané · <1 s',
+      translate_mode_meta_title: 'Langue pour l’export et la suite uniquement',
+      translate_copy_title: 'Enregistrer comme copie traduite dans la Bibliothèque',
+      translate_apply_ai: 'Traduire avec l’IA',
+      translate_apply_quick: 'Convertir',
+      translate_apply_meta: 'Définir la langue',
+      translate_apply_copy_suffix: ' (copie)',
     },
 
     es: {
@@ -692,11 +780,37 @@
     selectEl.value = prev;
   }
 
+  function getLangMeta(code) {
+    const norm = resolveLang(code);
+    return LANG_META.find((m) => m.code === norm) || LANG_META[1];
+  }
+
+  function populateGuideLanguageSelect(selectEl) {
+    if (!selectEl) return;
+    if (selectEl.dataset.populated === '1' && selectEl.options.length === LANG_META.length) {
+      return;
+    }
+    const prev = selectEl.value || 'en';
+    selectEl.innerHTML = '<button><selectedcontent></selectedcontent></button>';
+    LANG_META.forEach((m) => {
+      const opt = document.createElement('option');
+      opt.value = m.code;
+      opt.textContent = `${m.native} (${m.code.toUpperCase()})`;
+      selectEl.appendChild(opt);
+    });
+    selectEl.dataset.populated = '1';
+    if (LANG_META.some((m) => m.code === prev)) {
+      selectEl.value = prev;
+    }
+  }
+
   window.GS_I18N = {
     LANG_META,
     t,
     getLang: () => activeLang,
+    getLangMeta,
     applyDomTranslations,
     populateLanguageSelect,
+    populateGuideLanguageSelect,
   };
 })();

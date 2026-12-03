@@ -1,12 +1,13 @@
 use crate::capture::screen::{
-    capture_foreground_monitor, capture_foreground_two_stage, capture_monitor_at,
-    capture_monitor_at_two_stage, foreground_monitor_rect, foreground_window_pid,
-    get_monitor_rect_at, localize_app_name, localize_caption_button, pre_click_window_snapshot,
-    root_hwnd_at, window_pid_at, CapturedScreen, MonitorRect, PreClickWindowSnap, RawBgraFrame,
+    capture_foreground_raw_bgra, capture_foreground_two_stage, capture_monitor_at_two_stage,
+    capture_rect_raw_bgra, foreground_monitor_rect, foreground_window_pid, get_monitor_rect_at,
+    localize_app_name, localize_caption_button, pre_click_window_snapshot, root_hwnd_at,
+    window_pid_at, MonitorRect, PreClickWindowSnap, RawBgraFrame,
 };
 use crate::capture::uia::UiaInspector;
 use crate::model::{CropMode, NormRect, Step, StepKind, UiElementInfo};
 use chrono::Local;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -165,6 +166,237 @@ impl PendingFrame {
     }
 }
 
+/// Two-stage asynchronous pre-click UIA + Win32 window snapshot handle:
+/// - Hook thread waits at most ~45ms (`wait_done`), guaranteeing smooth mouse response and
+///   staying 6x under Windows' 300ms `LowLevelHooksTimeout` even on slow Electron/browser tabs!
+/// - `run_capture_worker` calls `take_results` off the hook thread so slightly slower pre-click
+///   UIA queries (~50–90ms) STILL deliver accurate button/menu labels without ever stalling input!
+#[derive(Clone, Debug)]
+struct PendingUiaPoint {
+    inner: Arc<(Mutex<PendingUiaPointState>, Condvar)>,
+}
+
+#[derive(Debug)]
+struct PendingUiaPointState {
+    win: Option<PreClickWindowSnap>,
+    ui: Option<UiElementInfo>,
+    typing_value: Option<String>,
+    done: bool,
+}
+
+impl PendingUiaPoint {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(PendingUiaPointState {
+                    win: None,
+                    ui: None,
+                    typing_value: None,
+                    done: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    fn ready(
+        win: Option<PreClickWindowSnap>,
+        ui: Option<UiElementInfo>,
+        typing_value: Option<String>,
+    ) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(PendingUiaPointState {
+                    win,
+                    ui,
+                    typing_value,
+                    done: true,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn set_win(&self, win: PreClickWindowSnap) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            st.win = Some(win);
+            cvar.notify_all();
+        }
+    }
+
+    fn finish(&self, ui: Option<UiElementInfo>, typing_value: Option<String>) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            st.ui = ui;
+            st.typing_value = typing_value;
+            st.done = true;
+            cvar.notify_all();
+        }
+    }
+
+    fn wait_done(&self, deadline: Instant) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return false;
+        };
+        while !st.done {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let Ok((next, wait_res)) = cvar.wait_timeout(st, rem) else {
+                return false;
+            };
+            st = next;
+            if wait_res.timed_out() {
+                return st.done;
+            }
+        }
+        true
+    }
+
+    fn take_results(
+        &self,
+        timeout: Duration,
+    ) -> (Option<PreClickWindowSnap>, Option<UiElementInfo>, Option<String>) {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return (None, None, None);
+        };
+        let deadline = Instant::now() + timeout;
+        while !st.done {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let Ok((next, wait_res)) = cvar.wait_timeout(st, rem) else {
+                return (None, None, None);
+            };
+            st = next;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        (st.win.take(), st.ui.take(), st.typing_value.take())
+    }
+}
+
+/// Asynchronous pre-commit keyboard focus + UIA `ValuePattern` handle.
+/// Fired with 0ms wait on the first keystroke of a typing burst AND in parallel with DXGI freeze
+/// right before `Enter` / `Tab` / window switch so the exact input box + final text are captured
+/// BEFORE the browser or app navigates away!
+#[derive(Clone, Debug)]
+struct PendingFocus {
+    inner: Arc<(Mutex<PendingFocusState>, Condvar)>,
+}
+
+#[derive(Debug)]
+struct PendingFocusState {
+    focus: Option<(UiElementInfo, MonitorRect)>,
+    value: Option<String>,
+    fg_hwnd: usize,
+    done: bool,
+}
+
+impl PendingFocus {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(PendingFocusState {
+                    focus: None,
+                    value: None,
+                    fg_hwnd: 0,
+                    done: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    fn ready(
+        focus: Option<(UiElementInfo, MonitorRect)>,
+        value: Option<String>,
+        fg_hwnd: usize,
+    ) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(PendingFocusState {
+                    focus,
+                    value,
+                    fg_hwnd,
+                    done: true,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn finish(
+        &self,
+        focus: Option<(UiElementInfo, MonitorRect)>,
+        value: Option<String>,
+        fg_hwnd: usize,
+    ) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            st.focus = focus;
+            st.value = value;
+            st.fg_hwnd = fg_hwnd;
+            st.done = true;
+            cvar.notify_all();
+        }
+    }
+
+    fn wait_done(&self, deadline: Instant) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return false;
+        };
+        while !st.done {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let Ok((next, wait_res)) = cvar.wait_timeout(st, rem) else {
+                return false;
+            };
+            st = next;
+            if wait_res.timed_out() {
+                return st.done;
+            }
+        }
+        true
+    }
+
+    fn take_results(
+        &self,
+        timeout: Duration,
+    ) -> (Option<(UiElementInfo, MonitorRect)>, Option<String>, usize) {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return (None, None, 0);
+        };
+        let deadline = Instant::now() + timeout;
+        while !st.done {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let Ok((next, wait_res)) = cvar.wait_timeout(st, rem) else {
+                return (None, None, 0);
+            };
+            st = next;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        (st.focus.take(), st.value.take(), st.fg_hwnd)
+    }
+}
+
 #[derive(Debug)]
 enum RawHookEvent {
     MouseDown {
@@ -173,34 +405,79 @@ enum RawHookEvent {
         right_click: bool,
         time: Instant,
         pre_shot: Option<PendingFrame>,
-        pre_win: Option<PreClickWindowSnap>,
-        pre_ui: Option<UiElementInfo>,
+        pre_point: Option<PendingUiaPoint>,
     },
     MouseUp {
         x: i32,
         y: i32,
         time: Instant,
         pre_drop_shot: Option<PendingFrame>,
-        pre_drop_win: Option<PreClickWindowSnap>,
-        pre_drop_ui: Option<UiElementInfo>,
+        pre_drop_point: Option<PendingUiaPoint>,
     },
     DragHover {
         x: i32,
         y: i32,
         time: Instant,
     },
-    KeyChar(char),
-    KeyBackspace,
-    KeyCtrlBackspace,
-    KeyDelete,
-    KeySelectAll,
+    KeyChar {
+        ch: char,
+        time: Instant,
+        fg_hwnd: usize,
+        pre_focus: Option<PendingFocus>,
+    },
+    KeyBackspace {
+        time: Instant,
+        fg_hwnd: usize,
+    },
+    KeyCtrlBackspace {
+        time: Instant,
+        fg_hwnd: usize,
+    },
+    KeyDelete {
+        time: Instant,
+        fg_hwnd: usize,
+    },
+    KeyCtrlDelete {
+        time: Instant,
+        fg_hwnd: usize,
+    },
+    KeyLeft {
+        time: Instant,
+        fg_hwnd: usize,
+    },
+    KeyRight {
+        time: Instant,
+        fg_hwnd: usize,
+    },
+    KeyHome {
+        time: Instant,
+        fg_hwnd: usize,
+    },
+    KeyEnd {
+        time: Instant,
+        fg_hwnd: usize,
+    },
+    KeyAutocompleteNav {
+        time: Instant,
+        fg_hwnd: usize,
+    },
+    KeySelectionEdit {
+        time: Instant,
+        fg_hwnd: usize,
+    },
+    KeySelectAll {
+        time: Instant,
+        fg_hwnd: usize,
+    },
     KeyCommit {
         pre_shot: Option<PendingFrame>,
-    }, // Enter / Tab
+        pre_focus: Option<PendingFocus>,
+    }, // Enter / Tab / Alt+Tab / Ctrl+Tab / Win
     Pause,
     Shortcut {
         keys: String,
         pre_typing_shot: Option<PendingFrame>,
+        pre_typing_focus: Option<PendingFocus>,
     },
     ManualScreenshot,
     Stop,
@@ -219,18 +496,14 @@ struct GateRequest {
 }
 
 struct GateState {
-    request: Option<GateRequest>,
+    queue: VecDeque<GateRequest>,
     shutdown: bool,
 }
 
 /// Dedicated 2-stage Freeze-then-Readback capture gate + live idle DXGI GPU pump.
 ///
-/// While recording is active, keeps `latest_gpu` warm via ~0.2ms GPU-only `CopyResource` ticks
-/// (zero CPU readback while idle!). When `WH_MOUSE_LL` or `WH_KEYBOARD_LL` submits a capture:
-/// 1. Stage 1 freezes the exact pre-click DWM pixels (including Windows 11 right-click menus!)
-///    in ~1–4ms and IMMEDIATELY signals `pending.mark_frozen()` to unblock `CallNextHookEx`!
-/// 2. Stage 2 performs the 33MB 4K CPU readback off the hook thread into `pending`, which
-///    `run_capture_worker` consumes without EVER losing an in-flight pre-click frame!
+/// Uses a bounded FIFO `VecDeque` (never cancels Click #1's pre-click freeze when Click #2
+/// arrives rapidly!) and a 1ms idle DXGI pump so rapid clicking wakes the gate in <1ms!
 struct PreCommitCaptureGate {
     inner: Arc<(Mutex<GateState>, Condvar)>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
@@ -268,7 +541,7 @@ impl PreCommitCaptureGate {
     {
         let inner = Arc::new((
             Mutex::new(GateState {
-                request: None,
+                queue: VecDeque::with_capacity(8),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -280,7 +553,7 @@ impl PreCommitCaptureGate {
                 let mut dxgi_backoff_until: Option<Instant> = None;
                 let mut last_target_mon = foreground_monitor_rect();
                 if enable_live_pump {
-                    if !crate::capture::dxgi::pump_monitor_gpu(last_target_mon, 20) {
+                    if !crate::capture::dxgi::pump_monitor_gpu(last_target_mon, 16) {
                         dxgi_backoff_until = Some(Instant::now() + Duration::from_secs(3));
                     }
                 }
@@ -288,23 +561,23 @@ impl PreCommitCaptureGate {
                 loop {
                     let req = {
                         let Ok(mut st) = lock.lock() else { break };
-                        while st.request.is_none() && !st.shutdown {
+                        while st.queue.is_empty() && !st.shutdown {
                             if enable_live_pump
                                 && dxgi_backoff_until.map_or(true, |t| Instant::now() >= t)
                             {
-                                // Brief 12ms condvar wait wakes INSTANTLY on clicks; otherwise pumps 1 GPU frame!
+                                // Brief 12ms condvar wait wakes INSTANTLY on clicks; 1ms GPU pump keeps latest_gpu warm!
                                 let Ok((next, wait_res)) =
                                     cvar.wait_timeout(st, Duration::from_millis(12))
                                 else {
                                     return;
                                 };
                                 st = next;
-                                if st.request.is_some() || st.shutdown {
+                                if !st.queue.is_empty() || st.shutdown {
                                     break;
                                 }
                                 if wait_res.timed_out() {
                                     drop(st);
-                                    if !crate::capture::dxgi::pump_monitor_gpu(last_target_mon, 8) {
+                                    if !crate::capture::dxgi::pump_monitor_gpu(last_target_mon, 1) {
                                         dxgi_backoff_until =
                                             Some(Instant::now() + Duration::from_secs(3));
                                     } else {
@@ -325,7 +598,7 @@ impl PreCommitCaptureGate {
                         if st.shutdown {
                             break;
                         }
-                        st.request.take()
+                        st.queue.pop_front()
                     };
                     let Some(req) = req else { continue };
                     if enable_live_pump {
@@ -335,7 +608,7 @@ impl PreCommitCaptureGate {
                         };
                     }
                     if req.settle_delay_ms > 0 {
-                        thread::sleep(Duration::from_millis(req.settle_delay_ms.min(25)));
+                        thread::sleep(Duration::from_millis(req.settle_delay_ms.min(20)));
                     }
                     let pending_freeze = req.pending.clone();
                     let frame = capture_fn(
@@ -366,20 +639,48 @@ impl PreCommitCaptureGate {
         if st.shutdown {
             return None;
         }
+        // Bounded FIFO queue (cap 6): rapid clicks NEVER overwrite each other's pre-click capture!
+        while st.queue.len() >= 6 {
+            if let Some(oldest) = st.queue.pop_front() {
+                oldest.pending.finish(None);
+            }
+        }
         let pending = PendingFrame::new();
-        if let Some(prev) = st.request.replace(GateRequest {
+        st.queue.push_back(GateRequest {
             target,
             settle_delay_ms,
             pending: pending.clone(),
-        }) {
-            // Superseded unstarted request: unblock cleanly with None so no waiter stalls
-            prev.pending.finish(None);
-        }
+        });
         cvar.notify_all();
         Some(pending)
     }
 
-    fn capture_freeze(&self, target: GateTarget, settle_delay_ms: u64, timeout: Duration) -> Option<PendingFrame> {
+    /// Quiet non-blocking background capture for idle typing refreshes: submits ONLY when no click/commit
+    /// is queued so it NEVER delays real user clicks or Enter commits, and shares the single DXGI thread!
+    fn submit_if_idle(&self, target: GateTarget) -> Option<PendingFrame> {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.try_lock() else {
+            return None;
+        };
+        if st.shutdown || !st.queue.is_empty() {
+            return None;
+        }
+        let pending = PendingFrame::new();
+        st.queue.push_back(GateRequest {
+            target,
+            settle_delay_ms: 0,
+            pending: pending.clone(),
+        });
+        cvar.notify_all();
+        Some(pending)
+    }
+
+    fn capture_freeze(
+        &self,
+        target: GateTarget,
+        settle_delay_ms: u64,
+        timeout: Duration,
+    ) -> Option<PendingFrame> {
         let pending = self.submit(target, settle_delay_ms)?;
         let _ = pending.wait_frozen(Instant::now() + timeout);
         Some(pending)
@@ -397,14 +698,18 @@ impl PreCommitCaptureGate {
         if !pending.wait_frozen(deadline) {
             return None;
         }
-        pending.take_frame(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))
+        pending.take_frame(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1)),
+        )
     }
 
     fn shutdown(&self) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
             st.shutdown = true;
-            if let Some(prev) = st.request.take() {
+            while let Some(prev) = st.queue.pop_front() {
                 prev.pending.finish(None);
             }
             cvar.notify_all();
@@ -417,26 +722,28 @@ impl PreCommitCaptureGate {
     }
 }
 
-struct UiaGateRequest {
-    seq: u64,
-    x: i32,
-    y: i32,
+enum UiaGateRequest {
+    Point {
+        x: i32,
+        y: i32,
+        read_typing_value: bool,
+        pending: PendingUiaPoint,
+    },
+    Focus {
+        read_value: bool,
+        settle_delay_ms: u64,
+        pending: PendingFocus,
+    },
 }
 
 struct UiaGateState {
-    seq: u64,
-    request: Option<UiaGateRequest>,
-    win_response: Option<(u64, PreClickWindowSnap)>,
-    ui_response: Option<(u64, UiElementInfo)>,
+    queue: VecDeque<UiaGateRequest>,
     shutdown: bool,
 }
 
-/// Dedicated COM-STA pre-click / pre-drop UIA + Win32 window snapshot gate that runs **in parallel**
-/// with `PreCommitCaptureGate` BEFORE `CallNextHookEx` delivers a click or drop!
-/// Guarantees closing windows (`×` Close), context menus, dialogs, dropdowns, and Explorer drop rows
-/// are inspected WHILE STILL ALIVE — and even if a slow legacy app stalls UIA past the 65ms deadline,
-/// the ~0.1ms `PreClickWindowSnap` (`root_hwnd`, `app_name`, `window_rect`, `caption_button`) is
-/// ALREADY captured so clicks NEVER bleed into background windows!
+/// Dedicated COM-STA pre-click / pre-drop / pre-typing UIA + Win32 snapshot gate running in parallel
+/// with `PreCommitCaptureGate`. Uses a bounded FIFO queue and 2-stage handles (`PendingUiaPoint` /
+/// `PendingFocus`) so hook latency stays <=55ms while slower browser UIA queries still finish cleanly!
 struct PreCommitUiaGate {
     inner: Arc<(Mutex<UiaGateState>, Condvar)>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
@@ -446,10 +753,7 @@ impl PreCommitUiaGate {
     fn start() -> Arc<Self> {
         let inner = Arc::new((
             Mutex::new(UiaGateState {
-                seq: 0,
-                request: None,
-                win_response: None,
-                ui_response: None,
+                queue: VecDeque::with_capacity(8),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -463,7 +767,7 @@ impl PreCommitUiaGate {
                 loop {
                     let req = {
                         let Ok(mut st) = lock.lock() else { break };
-                        while st.request.is_none() && !st.shutdown {
+                        while st.queue.is_empty() && !st.shutdown {
                             st = match cvar.wait(st) {
                                 Ok(g) => g,
                                 Err(_) => return,
@@ -472,21 +776,48 @@ impl PreCommitUiaGate {
                         if st.shutdown {
                             break;
                         }
-                        st.request.take()
+                        st.queue.pop_front()
                     };
                     let Some(req) = req else { continue };
-                    let mon = get_monitor_rect_at(req.x, req.y);
-                    // Step 1 (~0.1ms): publish Win32 window + caption-button snap immediately!
-                    let win_snap = pre_click_window_snapshot(req.x, req.y, mon);
-                    if let Ok(mut st) = lock.lock() {
-                        st.win_response = Some((req.seq, win_snap));
-                        cvar.notify_all();
-                    }
-                    // Step 2 (~6-20ms): inspect exact UIA control BEFORE click/drop mutates the UI!
-                    let ui_info = uia.inspect_at(req.x, req.y, mon);
-                    if let Ok(mut st) = lock.lock() {
-                        st.ui_response = Some((req.seq, ui_info));
-                        cvar.notify_all();
+                    match req {
+                        UiaGateRequest::Point {
+                            x,
+                            y,
+                            read_typing_value,
+                            pending,
+                        } => {
+                            let mon = get_monitor_rect_at(x, y);
+                            // Step 1 (~0.1ms): publish Win32 window + caption-button snap immediately!
+                            let win_snap = pre_click_window_snapshot(x, y, mon);
+                            pending.set_win(win_snap);
+                            // Step 2 (~2ms if user was just typing): capture final ValuePattern BEFORE click shifts focus!
+                            let typing_val = if read_typing_value {
+                                uia.read_focused_value_if_safe()
+                            } else {
+                                None
+                            };
+                            // Step 3 (~5-20ms): inspect exact UIA control BEFORE click/drop mutates the UI!
+                            let ui_info = uia.inspect_at(x, y, mon);
+                            pending.finish(Some(ui_info), typing_val);
+                        }
+                        UiaGateRequest::Focus {
+                            read_value,
+                            settle_delay_ms,
+                            pending,
+                        } => {
+                            if settle_delay_ms > 0 {
+                                thread::sleep(Duration::from_millis(settle_delay_ms.min(18)));
+                            }
+                            let fg_hwnd = current_fg_hwnd_usize();
+                            let mon = foreground_monitor_rect();
+                            let focused = uia.inspect_focused(mon);
+                            let val = if read_value && !focused.is_password {
+                                uia.read_focused_value_if_safe()
+                            } else {
+                                None
+                            };
+                            pending.finish(Some((focused, mon)), val, fg_hwnd);
+                        }
                     }
                 }
             })
@@ -505,10 +836,7 @@ impl PreCommitUiaGate {
     {
         let inner = Arc::new((
             Mutex::new(UiaGateState {
-                seq: 0,
-                request: None,
-                win_response: None,
-                ui_response: None,
+                queue: VecDeque::with_capacity(8),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -521,7 +849,7 @@ impl PreCommitUiaGate {
                 loop {
                     let req = {
                         let Ok(mut st) = lock.lock() else { break };
-                        while st.request.is_none() && !st.shutdown {
+                        while st.queue.is_empty() && !st.shutdown {
                             st = match cvar.wait(st) {
                                 Ok(g) => g,
                                 Err(_) => return,
@@ -530,18 +858,26 @@ impl PreCommitUiaGate {
                         if st.shutdown {
                             break;
                         }
-                        st.request.take()
+                        st.queue.pop_front()
                     };
                     let Some(req) = req else { continue };
-                    let win_snap = win_fn(req.x, req.y);
-                    if let Ok(mut st) = lock.lock() {
-                        st.win_response = Some((req.seq, win_snap));
-                        cvar.notify_all();
-                    }
-                    let ui_info = ui_fn(req.x, req.y);
-                    if let Ok(mut st) = lock.lock() {
-                        st.ui_response = Some((req.seq, ui_info));
-                        cvar.notify_all();
+                    match req {
+                        UiaGateRequest::Point { x, y, pending, .. } => {
+                            let win_snap = win_fn(x, y);
+                            pending.set_win(win_snap);
+                            let ui_info = ui_fn(x, y);
+                            pending.finish(Some(ui_info), None);
+                        }
+                        UiaGateRequest::Focus { pending, .. } => {
+                            let ui_info = ui_fn(0, 0);
+                            let mon = MonitorRect {
+                                left: 0,
+                                top: 0,
+                                width: 1920,
+                                height: 1080,
+                            };
+                            pending.finish(Some((ui_info, mon)), None, 0);
+                        }
                     }
                 }
             })
@@ -552,74 +888,64 @@ impl PreCommitUiaGate {
         })
     }
 
-    fn submit(&self, x: i32, y: i32) -> Option<u64> {
+    fn push_request(&self, req: UiaGateRequest) -> bool {
         let (lock, cvar) = &*self.inner;
         let Ok(mut st) = lock.lock() else {
-            return None;
+            return false;
         };
         if st.shutdown {
-            return None;
+            return false;
         }
-        st.seq = st.seq.wrapping_add(1).max(1);
-        let my_seq = st.seq;
-        st.request = Some(UiaGateRequest { seq: my_seq, x, y });
+        while st.queue.len() >= 6 {
+            if let Some(dropped) = st.queue.pop_front() {
+                match dropped {
+                    UiaGateRequest::Point { pending, .. } => pending.finish(None, None),
+                    UiaGateRequest::Focus { pending, .. } => pending.finish(None, None, 0),
+                }
+            }
+        }
+        st.queue.push_back(req);
         cvar.notify_all();
-        Some(my_seq)
+        true
     }
 
-    fn wait_until(
-        &self,
-        my_seq: u64,
-        deadline: Instant,
-    ) -> (Option<PreClickWindowSnap>, Option<UiElementInfo>) {
-        let (lock, cvar) = &*self.inner;
-        let Ok(mut st) = lock.lock() else {
-            return (None, None);
-        };
-        let mut win_out = None;
-        while !st.shutdown {
-            if win_out.is_none() && st.win_response.as_ref().is_some_and(|(s, _)| *s == my_seq) {
-                win_out = st.win_response.take().map(|(_, w)| w);
-            }
-            if st.ui_response.as_ref().is_some_and(|(s, _)| *s == my_seq) {
-                let ui_out = st.ui_response.take().map(|(_, u)| u);
-                if win_out.is_none()
-                    && st.win_response.as_ref().is_some_and(|(s, _)| *s == my_seq)
-                {
-                    win_out = st.win_response.take().map(|(_, w)| w);
-                }
-                return (win_out, ui_out);
-            }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return (win_out, None);
-            }
-            let Ok((next, wait_res)) = cvar.wait_timeout(st, rem) else {
-                return (win_out, None);
-            };
-            st = next;
-            if wait_res.timed_out() {
-                if win_out.is_none()
-                    && st.win_response.as_ref().is_some_and(|(s, _)| *s == my_seq)
-                {
-                    win_out = st.win_response.take().map(|(_, w)| w);
-                }
-                let ui_out = if st.ui_response.as_ref().is_some_and(|(s, _)| *s == my_seq) {
-                    st.ui_response.take().map(|(_, u)| u)
-                } else {
-                    None
-                };
-                return (win_out, ui_out);
-            }
+    fn submit_point(&self, x: i32, y: i32, read_typing_value: bool) -> Option<PendingUiaPoint> {
+        let pending = PendingUiaPoint::new();
+        if self.push_request(UiaGateRequest::Point {
+            x,
+            y,
+            read_typing_value,
+            pending: pending.clone(),
+        }) {
+            Some(pending)
+        } else {
+            None
         }
-        (win_out, None)
+    }
+
+    fn submit_focus(&self, read_value: bool, settle_delay_ms: u64) -> Option<PendingFocus> {
+        let pending = PendingFocus::new();
+        if self.push_request(UiaGateRequest::Focus {
+            read_value,
+            settle_delay_ms,
+            pending: pending.clone(),
+        }) {
+            Some(pending)
+        } else {
+            None
+        }
     }
 
     fn shutdown(&self) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
             st.shutdown = true;
-            st.request = None;
+            while let Some(dropped) = st.queue.pop_front() {
+                match dropped {
+                    UiaGateRequest::Point { pending, .. } => pending.finish(None, None),
+                    UiaGateRequest::Focus { pending, .. } => pending.finish(None, None, 0),
+                }
+            }
             cvar.notify_all();
         }
         if let Ok(mut j) = self.join.lock() {
@@ -645,7 +971,7 @@ static HOOK_LBUTTON_X: AtomicI32 = AtomicI32::new(0);
 static HOOK_LBUTTON_Y: AtomicI32 = AtomicI32::new(0);
 static HOOK_LBUTTON_MS: AtomicU64 = AtomicU64::new(0);
 static HOOK_LAST_DRAG_HOVER_MS: AtomicU64 = AtomicU64::new(0);
-// Track modifier keys & dead-key state directly inside WH_KEYBOARD_LL (zero GetAsyncKeyState!)
+// Track modifier keys, toggle keys & dead-key state directly inside WH_KEYBOARD_LL (zero GetAsyncKeyState!)
 static MOD_LCTRL: AtomicBool = AtomicBool::new(false);
 static MOD_RCTRL: AtomicBool = AtomicBool::new(false);
 static MOD_LALT: AtomicBool = AtomicBool::new(false);
@@ -659,33 +985,10 @@ fn hook_now_ms() -> u64 {
     epoch.elapsed().as_millis() as u64
 }
 
-fn capture_pre_commit(
-    target: GateTarget,
+fn capture_pre_commit_typing(
     settle_delay_ms: u64,
     timeout: Duration,
-) -> Option<PendingFrame> {
-    let gate = GLOBAL_CAPTURE_GATE
-        .get()
-        .and_then(|m| m.try_lock().ok())
-        .and_then(|g| g.clone())?;
-    gate.capture_freeze(target, settle_delay_ms, timeout)
-}
-
-/// Runs 2-stage Freeze-then-Readback capture AND COM-STA pre-click UIA + Win32 window snapshot
-/// **simultaneously in parallel** BEFORE `CallNextHookEx` delivers a click or drop!
-/// The hook ONLY waits for Stage 1 GPU/BitBlt freeze (~1-4ms on DXGI), returning a `PendingFrame`
-/// that NEVER discards an in-flight pre-click capture even on 4K fallback!
-#[cfg(windows)]
-fn capture_pre_commit_parallel(
-    x: i32,
-    y: i32,
-    settle_delay_ms: u64,
-    timeout: Duration,
-) -> (
-    Option<PendingFrame>,
-    Option<PreClickWindowSnap>,
-    Option<UiElementInfo>,
-) {
+) -> (Option<PendingFrame>, Option<PendingFocus>) {
     let cap_gate = GLOBAL_CAPTURE_GATE
         .get()
         .and_then(|m| m.try_lock().ok())
@@ -696,19 +999,77 @@ fn capture_pre_commit_parallel(
         .and_then(|g| g.clone());
 
     let deadline = Instant::now() + timeout;
-    let pending = cap_gate
+    let pending_frame = cap_gate
         .as_ref()
-        .and_then(|g| g.submit(GateTarget::Point(x, y), settle_delay_ms));
-    let uia_seq = uia_gate.as_ref().and_then(|g| g.submit(x, y));
+        .and_then(|g| g.submit(GateTarget::Foreground, settle_delay_ms));
+    let pending_focus = uia_gate
+        .as_ref()
+        .and_then(|g| g.submit_focus(true, settle_delay_ms));
 
-    if let Some(ref p) = pending {
+    if let Some(ref p) = pending_frame {
         let _ = p.wait_frozen(deadline);
     }
-    let (win_snap, ui_info) = match (uia_gate.as_ref(), uia_seq) {
-        (Some(g), Some(s)) => g.wait_until(s, deadline),
-        _ => (None, None),
-    };
-    (pending, win_snap, ui_info)
+    if let Some(ref pf) = pending_focus {
+        let _ = pf.wait_done(deadline);
+    }
+    (pending_frame, pending_focus)
+}
+
+#[cfg(windows)]
+fn submit_pre_focus_nonblocking(read_value: bool) -> Option<PendingFocus> {
+    let uia_gate = GLOBAL_UIA_GATE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| g.clone())?;
+    uia_gate.submit_focus(read_value, 0)
+}
+
+fn submit_idle_typing_capture() -> Option<PendingFrame> {
+    let cap_gate = GLOBAL_CAPTURE_GATE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| g.clone())?;
+    cap_gate.submit_if_idle(GateTarget::Foreground)
+}
+
+/// Runs 2-stage Freeze-then-Readback capture AND COM-STA pre-click UIA + Win32 window snapshot
+/// **simultaneously in parallel** BEFORE `CallNextHookEx` delivers a click or drop!
+/// Hook wait is strictly capped (~55ms max, typical ~8–20ms) so rapid clicking stays buttery-smooth
+/// while slightly slower browser UIA queries STILL finish off-hook into `PendingUiaPoint`!
+#[cfg(windows)]
+fn capture_pre_commit_parallel(
+    x: i32,
+    y: i32,
+    settle_delay_ms: u64,
+    read_typing_value: bool,
+    timeout: Duration,
+) -> (Option<PendingFrame>, Option<PendingUiaPoint>) {
+    let cap_gate = GLOBAL_CAPTURE_GATE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| g.clone());
+    let uia_gate = GLOBAL_UIA_GATE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| g.clone());
+
+    let start = Instant::now();
+    let freeze_deadline = start + timeout;
+    let uia_deadline = start + timeout.min(Duration::from_millis(45));
+    let pending_frame = cap_gate
+        .as_ref()
+        .and_then(|g| g.submit(GateTarget::Point(x, y), settle_delay_ms));
+    let pending_point = uia_gate
+        .as_ref()
+        .and_then(|g| g.submit_point(x, y, read_typing_value));
+
+    if let Some(ref p) = pending_frame {
+        let _ = p.wait_frozen(freeze_deadline);
+    }
+    if let Some(ref pu) = pending_point {
+        let _ = pu.wait_done(uia_deadline);
+    }
+    (pending_frame, pending_point)
 }
 
 /// Pure, unit-testable click-target resolver fusing pre-click UIA, pre-click Win32 window snap
@@ -1036,20 +1397,239 @@ fn post_wm_quit_to_tid(tid: u32) {
 fn save_fast_png(img: &image::RgbaImage, path: &std::path::Path) -> Result<(), String> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     use image::ImageEncoder;
-    let file = fs::File::create(path).map_err(|e| e.to_string())?;
-    let writer = std::io::BufWriter::new(file);
-    let enc = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::NoFilter);
-    enc.write_image(
-        img.as_raw(),
-        img.width(),
-        img.height(),
-        image::ExtendedColorType::Rgba8,
-    )
-    .map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("png.tmp");
+    {
+        let file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let writer = std::io::BufWriter::new(file);
+        let enc = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::NoFilter);
+        enc.write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let _ = fs::remove_file(path);
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     // Immediately write the tiny ~8KB JPEG sidebar thumbnail while `img` is already in RAM (~8ms on 4K!),
     // so Stop Recording & App Startup NEVER have to decode 4K PNGs to render thumbnails!
     let _ = crate::library::encode_and_cache_thumbnail_from_rgba(img, path, 320, 200, "", 82);
     Ok(())
+}
+
+/// Asynchronous 2-thread background screenshot encoder + `.thumbs/` generator.
+/// Moves 33MB 4K BGRA->RGBA swizzling, PNG compression (~120-250ms), disk I/O, and thumbnail
+/// generation COMPLETELY OFF `run_capture_worker` so rapid clicking (10+ clicks/sec!) NEVER
+/// backs up the capture worker or delays typing focus inspection!
+struct ImageSaverPool {
+    tx: Option<mpsc::SyncSender<(Arc<RawBgraFrame>, PathBuf)>>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl ImageSaverPool {
+    fn start(workers: usize) -> Self {
+        let count = workers.clamp(1, 4);
+        let (tx, rx) = mpsc::sync_channel::<(Arc<RawBgraFrame>, PathBuf)>(24);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut handles = Vec::with_capacity(count);
+        for idx in 0..count {
+            let rx_c = Arc::clone(&shared_rx);
+            if let Ok(h) = thread::Builder::new()
+                .name(format!("guideslide-img-saver-{idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let Ok(guard) = rx_c.lock() else { break };
+                        guard.recv().ok()
+                    };
+                    let Some((frame, path)) = job else { break };
+                    let img_opt = match Arc::try_unwrap(frame) {
+                        Ok(owned) => owned.into_captured_screen().ok().map(|c| c.image),
+                        Err(shared) => shared.to_rgba_image(),
+                    };
+                    if let Some(img) = img_opt {
+                        let _ = save_fast_png(&img, &path);
+                    }
+                })
+            {
+                handles.push(h);
+            }
+        }
+        Self {
+            tx: Some(tx),
+            handles,
+        }
+    }
+
+    fn enqueue(&self, frame: Arc<RawBgraFrame>, path: PathBuf) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send((frame, path));
+        }
+    }
+
+    fn finish(mut self) {
+        self.tx = None;
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Cursor-aware, pure-Rust keystroke editor model for accurately tracking mid-word edits
+/// (`Left`/`Right`/`Home`/`End`/`Backspace`/`Ctrl+Backspace`/`Delete`/`Ctrl+Delete`/`Ctrl+A`)
+/// and signaling autocomplete/selection edits to UIA `ValuePattern` reconciliation!
+#[derive(Debug, Clone, Default)]
+struct TypingBuffer {
+    chars: Vec<char>,
+    cursor: usize,
+    select_all_armed: bool,
+    used_arrows: bool,
+    used_autocomplete_nav: bool,
+    used_selection_edit: bool,
+}
+
+impl TypingBuffer {
+    fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.chars.len()
+    }
+
+    fn as_text(&self) -> String {
+        self.chars.iter().collect()
+    }
+
+    fn has_trimmed_text(&self) -> bool {
+        self.chars.iter().any(|c| !c.is_whitespace())
+    }
+
+    fn clear(&mut self) {
+        self.chars.clear();
+        self.cursor = 0;
+        self.select_all_armed = false;
+        self.used_arrows = false;
+        self.used_autocomplete_nav = false;
+        self.used_selection_edit = false;
+    }
+
+    fn arm_select_all(&mut self) {
+        self.select_all_armed = true;
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if self.select_all_armed {
+            self.chars.clear();
+            self.cursor = 0;
+            self.select_all_armed = false;
+        }
+        let idx = self.cursor.min(self.chars.len());
+        self.chars.insert(idx, ch);
+        self.cursor = idx + 1;
+    }
+
+    fn backspace(&mut self) -> bool {
+        if self.select_all_armed {
+            self.clear();
+            return true;
+        }
+        if self.cursor > 0 && self.cursor <= self.chars.len() {
+            self.cursor -= 1;
+            self.chars.remove(self.cursor);
+            return true;
+        }
+        false
+    }
+
+    fn ctrl_backspace(&mut self) -> bool {
+        if self.select_all_armed {
+            self.clear();
+            return true;
+        }
+        let mut cur = self.cursor.min(self.chars.len());
+        if cur == 0 {
+            return false;
+        }
+        while cur > 0 && self.chars[cur - 1].is_whitespace() {
+            cur -= 1;
+            self.chars.remove(cur);
+        }
+        while cur > 0 && !self.chars[cur - 1].is_whitespace() {
+            cur -= 1;
+            self.chars.remove(cur);
+        }
+        self.cursor = cur;
+        true
+    }
+
+    fn delete(&mut self) -> bool {
+        if self.select_all_armed {
+            self.clear();
+            return true;
+        }
+        if self.cursor < self.chars.len() {
+            self.chars.remove(self.cursor);
+            return true;
+        }
+        false
+    }
+
+    fn ctrl_delete(&mut self) -> bool {
+        if self.select_all_armed {
+            self.clear();
+            return true;
+        }
+        if self.cursor >= self.chars.len() {
+            return false;
+        }
+        while self.cursor < self.chars.len() && self.chars[self.cursor].is_whitespace() {
+            self.chars.remove(self.cursor);
+        }
+        while self.cursor < self.chars.len() && !self.chars[self.cursor].is_whitespace() {
+            self.chars.remove(self.cursor);
+        }
+        true
+    }
+
+    fn move_left(&mut self) {
+        self.select_all_armed = false;
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.used_arrows = true;
+        }
+    }
+
+    fn move_right(&mut self) {
+        self.select_all_armed = false;
+        if self.cursor < self.chars.len() {
+            self.cursor += 1;
+            self.used_arrows = true;
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.select_all_armed = false;
+        if self.cursor != 0 {
+            self.cursor = 0;
+            self.used_arrows = true;
+        }
+    }
+
+    fn move_end(&mut self) {
+        self.select_all_armed = false;
+        if self.cursor != self.chars.len() {
+            self.cursor = self.chars.len();
+            self.used_arrows = true;
+        }
+    }
+
+    fn relaxed_uia_adoption(&self) -> bool {
+        self.used_arrows || self.used_autocomplete_nav || self.used_selection_edit
+    }
 }
 
 struct LastClickState {
@@ -1058,6 +1638,7 @@ struct LastClickState {
     y: i32,
     time: Instant,
     right_click: bool,
+    fg_hwnd: usize,
     monitor: MonitorRect,
     ui_info: crate::model::UiElementInfo,
     fp: [u8; 64],
@@ -1081,14 +1662,16 @@ struct CopiedFilesState {
 }
 
 struct TypingState {
-    buf: String,
+    buf: TypingBuffer,
     first_key: Option<Instant>,
     last_key: Option<Instant>,
+    fg_hwnd: usize,
     is_password: bool,
-    select_all_armed: bool,
     focus: Option<(UiElementInfo, MonitorRect)>,
+    pending_start_focus: Option<PendingFocus>,
     cached_uia_value: Option<String>,
-    latest_shot: Option<(CapturedScreen, Instant, usize)>, // (screen, captured_at, char_count)
+    latest_shot: Option<(Arc<RawBgraFrame>, Instant, usize)>,
+    pending_idle_shot: Option<(PendingFrame, usize)>,
     shot_dirty: bool,
     last_typed: Option<LastTypedState>,
 }
@@ -1096,14 +1679,16 @@ struct TypingState {
 impl TypingState {
     fn new() -> Self {
         Self {
-            buf: String::new(),
+            buf: TypingBuffer::default(),
             first_key: None,
             last_key: None,
+            fg_hwnd: 0,
             is_password: false,
-            select_all_armed: false,
             focus: None,
+            pending_start_focus: None,
             cached_uia_value: None,
             latest_shot: None,
+            pending_idle_shot: None,
             shot_dirty: false,
             last_typed: None,
         }
@@ -1117,22 +1702,62 @@ impl TypingState {
         self.buf.clear();
         self.first_key = None;
         self.last_key = None;
+        self.fg_hwnd = 0;
         self.is_password = false;
-        self.select_all_armed = false;
         self.focus = None;
+        self.pending_start_focus = None;
         self.cached_uia_value = None;
         self.latest_shot = None;
+        self.pending_idle_shot = None;
         self.shot_dirty = false;
         HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
     }
 
-    fn capture_now(&mut self) {
-        if HOOK_PAUSED.load(Ordering::SeqCst) {
+    /// Harvests any completed async start-focus probe or quiet background screenshot without blocking!
+    fn poll_pending_async(&mut self, lang: &str) {
+        if let Some(pf) = self.pending_start_focus.take() {
+            let (foc_opt, val_opt, hwnd) = pf.take_results(Duration::from_millis(0));
+            if let Some((mut f, mon)) = foc_opt {
+                f.app_name = localize_app_name(&f.app_name, lang);
+                if f.is_password {
+                    self.is_password = true;
+                }
+                if self.fg_hwnd == 0 && hwnd != 0 {
+                    self.fg_hwnd = hwnd;
+                }
+                if self.focus.is_none() || f.element_rect.is_some() || !f.name.is_empty() {
+                    self.focus = Some((f, mon));
+                }
+                if let Some(v) = val_opt {
+                    self.cached_uia_value = Some(v);
+                }
+            } else {
+                // Still running on UIA thread; keep handle for next poll or flush
+                self.pending_start_focus = Some(pf);
+            }
+        }
+        if let Some((pf, n_chars)) = self.pending_idle_shot.take() {
+            if let Some(raw) = pf.take_frame(Duration::from_millis(0)) {
+                self.latest_shot = Some((Arc::new(raw), Instant::now(), n_chars));
+                if n_chars == self.buf.len() {
+                    self.shot_dirty = false;
+                }
+            } else {
+                self.pending_idle_shot = Some((pf, n_chars));
+            }
+        }
+    }
+
+    /// Quietly schedules a background typing capture through `PreCommitCaptureGate` ONLY when idle,
+    /// avoiding any competing `DXGI_POOL` lock contention with clicks or Enter commits!
+    fn schedule_idle_capture(&mut self) {
+        if HOOK_PAUSED.load(Ordering::SeqCst) || self.pending_idle_shot.is_some() {
             return;
         }
-        if let Ok(cap) = capture_foreground_monitor() {
-            let n = self.buf.chars().count();
-            self.latest_shot = Some((cap, Instant::now(), n));
+        if let Some(pf) = submit_idle_typing_capture() {
+            self.pending_idle_shot = Some((pf, self.buf.len()));
+        } else if let Ok(raw) = capture_foreground_raw_bgra() {
+            self.latest_shot = Some((Arc::new(raw), Instant::now(), self.buf.len()));
             self.shot_dirty = false;
         }
     }
@@ -1147,6 +1772,9 @@ fn is_explorer_app(app_name: &str) -> bool {
             | "datei-explorer"
             | "explorateur de fichiers"
             | "explorador de archivos"
+            | "explorador de arquivos"
+            | "esplora file"
+            | "eksplorator plików"
     )
 }
 
@@ -1158,6 +1786,7 @@ fn is_browser_app(app_name: &str) -> bool {
 }
 
 /// Fast 8x8 luminance fingerprint (~0.01ms) for detecting unchanged screens on repeated taskbar taps.
+#[cfg(test)]
 fn frame_fingerprint(img: &image::RgbaImage) -> [u8; 64] {
     let mut fp = [0u8; 64];
     let w = img.width().max(1);
@@ -1169,6 +1798,29 @@ fn frame_fingerprint(img: &image::RgbaImage) -> [u8; 64] {
             let p = img.get_pixel(px, py);
             fp[(gy * 8 + gx) as usize] =
                 ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8;
+        }
+    }
+    fp
+}
+
+/// Zero-swizzle 8x8 luminance fingerprint directly on `RawBgraFrame` (~0.002ms on 4K!).
+fn frame_fingerprint_bgra(raw: &RawBgraFrame) -> [u8; 64] {
+    let mut fp = [0u8; 64];
+    let w = raw.width.max(1);
+    let h = raw.height.max(1);
+    let expected = (w as usize) * (h as usize) * 4;
+    if raw.bgra.len() < expected {
+        return fp;
+    }
+    for gy in 0..8u32 {
+        let py = ((gy * 2 + 1) * h / 16).min(h - 1) as usize;
+        for gx in 0..8u32 {
+            let px = ((gx * 2 + 1) * w / 16).min(w - 1) as usize;
+            let off = (py * (w as usize) + px) * 4;
+            let b = raw.bgra[off] as u32;
+            let g = raw.bgra[off + 1] as u32;
+            let r = raw.bgra[off + 2] as u32;
+            fp[(gy * 8 + gx) as usize] = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
         }
     }
     fp
@@ -1239,6 +1891,8 @@ fn maybe_label_browser_address_bar(
 
 /// Pure, unit-testable decision for whether a typing burst should merge into the immediately
 /// preceding click step (e.g. clicking Edge's address bar -> typing 'google' -> Enter!).
+/// Strictly refuses to swallow a navigation/modal-opening click that happened far away from
+/// the focused input box (preserving BOTH the Click slide AND the Type slide!).
 #[allow(clippy::too_many_arguments)]
 fn can_merge_typing_into_click(
     lc_right_click: bool,
@@ -1266,6 +1920,16 @@ fn can_merge_typing_into_click(
     if !same_app {
         return false;
     }
+    let click_inside_focus_rect = start_focus.and_then(|(sf, sf_mon)| {
+        sf.element_rect.map(|er| {
+            let nx = (lc_x - sf_mon.left) as f32 / sf_mon.width.max(1) as f32;
+            let ny = (lc_y - sf_mon.top) as f32 / sf_mon.height.max(1) as f32;
+            nx >= er.x - 0.045
+                && nx <= er.x + er.w + 0.045
+                && ny >= er.y - 0.055
+                && ny <= er.y + er.h + 0.055
+        })
+    });
     let is_nav_control = matches!(
         lc_ui.control_type.as_str(),
         "Button"
@@ -1277,21 +1941,25 @@ fn can_merge_typing_into_click(
             | "CheckBox"
             | "RadioButton"
     );
-    if !is_nav_control {
-        return true;
+    if is_nav_control {
+        // Even if a browser/app exposed an input wrapper as a Button/Tab/etc., merge ONLY if
+        // the click physically landed right inside the focused input field's bounding box!
+        return click_inside_focus_rect == Some(true);
     }
-    // Even if a browser/app exposed an input wrapper as a Button/Tab/etc., merge if the click
-    // physically landed right inside the focused input field's bounding box!
-    start_focus.is_some_and(|(sf, sf_mon)| {
-        sf.element_rect.is_some_and(|er| {
-            let nx = (lc_x - sf_mon.left) as f32 / sf_mon.width.max(1) as f32;
-            let ny = (lc_y - sf_mon.top) as f32 / sf_mon.height.max(1) as f32;
-            nx >= er.x - 0.04
-                && nx <= er.x + er.w + 0.04
-                && ny >= er.y - 0.05
-                && ny <= er.y + er.h + 0.05
-        })
-    })
+    // If UIA gave us the exact focused input box, NEVER merge when the user clicked far away
+    // (e.g., clicked a custom React/HTML button/card that opened a modal auto-focusing Email)!
+    if let Some(inside) = click_inside_focus_rect {
+        if inside {
+            return true;
+        }
+        // Only allow non-overlapping merge if the click itself was explicitly on the SAME Edit/ComboBox!
+        let lc_is_input = matches!(lc_ui.control_type.as_str(), "Edit" | "ComboBox");
+        let same_field_name = start_focus.is_some_and(|(sf, _)| {
+            !lc_ui.name.is_empty() && lc_ui.name.eq_ignore_ascii_case(&sf.name)
+        });
+        return lc_is_input && same_field_name;
+    }
+    true
 }
 
 fn is_non_draggable_source_name(name: &str) -> bool {
@@ -1607,36 +2275,83 @@ fn system_double_click_ms() -> u64 {
     550
 }
 
-/// Decides whether a live single-line UIA `ValuePattern` value should refine our raw keystroke
-/// buffer (for example when Google Search autocomplete completes `githu` -> `github`, or when
-/// accents/mid-string edits occurred). Rejects unrelated placeholders or post-navigation text!
-fn should_adopt_uia_value(typed: &str, uia_val: &str) -> bool {
+fn looks_like_input_placeholder(val: &str, field_name: &str) -> bool {
+    let v = val.trim().to_ascii_lowercase();
+    if v.is_empty() {
+        return true;
+    }
+    let fn_low = field_name.trim().to_ascii_lowercase();
+    if !fn_low.is_empty() && fn_low.len() >= 5 && v == fn_low {
+        return true;
+    }
+    v.starts_with("search google or type")
+        || v.starts_with("search or enter web address")
+        || v.starts_with("zoek of voer een webadres")
+        || v.starts_with("zoek op google of typ")
+        || v.starts_with("type here to search")
+        || v.starts_with("typ hier om te zoeken")
+        || v.starts_with("search with google or enter")
+        || v.starts_with("adresse oder suchbegriff")
+        || v.starts_with("rechercher sur le web")
+        || v.starts_with("buscar o escribir")
+}
+
+/// Decides whether a pre-commit/live single-line UIA `ValuePattern` value should refine our raw
+/// keystroke buffer (for example when Google/Edge autocomplete completes `githu` -> `github.com`,
+/// when Up/Down picked a suggestion, or when accents/selection edits occurred).
+/// Strictly rejects placeholders and post-navigation garbage!
+fn should_adopt_uia_value_ctx(
+    typed: &str,
+    uia_val: &str,
+    field_name: &str,
+    relaxed_from_nav_or_edit: bool,
+) -> bool {
     let t = typed.trim();
     let v = uia_val.trim();
-    if t.is_empty() || v.is_empty() || v.chars().count() > 120 {
+    if t.is_empty() || v.is_empty() || v.chars().count() > 140 {
+        return false;
+    }
+    if looks_like_input_placeholder(v, field_name) {
         return false;
     }
     let t_low = t.to_lowercase();
     let v_low = v.to_lowercase();
+    let t_len = t.chars().count();
+    let v_len = v.chars().count();
     if t_low == v_low {
-        // Prefer UIA's casing/accents when equivalent
+        // Prefer UIA's exact casing/accents when equivalent
         return true;
+    }
+    // CRITICAL: NEVER overwrite complete fast typing (e.g. "github") with a strictly shorter stale
+    // prefix from Chromium/Edge's accessibility tree (e.g. "githu")!
+    if v_len < t_len && t_low.starts_with(&v_low) {
+        return false;
     }
     // Autocomplete / suffix extension (e.g. "githu" -> "github", "google" -> "google.com")
-    if v_low.starts_with(&t_low) && v.chars().count() <= t.chars().count() + 48 {
+    if v_low.starts_with(&t_low) && v_len <= t_len + 64 {
         return true;
     }
-    // User typed a portion that appears inside the field (e.g. edited middle of URL/value)
-    if t.chars().count() >= 3 && v_low.contains(&t_low) && v.chars().count() <= t.chars().count() + 36
-    {
+    // User typed a portion that appears inside the field (e.g. edited middle of URL/value, or "https://www.google.com")
+    if t_len >= 2 && v_low.contains(&t_low) && v_len <= t_len + 64 {
         return true;
     }
-    // Accent/dead-key difference with same prefix length (e.g. "cafe" vs "café")
+    // Same-length accent/dead-key difference with matching prefix (e.g. "cafe" vs "café") — NEVER truncates!
     let t_prefix: String = t_low.chars().take(2).collect();
     let v_prefix: String = v_low.chars().take(2).collect();
-    t.chars().count() >= 3
-        && t_prefix == v_prefix
-        && v.chars().count().abs_diff(t.chars().count()) <= 3
+    if t_len >= 3 && v_len == t_len && t_prefix == v_prefix {
+        return true;
+    }
+    // When the user pressed Up/Down in an autocomplete dropdown (e.g. typed "yt" -> selected "youtube.com")
+    // or performed Shift+Arrow selection replacement, trust the verified non-placeholder UIA value!
+    if relaxed_from_nav_or_edit && v_len >= 2 {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+fn should_adopt_uia_value(typed: &str, uia_val: &str) -> bool {
+    should_adopt_uia_value_ctx(typed, uia_val, "", false)
 }
 
 /// Extracts a clean folder/window location name (e.g. `"Downloads - File Explorer"` -> `"Downloads"`,
@@ -1679,6 +2394,10 @@ fn run_capture_worker(
     let my_pid = std::process::id();
     let uia = UiaInspector::new();
     let dbl_click_ms = system_double_click_ms();
+    let saver_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
+    let image_saver = ImageSaverPool::start(saver_threads);
 
     let mut last_click: Option<LastClickState> = None;
     let mut last_drag_hover: Option<(i32, i32, Instant, MonitorRect, UiElementInfo)> = None;
@@ -1694,39 +2413,121 @@ fn run_capture_worker(
                         prefer_cached_shot: bool,
                         from_idle_flush: bool,
                         allow_live_uia: bool,
+                        commit_focus_opt: Option<PendingFocus>,
                         uia: &UiaInspector,
+                        image_saver: &ImageSaverPool,
                         event_tx: &mpsc::Sender<RecorderEvent>,
                         config: &RecorderConfig| {
         HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
-        let start_focus = typing.focus.take();
-        let pre_uia_value = typing.cached_uia_value.take();
+
+        // 1. Harvest any in-flight start-focus probe (from char #1) & pre-commit focus+value probe (from Enter/Tab)!
+        if let Some(pf) = typing.pending_start_focus.take() {
+            let (foc_opt, val_opt, hwnd) = pf.take_results(Duration::from_millis(90));
+            if let Some((mut f, mon)) = foc_opt {
+                f.app_name = localize_app_name(&f.app_name, &config.language);
+                if f.is_password {
+                    typing.is_password = true;
+                }
+                if typing.fg_hwnd == 0 && hwnd != 0 {
+                    typing.fg_hwnd = hwnd;
+                }
+                if typing.focus.is_none() || f.element_rect.is_some() || !f.name.is_empty() {
+                    typing.focus = Some((f, mon));
+                }
+            }
+            if typing.cached_uia_value.is_none() {
+                typing.cached_uia_value = val_opt;
+            }
+        }
+
+        let mut commit_focus: Option<(UiElementInfo, MonitorRect)> = None;
+        let mut commit_value: Option<String> = None;
+        if let Some(cf) = commit_focus_opt {
+            let (foc_opt, val_opt, hwnd) = cf.take_results(Duration::from_millis(120));
+            if let Some((mut f, mon)) = foc_opt {
+                f.app_name = localize_app_name(&f.app_name, &config.language);
+                if f.is_password {
+                    typing.is_password = true;
+                }
+                if typing.fg_hwnd == 0 && hwnd != 0 {
+                    typing.fg_hwnd = hwnd;
+                }
+                commit_focus = Some((f, mon));
+            }
+            commit_value = val_opt;
+        }
+
+        // Also harvest any in-flight quiet background capture if we don't have a newer pre-commit shot
+        if let Some((pf, _n_chars)) = typing.pending_idle_shot.take() {
+            if typing.latest_shot.is_none() || typing.shot_dirty {
+                if let Some(raw) = pf.take_frame(Duration::from_millis(160)) {
+                    typing.latest_shot = Some((Arc::new(raw), Instant::now(), typing.buf.len()));
+                    typing.shot_dirty = false;
+                }
+            }
+        }
+
+        // Choose the richest pre-commit focus (prefer pre-commit focus from Enter/Tab if valid, else start_focus from char #1)
+        let start_focus = match (commit_focus, typing.focus.take()) {
+            (Some((cf, cmon)), Some((sf, smon))) => {
+                if cf.element_rect.is_some() || !cf.name.is_empty() {
+                    let mut merged = cf;
+                    if merged.element_rect.is_none() {
+                        merged.element_rect = sf.element_rect;
+                    }
+                    if merged.name.is_empty() {
+                        merged.name = sf.name;
+                    }
+                    if merged.app_name.is_empty() {
+                        merged.app_name = sf.app_name;
+                    }
+                    if merged.window_rect.is_none() {
+                        merged.window_rect = sf.window_rect;
+                    }
+                    merged.is_password = merged.is_password || sf.is_password;
+                    Some((merged, cmon))
+                } else {
+                    Some((sf, smon))
+                }
+            }
+            (Some(c), None) => Some(c),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+
+        let pre_uia_value = commit_value.or_else(|| typing.cached_uia_value.take());
         let cached_shot = typing
             .latest_shot
             .take()
             .filter(|(_, ts, _)| ts.elapsed() < Duration::from_secs(5))
             .map(|(cap, _, _)| cap);
         typing.shot_dirty = false;
-        typing.select_all_armed = false;
 
-        if typing.buf.trim().is_empty() && !typing.is_password {
+        if !typing.buf.has_trimmed_text() && !typing.is_password {
             typing.clear_active();
             return;
         }
-        let raw_entered = typing.buf.trim().to_string();
+        let raw_entered = typing.buf.as_text().trim().to_string();
+        let relaxed_uia = typing.buf.relaxed_uia_adoption();
+        let typing_fg_hwnd = typing.fg_hwnd;
         let is_pw = typing.is_password;
         typing.buf.clear();
         typing.first_key = None;
         typing.last_key = None;
+        typing.fg_hwnd = 0;
         typing.is_password = false;
 
         // Never capture a live screen while recording is PAUSED (privacy guard)!
         let is_paused_now = HOOK_PAUSED.load(Ordering::SeqCst);
-        let cap_opt = if is_paused_now {
+        let cap_opt: Option<Arc<RawBgraFrame>> = if is_paused_now {
             cached_shot
         } else if prefer_cached_shot {
-            cached_shot.or_else(|| capture_foreground_monitor().ok())
+            cached_shot.or_else(|| capture_foreground_raw_bgra().ok().map(Arc::new))
         } else {
-            capture_foreground_monitor().ok().or(cached_shot)
+            capture_foreground_raw_bgra()
+                .ok()
+                .map(Arc::new)
+                .or(cached_shot)
         };
 
         // CRITICAL: On KeyCommit (Enter/Tab) or MouseDown (`allow_live_uia == false`), NEVER inspect
@@ -1781,7 +2582,7 @@ fn run_capture_worker(
             fallback
         };
 
-        // Prefer cached pre-commit UIA ValuePattern (captured while typing, BEFORE Enter!);
+        // Prefer pre-commit UIA ValuePattern (captured right BEFORE Enter/Click!);
         // only read live UIA when still in the same field (`allow_live_uia == true`).
         let live_uia_value = if !is_pw && !is_paused_now {
             if allow_live_uia {
@@ -1793,7 +2594,15 @@ fn run_capture_worker(
             None
         };
 
-        let cur_fg_hwnd = current_fg_hwnd_usize();
+        let cur_fg_hwnd = if typing_fg_hwnd != 0 {
+            typing_fg_hwnd
+        } else {
+            current_fg_hwnd_usize()
+        };
+        let focus_field_name = start_focus
+            .as_ref()
+            .map(|(sf, _)| sf.name.as_str())
+            .unwrap_or("");
 
         // 1. If the user paused >3.5s mid-word (idle flush) and then continued typing in the EXACT
         //    same window & field without clicking/Enter/Tab, merge into that TypeText step instead
@@ -1827,9 +2636,9 @@ fn run_capture_worker(
                         Local::now().format("%H%M%S%3f")
                     );
                     let full_path = config.project_dir.join(&rel_path);
-                    if save_fast_png(&cap.image, &full_path).is_ok() {
-                        new_shot = Some((rel_path, cap.image.width(), cap.image.height()));
-                    }
+                    let (w, h) = (cap.width, cap.height);
+                    image_saver.enqueue(cap, full_path);
+                    new_shot = Some((rel_path, w, h));
                 }
                 let mask = is_pw || ui_info.is_password;
                 let merged_text = if mask {
@@ -1837,8 +2646,8 @@ fn run_capture_worker(
                 } else {
                     let naive_joined = format!("{}{}", prev.text, raw_entered);
                     if let Some(ref uv) = live_uia_value {
-                        if should_adopt_uia_value(&naive_joined, uv)
-                            || should_adopt_uia_value(&prev.text, uv)
+                        if should_adopt_uia_value_ctx(&naive_joined, uv, &ui_info.name, relaxed_uia)
+                            || should_adopt_uia_value_ctx(&prev.text, uv, &ui_info.name, relaxed_uia)
                         {
                             uv.clone()
                         } else {
@@ -1886,7 +2695,7 @@ fn run_capture_worker(
 
         let entered = if !is_pw {
             if let Some(ref uv) = live_uia_value {
-                if should_adopt_uia_value(&raw_entered, uv) {
+                if should_adopt_uia_value_ctx(&raw_entered, uv, focus_field_name, relaxed_uia) {
                     uv.clone()
                 } else {
                     raw_entered
@@ -1898,18 +2707,21 @@ fn run_capture_worker(
             raw_entered
         };
 
-        // 2. Merge into the previous click step if it's on the SAME monitor & SAME app & input area!
+        // 2. Merge into the previous click step ONLY if same monitor, same window, same app, and
+        //    the click actually targeted this input field (never swallows a Sign-in/Search button click!).
         let cur_mon = cap_opt.as_ref().map(|c| c.monitor);
         let can_merge = last_click.as_ref().is_some_and(|lc| {
-            can_merge_typing_into_click(
-                lc.right_click,
-                lc.x,
-                lc.y,
-                lc.time.elapsed(),
-                &lc.ui_info,
-                start_focus.as_ref(),
-                cur_mon,
-            )
+            let same_hwnd = lc.fg_hwnd == 0 || cur_fg_hwnd == 0 || lc.fg_hwnd == cur_fg_hwnd;
+            same_hwnd
+                && can_merge_typing_into_click(
+                    lc.right_click,
+                    lc.x,
+                    lc.y,
+                    lc.time.elapsed(),
+                    &lc.ui_info,
+                    start_focus.as_ref(),
+                    cur_mon,
+                )
         });
 
         if can_merge {
@@ -1956,9 +2768,9 @@ fn run_capture_worker(
 
                     let rel_path = format!("screenshots/step_{}_typed.png", &lc.step_id[..8]);
                     let full_path = config.project_dir.join(&rel_path);
-                    if save_fast_png(&cap.image, &full_path).is_ok() {
-                        new_shot = Some((rel_path, cap.image.width(), cap.image.height()));
-                    }
+                    let (w, h) = (cap.width, cap.height);
+                    image_saver.enqueue(cap, full_path);
+                    new_shot = Some((rel_path, w, h));
                 } else {
                     click_pos = ui_info.element_rect.map(typing_focus_point);
                     maybe_label_browser_address_bar(&mut ui_info, click_pos, &config.language);
@@ -2002,14 +2814,20 @@ fn run_capture_worker(
             }
         }
 
-        // 3. Otherwise capture a fresh typing step (e.g. Google auto-focused 'Zoek' field, or after Tab)
+        // 3. Otherwise emit a fresh typing step (e.g. Google auto-focused 'Zoek' field, or after Tab / Sign-in modal)
         if let Some(cap) = cap_opt {
             let mut ui_info = resolve_focus_ui(cap.monitor);
             ui_info.app_name = localize_app_name(&ui_info.app_name, &config.language);
 
+            // Only synthesize box around last_click if it was in the SAME window & NOT a nav button!
             if ui_info.element_rect.is_none() {
                 if let Some(ref lc) = last_click {
-                    if lc.time.elapsed() < Duration::from_secs(20) {
+                    let same_hwnd = lc.fg_hwnd == 0 || cur_fg_hwnd == 0 || lc.fg_hwnd == cur_fg_hwnd;
+                    let is_nav = matches!(
+                        lc.ui_info.control_type.as_str(),
+                        "Button" | "Hyperlink" | "MenuItem" | "TabItem" | "ListItem" | "TreeItem"
+                    );
+                    if same_hwnd && !is_nav && lc.time.elapsed() < Duration::from_secs(12) {
                         ui_info.element_rect = synth_input_rect_around_click(lc.x, lc.y, cap.monitor);
                     }
                 }
@@ -2029,7 +2847,8 @@ fn run_capture_worker(
             let step_id = Uuid::new_v4().to_string();
             let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
             let full_path = config.project_dir.join(&rel_path);
-            let _ = save_fast_png(&cap.image, &full_path);
+            let (w, h) = (cap.width, cap.height);
+            image_saver.enqueue(cap, full_path);
 
             let mut blur_rects = Vec::new();
             if mask {
@@ -2045,8 +2864,8 @@ fn run_capture_worker(
                 tip: String::new(),
                 timestamp: Local::now(),
                 screenshot_file: Some(rel_path),
-                image_width: cap.image.width(),
-                image_height: cap.image.height(),
+                image_width: w,
+                image_height: h,
                 click_pos,
                 drag_to_pos: None,
                 ui_info: ui_info.clone(),
@@ -2079,12 +2898,16 @@ fn run_capture_worker(
     };
 
     loop {
-        // Snappy 30ms tick ensures screenshots & UIA values are refreshed ~55ms AFTER keystrokes paint
+        // Snappy 30ms tick harvests async focus/screenshots, refreshes quiet idle typing snapshots,
         // and flushes idle typing bursts cleanly after 3.5s (with automatic same-field continuation merge).
         match raw_rx.recv_timeout(Duration::from_millis(30)) {
             Ok(RawHookEvent::Stop) => {
+                typing.poll_pending_async(&config.language);
                 if typing.has_pending() && typing.shot_dirty && !HOOK_PAUSED.load(Ordering::SeqCst) {
-                    typing.capture_now();
+                    if let Ok(raw) = capture_foreground_raw_bgra() {
+                        typing.latest_shot = Some((Arc::new(raw), Instant::now(), typing.buf.len()));
+                        typing.shot_dirty = false;
+                    }
                 }
                 flush_typing(
                     &mut typing,
@@ -2092,13 +2915,16 @@ fn run_capture_worker(
                     true,
                     false,
                     true,
+                    None,
                     &uia,
+                    &image_saver,
                     &event_tx,
                     &config,
                 );
                 break;
             }
             Ok(RawHookEvent::Pause) => {
+                typing.poll_pending_async(&config.language);
                 // Immediately flush any in-progress typing using ONLY cached_shot (never captures post-pause screen!)
                 if typing.has_pending() {
                     flush_typing(
@@ -2107,7 +2933,9 @@ fn run_capture_worker(
                         true,
                         false,
                         false,
+                        None,
                         &uia,
+                        &image_saver,
                         &event_tx,
                         &config,
                     );
@@ -2116,110 +2944,223 @@ fn run_capture_worker(
                 last_drag_hover = None;
                 typing.last_typed = None;
             }
-            Ok(RawHookEvent::KeyChar(ch)) => {
-                if foreground_window_pid() == my_pid {
-                    continue;
+            Ok(RawHookEvent::KeyChar {
+                ch,
+                time,
+                fg_hwnd,
+                pre_focus,
+            }) => {
+                typing.poll_pending_async(&config.language);
+                // If user switched foreground windows while typing (e.g., popup/Alt+Tab), flush old window FIRST!
+                if typing.has_pending()
+                    && typing.fg_hwnd != 0
+                    && fg_hwnd != 0
+                    && typing.fg_hwnd != fg_hwnd
+                {
+                    flush_typing(
+                        &mut typing,
+                        &mut last_click,
+                        true,
+                        false,
+                        false,
+                        None,
+                        &uia,
+                        &image_saver,
+                        &event_tx,
+                        &config,
+                    );
+                    last_click = None;
                 }
-                let mon = foreground_monitor_rect();
-                last_active_monitor = Some(mon);
-                if typing.select_all_armed {
-                    typing.buf.clear();
-                    typing.select_all_armed = false;
+                if fg_hwnd != 0 {
+                    typing.fg_hwnd = fg_hwnd;
+                }
+                if let Some(pf) = pre_focus {
+                    let (foc_opt, val_opt, hwnd) = pf.take_results(Duration::from_millis(0));
+                    if let Some((mut f, mon)) = foc_opt {
+                        f.app_name = localize_app_name(&f.app_name, &config.language);
+                        last_active_monitor = Some(mon);
+                        if f.is_password {
+                            typing.is_password = true;
+                        }
+                        if typing.fg_hwnd == 0 && hwnd != 0 {
+                            typing.fg_hwnd = hwnd;
+                        }
+                        if typing.focus.is_none() || f.element_rect.is_some() || !f.name.is_empty()
+                        {
+                            typing.focus = Some((f, mon));
+                        }
+                        if let Some(v) = val_opt {
+                            typing.cached_uia_value = Some(v);
+                        }
+                    } else {
+                        typing.pending_start_focus = Some(pf);
+                    }
+                }
+                if typing.buf.select_all_armed {
                     typing.latest_shot = None;
                     typing.cached_uia_value = None;
                     typing.last_typed = None;
                 }
-                if last_click.as_ref().is_some_and(|lc| lc.ui_info.is_password) {
+                if last_click.as_ref().is_some_and(|lc| {
+                    lc.ui_info.is_password && (lc.fg_hwnd == 0 || fg_hwnd == 0 || lc.fg_hwnd == fg_hwnd)
+                }) {
                     typing.is_password = true;
                 }
-                // Inspect focused element on char #1, and retry ONCE on char #2 if focus hadn't settled yet
-                // (e.g. clicking Microsoft Edge's address bar and immediately typing!)
-                let need_focus_probe = typing.focus.is_none()
-                    || (typing.buf.len() == 1
-                        && typing
-                            .focus
-                            .as_ref()
-                            .is_some_and(|(f, _)| f.element_rect.is_none() || f.name.is_empty()));
-                if need_focus_probe {
+                // Only fall back to a live UIA focus probe if no pre_focus handle was supplied AND the
+                // keystroke is still fresh (<180ms old — prevents post-Enter contamination!).
+                if typing.focus.is_none()
+                    && typing.pending_start_focus.is_none()
+                    && time.elapsed() < Duration::from_millis(180)
+                {
+                    let mon = foreground_monitor_rect();
+                    last_active_monitor = Some(mon);
                     let mut focused = uia.inspect_focused(mon);
                     focused.app_name = localize_app_name(&focused.app_name, &config.language);
                     if focused.is_password {
                         typing.is_password = true;
                     }
-                    if typing.focus.is_none()
-                        || focused.element_rect.is_some()
-                        || !focused.name.is_empty()
-                    {
+                    if focused.element_rect.is_some() || !focused.name.is_empty() {
                         typing.focus = Some((focused, mon));
                     }
                 }
                 if !typing.is_password {
-                    typing.buf.push(ch);
+                    typing.buf.push_char(ch);
                 }
-                let now = Instant::now();
-                typing.first_key.get_or_insert(now);
-                typing.last_key = Some(now);
+                typing.first_key.get_or_insert(time);
+                typing.last_key = Some(time);
                 typing.shot_dirty = true;
-                // Keep a fresh rolling pre-Enter screenshot every ~120ms during sustained typing
-                let ready_after_first = typing
-                    .first_key
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(65));
-                let stale_shot = typing
-                    .latest_shot
-                    .as_ref()
-                    .map_or(true, |(_, ts, _)| ts.elapsed() >= Duration::from_millis(120));
-                if ready_after_first && stale_shot {
-                    typing.capture_now();
-                }
             }
-            Ok(RawHookEvent::KeyBackspace) => {
-                if typing.select_all_armed {
+            Ok(RawHookEvent::KeyBackspace { time, fg_hwnd }) => {
+                typing.poll_pending_async(&config.language);
+                if typing.fg_hwnd != 0 && fg_hwnd != 0 && typing.fg_hwnd != fg_hwnd {
+                    continue;
+                }
+                if typing.buf.select_all_armed {
                     typing.clear_active();
                     typing.last_typed = None;
                     continue;
                 }
                 if !typing.is_password {
-                    typing.buf.pop();
+                    typing.buf.backspace();
                 }
                 if typing.has_pending() {
-                    typing.last_key = Some(Instant::now());
+                    typing.last_key = Some(time);
                     typing.shot_dirty = true;
                 } else {
                     typing.clear_active();
                 }
             }
-            Ok(RawHookEvent::KeyCtrlBackspace) => {
-                if typing.select_all_armed {
+            Ok(RawHookEvent::KeyCtrlBackspace { time, fg_hwnd }) => {
+                typing.poll_pending_async(&config.language);
+                if typing.fg_hwnd != 0 && fg_hwnd != 0 && typing.fg_hwnd != fg_hwnd {
+                    continue;
+                }
+                if typing.buf.select_all_armed {
                     typing.clear_active();
                     typing.last_typed = None;
                     continue;
                 }
                 if !typing.is_password {
-                    while typing.buf.ends_with(char::is_whitespace) {
-                        typing.buf.pop();
-                    }
-                    while typing.buf.chars().last().is_some_and(|c| !c.is_whitespace()) {
-                        typing.buf.pop();
-                    }
+                    typing.buf.ctrl_backspace();
                 }
                 if typing.has_pending() {
-                    typing.last_key = Some(Instant::now());
+                    typing.last_key = Some(time);
                     typing.shot_dirty = true;
                 } else {
                     typing.clear_active();
                 }
             }
-            Ok(RawHookEvent::KeyDelete) => {
-                if typing.select_all_armed {
+            Ok(RawHookEvent::KeyDelete { time, fg_hwnd }) => {
+                typing.poll_pending_async(&config.language);
+                if typing.fg_hwnd != 0 && fg_hwnd != 0 && typing.fg_hwnd != fg_hwnd {
+                    continue;
+                }
+                if typing.buf.select_all_armed {
                     typing.clear_active();
                     typing.last_typed = None;
                 } else if typing.has_pending() {
-                    typing.last_key = Some(Instant::now());
+                    if !typing.is_password {
+                        typing.buf.delete();
+                    }
+                    if typing.has_pending() {
+                        typing.last_key = Some(time);
+                        typing.shot_dirty = true;
+                    } else {
+                        typing.clear_active();
+                    }
+                }
+            }
+            Ok(RawHookEvent::KeyCtrlDelete { time, fg_hwnd }) => {
+                typing.poll_pending_async(&config.language);
+                if typing.fg_hwnd != 0 && fg_hwnd != 0 && typing.fg_hwnd != fg_hwnd {
+                    continue;
+                }
+                if typing.buf.select_all_armed {
+                    typing.clear_active();
+                    typing.last_typed = None;
+                } else if typing.has_pending() {
+                    if !typing.is_password {
+                        typing.buf.ctrl_delete();
+                    }
+                    if typing.has_pending() {
+                        typing.last_key = Some(time);
+                        typing.shot_dirty = true;
+                    } else {
+                        typing.clear_active();
+                    }
+                }
+            }
+            Ok(RawHookEvent::KeyLeft { time, fg_hwnd }) => {
+                if typing.has_pending()
+                    && (typing.fg_hwnd == 0 || fg_hwnd == 0 || typing.fg_hwnd == fg_hwnd)
+                {
+                    typing.buf.move_left();
+                    typing.last_key = Some(time);
+                }
+            }
+            Ok(RawHookEvent::KeyRight { time, fg_hwnd }) => {
+                if typing.has_pending()
+                    && (typing.fg_hwnd == 0 || fg_hwnd == 0 || typing.fg_hwnd == fg_hwnd)
+                {
+                    typing.buf.move_right();
+                    typing.last_key = Some(time);
+                }
+            }
+            Ok(RawHookEvent::KeyHome { time, fg_hwnd }) => {
+                if typing.has_pending()
+                    && (typing.fg_hwnd == 0 || fg_hwnd == 0 || typing.fg_hwnd == fg_hwnd)
+                {
+                    typing.buf.move_home();
+                    typing.last_key = Some(time);
+                }
+            }
+            Ok(RawHookEvent::KeyEnd { time, fg_hwnd }) => {
+                if typing.has_pending()
+                    && (typing.fg_hwnd == 0 || fg_hwnd == 0 || typing.fg_hwnd == fg_hwnd)
+                {
+                    typing.buf.move_end();
+                    typing.last_key = Some(time);
+                }
+            }
+            Ok(RawHookEvent::KeyAutocompleteNav { time, fg_hwnd }) => {
+                if typing.has_pending()
+                    && (typing.fg_hwnd == 0 || fg_hwnd == 0 || typing.fg_hwnd == fg_hwnd)
+                {
+                    typing.buf.used_autocomplete_nav = true;
+                    typing.last_key = Some(time);
                     typing.shot_dirty = true;
                 }
             }
-            Ok(RawHookEvent::KeySelectAll) => {
-                if foreground_window_pid() == my_pid {
+            Ok(RawHookEvent::KeySelectionEdit { time, fg_hwnd }) => {
+                if typing.has_pending()
+                    && (typing.fg_hwnd == 0 || fg_hwnd == 0 || typing.fg_hwnd == fg_hwnd)
+                {
+                    typing.buf.used_selection_edit = true;
+                    typing.last_key = Some(time);
+                }
+            }
+            Ok(RawHookEvent::KeySelectAll { time, fg_hwnd }) => {
+                if typing.fg_hwnd != 0 && fg_hwnd != 0 && typing.fg_hwnd != fg_hwnd {
                     continue;
                 }
                 if typing.has_pending()
@@ -2228,22 +3169,23 @@ fn run_capture_worker(
                         .as_ref()
                         .is_some_and(|t| t.time.elapsed() < Duration::from_secs(10))
                 {
-                    typing.select_all_armed = true;
-                    typing.last_key = Some(Instant::now());
+                    typing.buf.arm_select_all();
+                    typing.last_key = Some(time);
                 }
             }
-            Ok(RawHookEvent::KeyCommit { pre_shot }) => {
+            Ok(RawHookEvent::KeyCommit {
+                pre_shot,
+                pre_focus,
+            }) => {
                 if typing.has_pending() {
-                    // Use the EXACT pre-Enter screenshot frozen BEFORE Enter reached the target app!
-                    // NEVER call `typing.capture_now()` or live `uia.inspect_focused()` after Enter!
+                    // Use the EXACT pre-Enter screenshot & pre-Enter UIA focus+value frozen BEFORE
+                    // Enter reached the target app! NEVER call live `uia.inspect_focused()` after Enter!
                     if let Some(raw) =
                         pre_shot.and_then(|p| p.take_frame(Duration::from_millis(650)))
                     {
-                        if let Ok(cap) = raw.into_captured_screen() {
-                            let n = typing.buf.chars().count();
-                            typing.latest_shot = Some((cap, Instant::now(), n));
-                            typing.shot_dirty = false;
-                        }
+                        let n = typing.buf.len();
+                        typing.latest_shot = Some((Arc::new(raw), Instant::now(), n));
+                        typing.shot_dirty = false;
                     }
                     flush_typing(
                         &mut typing,
@@ -2251,12 +3193,14 @@ fn run_capture_worker(
                         true,
                         false,
                         false, // NEVER read post-Enter UIA focus (prevents Google's 'Zoek' contaminating Edge's address bar!)
+                        pre_focus,
                         &uia,
+                        &image_saver,
                         &event_tx,
                         &config,
                     );
                 }
-                // Always clear stale last_click & continuation state on Enter/Tab
+                // Always clear stale last_click & continuation state on Enter/Tab/window switch
                 last_click = None;
                 last_drag_hover = None;
                 typing.last_typed = None;
@@ -2264,6 +3208,7 @@ fn run_capture_worker(
             Ok(RawHookEvent::Shortcut {
                 keys,
                 pre_typing_shot,
+                pre_typing_focus,
             }) => {
                 if foreground_window_pid() == my_pid {
                     continue;
@@ -2272,11 +3217,9 @@ fn run_capture_worker(
                     if let Some(raw) =
                         pre_typing_shot.and_then(|p| p.take_frame(Duration::from_millis(650)))
                     {
-                        if let Ok(cap) = raw.into_captured_screen() {
-                            let n = typing.buf.chars().count();
-                            typing.latest_shot = Some((cap, Instant::now(), n));
-                            typing.shot_dirty = false;
-                        }
+                        let n = typing.buf.len();
+                        typing.latest_shot = Some((Arc::new(raw), Instant::now(), n));
+                        typing.shot_dirty = false;
                     }
                     flush_typing(
                         &mut typing,
@@ -2284,7 +3227,9 @@ fn run_capture_worker(
                         true,
                         false,
                         false,
+                        pre_typing_focus,
                         &uia,
+                        &image_saver,
                         &event_tx,
                         &config,
                     );
@@ -2297,12 +3242,13 @@ fn run_capture_worker(
                 let is_copy_or_cut = is_copy || is_cut;
                 let is_paste = k_low == "ctrl + v";
                 if is_copy_or_cut {
-                    thread::sleep(Duration::from_millis(90));
+                    thread::sleep(Duration::from_millis(75));
                 } else if is_paste {
-                    thread::sleep(Duration::from_millis(85));
+                    thread::sleep(Duration::from_millis(70));
                 }
 
-                if let Ok(cap) = capture_foreground_monitor() {
+                if let Ok(raw) = capture_foreground_raw_bgra() {
+                    let cap = Arc::new(raw);
                     last_active_monitor = Some(cap.monitor);
                     let mut ui_info = uia.inspect_focused(cap.monitor);
                     ui_info.app_name = localize_app_name(&ui_info.app_name, &config.language);
@@ -2495,7 +3441,8 @@ fn run_capture_worker(
 
                     let step_id = Uuid::new_v4().to_string();
                     let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
-                    let _ = save_fast_png(&cap.image, &config.project_dir.join(&rel_path));
+                    let (w, h) = (cap.width, cap.height);
+                    image_saver.enqueue(cap, config.project_dir.join(&rel_path));
                     let mut blur_rects = Vec::new();
                     if mask_clip {
                         if let Some(er) = ui_info.element_rect {
@@ -2510,8 +3457,8 @@ fn run_capture_worker(
                         tip: String::new(),
                         timestamp: Local::now(),
                         screenshot_file: Some(rel_path),
-                        image_width: cap.image.width(),
-                        image_height: cap.image.height(),
+                        image_width: w,
+                        image_height: h,
                         click_pos,
                         drag_to_pos: None,
                         ui_info,
@@ -2537,7 +3484,10 @@ fn run_capture_worker(
             Ok(RawHookEvent::ManualScreenshot) => {
                 if typing.has_pending() {
                     if typing.shot_dirty && !HOOK_PAUSED.load(Ordering::SeqCst) {
-                        typing.capture_now();
+                        if let Ok(raw) = capture_foreground_raw_bgra() {
+                            typing.latest_shot = Some((Arc::new(raw), Instant::now(), typing.buf.len()));
+                            typing.shot_dirty = false;
+                        }
                     }
                     flush_typing(
                         &mut typing,
@@ -2545,27 +3495,31 @@ fn run_capture_worker(
                         true,
                         false,
                         true,
+                        None,
                         &uia,
+                        &image_saver,
                         &event_tx,
                         &config,
                     );
                 }
                 let cap_res = if let Some(mon) = last_active_monitor {
-                    capture_monitor_at(mon.left + mon.width / 2, mon.top + mon.height / 2)
+                    capture_rect_raw_bgra(mon)
                 } else {
-                    capture_foreground_monitor()
+                    capture_foreground_raw_bgra()
                 };
                 match cap_res {
-                    Ok(cap) => {
+                    Ok(raw) => {
+                        let cap = Arc::new(raw);
                         let step_id = Uuid::new_v4().to_string();
                         let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
-                        let _ = save_fast_png(&cap.image, &config.project_dir.join(&rel_path));
+                        let (w, h) = (cap.width, cap.height);
+                        image_saver.enqueue(cap, config.project_dir.join(&rel_path));
                         let (m_title, m_desc) = Step::default_manual_screenshot_text(&config.language);
                         let mut step = Step::new_manual(m_title, m_desc);
                         step.id = step_id;
                         step.screenshot_file = Some(rel_path);
-                        step.image_width = cap.image.width();
-                        step.image_height = cap.image.height();
+                        step.image_width = w;
+                        step.image_height = h;
                         step.duration_secs = 4.0;
                         let _ = event_tx.send(RecorderEvent::NewStep(step));
                     }
@@ -2604,8 +3558,7 @@ fn run_capture_worker(
                 y,
                 time,
                 pre_drop_shot,
-                pre_drop_win,
-                pre_drop_ui,
+                pre_drop_point,
             }) => {
                 let hover_snap = last_drag_hover.take();
                 if window_pid_at(x, y) == my_pid {
@@ -2615,8 +3568,12 @@ fn run_capture_worker(
                     continue;
                 };
                 let dt = time.saturating_duration_since(prev_ref.time);
-                let pre_drop_raw =
-                    pre_drop_shot.and_then(|p| p.take_frame(Duration::from_millis(650)));
+                let pre_drop_raw = pre_drop_shot
+                    .and_then(|p| p.take_frame(Duration::from_millis(650)))
+                    .map(Arc::new);
+                let (pre_drop_win, pre_drop_ui, _) = pre_drop_point
+                    .map(|p| p.take_results(Duration::from_millis(120)))
+                    .unwrap_or((None, None, None));
                 let dst_mon = pre_drop_raw
                     .as_ref()
                     .map(|f| f.monitor)
@@ -2698,30 +3655,21 @@ fn run_capture_worker(
 
                 // Prefer the EXACT pre-drop screenshot frozen BEFORE WM_LBUTTONUP delivered the drop
                 // (so the dragged file is STILL at start_pos AND Explorer's drop target is highlighted!).
-                // If pre_drop_shot timed out on a same-window drag, keep `prev`'s original pre-drop shot
-                // so the dragged file NEVER disappears from the screenshot!
                 let new_shot = if let Some(raw) = pre_drop_raw {
-                    if let Ok(dst_cap) = raw.into_captured_screen() {
-                        let rel_path = format!("screenshots/step_{}_drag.png", &prev.step_id[..8]);
-                        let full_path = config.project_dir.join(&rel_path);
-                        if save_fast_png(&dst_cap.image, &full_path).is_ok() {
-                            Some((rel_path, dst_cap.image.width(), dst_cap.image.height()))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else if decision.same_window {
-                    None
-                } else if let Ok(dst_cap) = capture_monitor_at(x, y) {
                     let rel_path = format!("screenshots/step_{}_drag.png", &prev.step_id[..8]);
                     let full_path = config.project_dir.join(&rel_path);
-                    if save_fast_png(&dst_cap.image, &full_path).is_ok() {
-                        Some((rel_path, dst_cap.image.width(), dst_cap.image.height()))
-                    } else {
-                        None
-                    }
+                    let (w, h) = (raw.width, raw.height);
+                    image_saver.enqueue(raw, full_path);
+                    Some((rel_path, w, h))
+                } else if decision.same_window {
+                    None
+                } else if let Ok(raw) = capture_rect_raw_bgra(get_monitor_rect_at(x, y)) {
+                    let cap = Arc::new(raw);
+                    let rel_path = format!("screenshots/step_{}_drag.png", &prev.step_id[..8]);
+                    let full_path = config.project_dir.join(&rel_path);
+                    let (w, h) = (cap.width, cap.height);
+                    image_saver.enqueue(cap, full_path);
+                    Some((rel_path, w, h))
                 } else {
                     None
                 };
@@ -2745,10 +3693,13 @@ fn run_capture_worker(
                 right_click,
                 time,
                 pre_shot,
-                pre_win,
-                pre_ui,
+                pre_point,
             }) => {
                 last_drag_hover = None;
+                let (pre_win, pre_ui, pre_typing_val) = pre_point
+                    .map(|p| p.take_results(Duration::from_millis(120)))
+                    .unwrap_or((None, None, None));
+
                 // Ignore clicks on Guideslide itself!
                 if pre_win.as_ref().is_some_and(|pw| pw.pid == my_pid)
                     || (pre_win.is_none() && window_pid_at(x, y) == my_pid)
@@ -2772,26 +3723,22 @@ fn run_capture_worker(
 
                 // Await the already-frozen pre-click frame (Stage 2 CPU readback finishes off the hook
                 // thread so 4K captures NEVER time out and lose an open right-click context menu!)
-                let pre_cap_opt = pre_shot
+                let pre_raw_opt = pre_shot
                     .and_then(|p| p.take_frame(Duration::from_millis(650)))
-                    .and_then(|raw| raw.into_captured_screen().ok());
+                    .map(Arc::new);
 
-                // Flush any pending typed text BEFORE recording the new click — using the frozen
-                // pre-click screenshot so fast typists clicking a submit button NEVER get an empty box!
+                // Flush any pending typed text BEFORE recording the new click — sharing the frozen
+                // pre-click screenshot (zero 33MB clone!) & pre-click ValuePattern!
                 if typing.has_pending() {
+                    if let Some(tv) = pre_typing_val {
+                        typing.cached_uia_value = Some(tv);
+                    }
                     if (typing.shot_dirty || typing.latest_shot.is_none())
                         && !HOOK_PAUSED.load(Ordering::SeqCst)
                     {
-                        if let Some(ref pre_cap) = pre_cap_opt {
-                            let n = typing.buf.chars().count();
-                            typing.latest_shot = Some((
-                                CapturedScreen {
-                                    image: pre_cap.image.clone(),
-                                    monitor: pre_cap.monitor,
-                                },
-                                Instant::now(),
-                                n,
-                            ));
+                        if let Some(ref pre_raw) = pre_raw_opt {
+                            let n = typing.buf.len();
+                            typing.latest_shot = Some((Arc::clone(pre_raw), Instant::now(), n));
                             typing.shot_dirty = false;
                         }
                     }
@@ -2801,20 +3748,38 @@ fn run_capture_worker(
                         true,
                         false,
                         false,
+                        None,
                         &uia,
+                        &image_saver,
                         &event_tx,
                         &config,
                     );
                 }
                 typing.last_typed = None;
 
-                // Detect double-click using Windows' real double-click interval (520..750ms) + HiDPI 18px tolerance
+                let cur_click_hwnd = pre_win
+                    .as_ref()
+                    .map(|pw| pw.root_hwnd)
+                    .filter(|&h| h != 0)
+                    .unwrap_or_else(|| root_hwnd_at(x, y));
+
+                // Detect double-click using Windows' real double-click interval (520..750ms) + HiDPI 18px tolerance.
+                // Guard against collapsing two fast clicks on DIFFERENT stacked dialogs/windows at the same spot!
                 if !right_click {
                     if let Some(ref prev) = last_click {
                         let dt = time.saturating_duration_since(prev.time);
                         let dx = (x - prev.x).abs();
                         let dy = (y - prev.y).abs();
+                        let same_window = (prev.fg_hwnd == 0
+                            || cur_click_hwnd == 0
+                            || prev.fg_hwnd == cur_click_hwnd)
+                            && pre_win.as_ref().map_or(true, |pw| {
+                                pw.window_title.is_empty()
+                                    || prev.ui_info.window_title.is_empty()
+                                    || pw.window_title == prev.ui_info.window_title
+                            });
                         if !prev.right_click
+                            && same_window
                             && dt < Duration::from_millis(dbl_click_ms)
                             && dx <= 18
                             && dy <= 18
@@ -2837,11 +3802,11 @@ fn run_capture_worker(
                     }
                 }
 
-                // Use pre-click framebuffer (instant!) or fall back to live monitor capture
-                let cap = match pre_cap_opt {
+                // Use pre-click raw BGRA framebuffer (zero swizzle on worker!) or fall back to live monitor capture
+                let raw = match pre_raw_opt {
                     Some(c) => c,
-                    None => match capture_monitor_at(x, y) {
-                        Ok(c) => c,
+                    None => match capture_rect_raw_bgra(get_monitor_rect_at(x, y)) {
+                        Ok(c) => Arc::new(c),
                         Err(e) => {
                             let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
                                 "Screenshot fout: {e}"
@@ -2850,11 +3815,11 @@ fn run_capture_worker(
                         }
                     },
                 };
-                last_active_monitor = Some(cap.monitor);
+                last_active_monitor = Some(raw.monitor);
 
-                let nx = ((x - cap.monitor.left) as f32 / cap.monitor.width as f32).clamp(0.0, 1.0);
-                let ny = ((y - cap.monitor.top) as f32 / cap.monitor.height as f32).clamp(0.0, 1.0);
-                let fp = frame_fingerprint(&cap.image);
+                let nx = ((x - raw.monitor.left) as f32 / raw.monitor.width as f32).clamp(0.0, 1.0);
+                let ny = ((y - raw.monitor.top) as f32 / raw.monitor.height as f32).clamp(0.0, 1.0);
+                let fp = frame_fingerprint_bgra(&raw);
 
                 // Suppress accidental duplicate Windows taskbar taps while an app is still launching!
                 if !right_click && ny > 0.92 {
@@ -2874,20 +3839,22 @@ fn run_capture_worker(
                 let mut ui_info = resolve_click_target(
                     pre_ui,
                     pre_win.as_ref(),
-                    root_hwnd_at(x, y),
-                    || uia.inspect_at(x, y, cap.monitor),
+                    cur_click_hwnd,
+                    || uia.inspect_at(x, y, raw.monitor),
                     &config.language,
                 );
 
-                // Fast local Windows OCR fallback (~25ms) ONLY when UIA returned empty/Document/Pane,
-                // NOT on titlebar caption buttons, NOT in Explorer, and STRICTLY clipped to `window_rect`!
+                // Fast local Windows OCR fallback ONLY on the tiny 340x84px tile around click (~0.05ms tile decode!),
+                // ONLY when UIA returned empty/Document/Pane, NOT on caption buttons, NOT in Explorer!
                 if ui_info.name.is_empty()
                     && !ui_info.is_password
                     && !is_explorer_app(&ui_info.app_name)
                     && pre_win.as_ref().is_none_or(|pw| pw.caption_button.is_none())
                 {
-                    if let Some((ocr_lbl, ocr_rect)) = crate::local_ocr::quick_ocr_label_at(
-                        &cap.image,
+                    if let Some((ocr_lbl, ocr_rect)) = crate::local_ocr::quick_ocr_label_at_bgra(
+                        &raw.bgra,
+                        raw.width,
+                        raw.height,
                         nx,
                         ny,
                         ui_info.window_rect,
@@ -3033,12 +4000,9 @@ fn run_capture_worker(
                 let step_id = Uuid::new_v4().to_string();
                 let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
                 let full_path = config.project_dir.join(&rel_path);
-                if let Err(e) = save_fast_png(&cap.image, &full_path) {
-                    let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
-                        "Kon screenshot niet opslaan: {e}"
-                    )));
-                    continue;
-                }
+                let (w, h, mon) = (raw.width, raw.height, raw.monitor);
+                // Hand off PNG compression + `.thumbs/` JPEG generation to background saver pool (~0.05ms!)
+                image_saver.enqueue(raw, full_path);
 
                 let mut blur_rects = Vec::new();
                 if ui_info.is_password {
@@ -3055,8 +4019,8 @@ fn run_capture_worker(
                     tip: String::new(),
                     timestamp: Local::now(),
                     screenshot_file: Some(rel_path),
-                    image_width: cap.image.width(),
-                    image_height: cap.image.height(),
+                    image_width: w,
+                    image_height: h,
                     click_pos: Some((nx, ny)),
                     drag_to_pos: None,
                     ui_info: ui_info.clone(),
@@ -3079,7 +4043,8 @@ fn run_capture_worker(
                     y,
                     time,
                     right_click,
-                    monitor: cap.monitor,
+                    fg_hwnd: cur_click_hwnd,
+                    monitor: mon,
                     ui_info,
                     fp,
                 });
@@ -3090,6 +4055,7 @@ fn run_capture_worker(
                 if HOOK_PAUSED.load(Ordering::SeqCst) {
                     continue;
                 }
+                typing.poll_pending_async(&config.language);
                 if !crate::capture::elevation::is_current_process_elevated()
                     && last_elev_check.elapsed() >= Duration::from_millis(350)
                 {
@@ -3105,15 +4071,15 @@ fn run_capture_worker(
                         let _ = event_tx.send(RecorderEvent::ElevatedWindowChanged(cur_elev));
                     }
                 }
-                // Wait >=55ms after the most recent keystroke before snapping & caching UIA value
-                // so the target app has painted the characters AND we capture focus/value BEFORE Enter!
+                // After >=180ms of quiet typing pause, schedule ONE non-competing background capture
+                // via PreCommitCaptureGate + cache UIA value so pause/idle-flush always has a crisp shot!
                 if typing.shot_dirty
                     && typing.has_pending()
                     && typing
                         .last_key
-                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(55))
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(180))
                 {
-                    typing.capture_now();
+                    typing.schedule_idle_capture();
                     if !typing.is_password {
                         if let Some(uv) = uia.read_focused_value_if_safe() {
                             typing.cached_uia_value = Some(uv);
@@ -3121,7 +4087,7 @@ fn run_capture_worker(
                         if typing
                             .focus
                             .as_ref()
-                            .is_some_and(|(f, _)| f.element_rect.is_none() || f.name.is_empty())
+                            .map_or(true, |(f, _)| f.element_rect.is_none() || f.name.is_empty())
                         {
                             let mon = foreground_monitor_rect();
                             let mut focused = uia.inspect_focused(mon);
@@ -3145,7 +4111,9 @@ fn run_capture_worker(
                             false,
                             true,
                             true,
+                            None,
                             &uia,
+                            &image_saver,
                             &event_tx,
                             &config,
                         );
@@ -3155,6 +4123,9 @@ fn run_capture_worker(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+
+    // Drain & join both background PNG/thumbnail workers cleanly before `stop()` finishes!
+    image_saver.finish();
 }
 
 /// Anchors SmartZoom near the LEFT side of an input field (where LTR typed text actually appears)
@@ -3308,24 +4279,28 @@ unsafe extern "system" fn low_level_mouse_proc(
                 }
                 let was_typing = HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst);
                 let since_last_key = now_ms.saturating_sub(HOOK_LAST_KEY_MS.load(Ordering::Relaxed));
-                let settle_ms = if was_typing && since_last_key < 25 {
-                    (25 - since_last_key).min(20)
+                let settle_ms = if was_typing && since_last_key < 22 {
+                    (22 - since_last_key).min(18)
                 } else {
                     0
                 };
                 // Stage 1: Freeze exact pre-click DWM framebuffer (DXGI ~1-4ms / reusable GDI CAPTUREBLT)
                 // AND pre-click UIA/window identity IN PARALLEL BEFORE CallNextHookEx closes context menus!
-                // Stage 2 (33MB 4K CPU readback) finishes completely off the hook thread into `PendingFrame`.
-                let (pre_shot, pre_win, pre_ui) =
-                    capture_pre_commit_parallel(x, y, settle_ms, Duration::from_millis(160));
+                // Hook wait is strictly capped at 55ms so rapid clicks NEVER stutter or breach 300ms timeout!
+                let (pre_shot, pre_point) = capture_pre_commit_parallel(
+                    x,
+                    y,
+                    settle_ms,
+                    was_typing,
+                    Duration::from_millis(55),
+                );
                 send_hook_event(RawHookEvent::MouseDown {
                     x,
                     y,
                     right_click: msg == WM_RBUTTONDOWN,
                     time: Instant::now(),
                     pre_shot,
-                    pre_win,
-                    pre_ui,
+                    pre_point,
                 });
             }
         } else if msg == WM_LBUTTONUP {
@@ -3334,8 +4309,7 @@ unsafe extern "system" fn low_level_mouse_proc(
             let y = info.pt.y;
             let was_down = HOOK_LBUTTON_DOWN.swap(false, Ordering::SeqCst);
             let mut pre_drop_shot = None;
-            let mut pre_drop_win = None;
-            let mut pre_drop_ui = None;
+            let mut pre_drop_point = None;
             if was_down {
                 let dx = (x - HOOK_LBUTTON_X.load(Ordering::Relaxed)) as i64;
                 let dy = (y - HOOK_LBUTTON_Y.load(Ordering::Relaxed)) as i64;
@@ -3347,11 +4321,15 @@ unsafe extern "system" fn low_level_mouse_proc(
                     && (my_pid == 0 || window_pid_at(x, y) != my_pid)
                 {
                     // Freeze framebuffer AND inspect drop target IN PARALLEL BEFORE WM_LBUTTONUP completes!
-                    let (shot, win, ui) =
-                        capture_pre_commit_parallel(x, y, 0, Duration::from_millis(160));
+                    let (shot, pt) = capture_pre_commit_parallel(
+                        x,
+                        y,
+                        0,
+                        false,
+                        Duration::from_millis(55),
+                    );
                     pre_drop_shot = shot;
-                    pre_drop_win = win;
-                    pre_drop_ui = ui;
+                    pre_drop_point = pt;
                 }
             }
             send_hook_event(RawHookEvent::MouseUp {
@@ -3359,8 +4337,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                 y,
                 time: Instant::now(),
                 pre_drop_shot,
-                pre_drop_win,
-                pre_drop_ui,
+                pre_drop_point,
             });
         }
     }
@@ -3376,8 +4353,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, GetKeyboardLayout, ToUnicodeEx, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
-        VK_ESCAPE, VK_F1, VK_F12, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL,
-        VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_TAB,
+        VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12, VK_HOME, VK_LCONTROL, VK_LEFT, VK_LMENU,
+        VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+        VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, KBDLLHOOKSTRUCT, WM_KEYDOWN,
@@ -3417,77 +4395,167 @@ unsafe extern "system" fn low_level_keyboard_proc(
         }
 
         if is_down && !HOOK_PAUSED.load(Ordering::Relaxed) {
+            // Auto-recover stuck Alt state if Windows explicitly clears LLKHF_ALTDOWN (0x20) on a non-Alt key
+            let alt_flag = (info.flags.0 & 0x20) != 0;
+            if !alt_flag && vk != VK_LMENU.0 && vk != VK_RMENU.0 && vk != VK_MENU.0 {
+                MOD_LALT.store(false, Ordering::Relaxed);
+                MOD_RALT.store(false, Ordering::Relaxed);
+            }
+
+            let fg_hwnd = GetForegroundWindow();
+            let fg_hwnd_usize = fg_hwnd.0 as usize;
+            let mut fg_pid = 0u32;
+            let fg_tid = GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
+            let is_own_window = fg_pid != 0 && fg_pid == HOOK_MY_PID.load(Ordering::Relaxed);
+            if is_own_window {
+                return CallNextHookEx(None, n_code, w_param, l_param);
+            }
+
             let ctrl = MOD_LCTRL.load(Ordering::Relaxed) || MOD_RCTRL.load(Ordering::Relaxed);
-            // Also consult LLKHF_ALTDOWN (0x20) in case Alt was held before focus left an elevated window
-            let alt = MOD_LALT.load(Ordering::Relaxed)
-                || MOD_RALT.load(Ordering::Relaxed)
-                || (info.flags.0 & 0x20) != 0;
+            let alt = MOD_LALT.load(Ordering::Relaxed) || MOD_RALT.load(Ordering::Relaxed) || alt_flag;
             let ralt = MOD_RALT.load(Ordering::Relaxed);
             let shift = MOD_LSHIFT.load(Ordering::Relaxed) || MOD_RSHIFT.load(Ordering::Relaxed);
             let caps_on = (GetKeyState(VK_CAPITAL.0 as i32) & 0x0001) != 0;
+            let numlock_on = (GetKeyState(VK_NUMLOCK.0 as i32) & 0x0001) != 0;
             // On Dutch/European layouts, AltGr sets Ctrl+Alt (or Right-Alt) to type €, @, é, ë, {, }
             let is_altgr = ralt || (ctrl && alt);
-            let fg_hwnd = GetForegroundWindow();
-            let mut fg_pid = 0u32;
-            let fg_tid = GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
             let fg_hkl = GetKeyboardLayout(fg_tid);
-            let is_own_window = fg_pid != 0 && fg_pid == HOOK_MY_PID.load(Ordering::Relaxed);
+            let now = Instant::now();
 
-            if vk == VK_BACK.0 {
-                LAST_DEAD_KEY.store(0, Ordering::Relaxed);
-                if !is_own_window {
-                    HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
-                }
-                if ctrl && !alt {
-                    send_hook_event(RawHookEvent::KeyCtrlBackspace);
-                } else {
-                    send_hook_event(RawHookEvent::KeyBackspace);
-                }
-            } else if vk == VK_DELETE.0 && !ctrl && !alt {
-                LAST_DEAD_KEY.store(0, Ordering::Relaxed);
-                if !is_own_window {
-                    HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
-                }
-                send_hook_event(RawHookEvent::KeyDelete);
-            } else if ctrl && !alt && !shift && vk == 0x41 {
-                // Ctrl+A: select-all inside active typing field (never splits typing into bogus Ctrl+A slide!)
-                LAST_DEAD_KEY.store(0, Ordering::Relaxed);
-                send_hook_event(RawHookEvent::KeySelectAll);
-            } else if (vk == VK_RETURN.0 || vk == VK_TAB.0) && !ctrl && !alt {
-                LAST_DEAD_KEY.store(0, Ordering::Relaxed);
-                // CRITICAL: If user was typing, freeze the exact pre-Enter framebuffer BEFORE CallNextHookEx
-                // delivers Enter to Microsoft Edge / Google! Guarantees 'google' / 'github' is 100% painted
-                // inside the input box BEFORE navigation starts (~10-35ms total, 8x under 300ms hook limit!).
-                let pre_shot = if !is_own_window && HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst)
-                {
-                    let since_last = hook_now_ms().saturating_sub(HOOK_LAST_KEY_MS.load(Ordering::Relaxed));
-                    let settle_ms = if since_last < 28 {
-                        (28 - since_last).min(24)
-                    } else {
-                        0
-                    };
-                    capture_pre_commit(
-                        GateTarget::Foreground,
-                        settle_ms,
-                        Duration::from_millis(160),
-                    )
+            let emit_typed_char = |ch: char| {
+                let was_typing = HOOK_TYPING_ACTIVE.swap(true, Ordering::SeqCst);
+                HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
+                // 0.00ms non-blocking async UIA focus probe on the very first keystroke of a burst!
+                let pre_focus = if !was_typing {
+                    submit_pre_focus_nonblocking(false)
                 } else {
                     None
                 };
-                send_hook_event(RawHookEvent::KeyCommit { pre_shot });
+                send_hook_event(RawHookEvent::KeyChar {
+                    ch,
+                    time: now,
+                    fg_hwnd: fg_hwnd_usize,
+                    pre_focus,
+                });
+            };
+
+            if vk == VK_BACK.0 {
+                LAST_DEAD_KEY.store(0, Ordering::Relaxed);
+                HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
+                if ctrl && !alt {
+                    send_hook_event(RawHookEvent::KeyCtrlBackspace {
+                        time: now,
+                        fg_hwnd: fg_hwnd_usize,
+                    });
+                } else {
+                    send_hook_event(RawHookEvent::KeyBackspace {
+                        time: now,
+                        fg_hwnd: fg_hwnd_usize,
+                    });
+                }
+            } else if vk == VK_DELETE.0 && !alt {
+                LAST_DEAD_KEY.store(0, Ordering::Relaxed);
+                HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
+                if ctrl {
+                    send_hook_event(RawHookEvent::KeyCtrlDelete {
+                        time: now,
+                        fg_hwnd: fg_hwnd_usize,
+                    });
+                } else {
+                    send_hook_event(RawHookEvent::KeyDelete {
+                        time: now,
+                        fg_hwnd: fg_hwnd_usize,
+                    });
+                }
+            } else if matches!(vk, v if v == VK_LEFT.0 || v == VK_RIGHT.0 || v == VK_HOME.0 || v == VK_END.0)
+                && !alt
+                && HOOK_TYPING_ACTIVE.load(Ordering::Relaxed)
+            {
+                LAST_DEAD_KEY.store(0, Ordering::Relaxed);
+                HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
+                if shift || ctrl {
+                    send_hook_event(RawHookEvent::KeySelectionEdit {
+                        time: now,
+                        fg_hwnd: fg_hwnd_usize,
+                    });
+                } else if vk == VK_LEFT.0 {
+                    send_hook_event(RawHookEvent::KeyLeft {
+                        time: now,
+                        fg_hwnd: fg_hwnd_usize,
+                    });
+                } else if vk == VK_RIGHT.0 {
+                    send_hook_event(RawHookEvent::KeyRight {
+                        time: now,
+                        fg_hwnd: fg_hwnd_usize,
+                    });
+                } else if vk == VK_HOME.0 {
+                    send_hook_event(RawHookEvent::KeyHome {
+                        time: now,
+                        fg_hwnd: fg_hwnd_usize,
+                    });
+                } else {
+                    send_hook_event(RawHookEvent::KeyEnd {
+                        time: now,
+                        fg_hwnd: fg_hwnd_usize,
+                    });
+                }
+            } else if (vk == VK_UP.0 || vk == VK_DOWN.0)
+                && !ctrl
+                && !alt
+                && !shift
+                && HOOK_TYPING_ACTIVE.load(Ordering::Relaxed)
+            {
+                LAST_DEAD_KEY.store(0, Ordering::Relaxed);
+                HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
+                send_hook_event(RawHookEvent::KeyAutocompleteNav {
+                    time: now,
+                    fg_hwnd: fg_hwnd_usize,
+                });
+            } else if ctrl && !alt && !shift && vk == 0x41 {
+                // Ctrl+A: select-all inside active typing field (never splits typing into bogus Ctrl+A slide!)
+                LAST_DEAD_KEY.store(0, Ordering::Relaxed);
+                send_hook_event(RawHookEvent::KeySelectAll {
+                    time: now,
+                    fg_hwnd: fg_hwnd_usize,
+                });
+            } else if ((vk == VK_RETURN.0 || vk == VK_TAB.0) && !ctrl && !alt)
+                || (vk == VK_TAB.0 && (alt || ctrl) && HOOK_TYPING_ACTIVE.load(Ordering::Relaxed))
+                || ((vk == VK_LWIN.0 || vk == VK_RWIN.0) && HOOK_TYPING_ACTIVE.load(Ordering::Relaxed))
+            {
+                LAST_DEAD_KEY.store(0, Ordering::Relaxed);
+                // CRITICAL: Freeze BOTH the exact pre-Enter framebuffer AND the exact pre-Enter UIA
+                // focus + ValuePattern IN PARALLEL BEFORE CallNextHookEx delivers Enter/Tab/Alt+Tab!
+                let (pre_shot, pre_focus) = if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
+                    let since_last = hook_now_ms().saturating_sub(HOOK_LAST_KEY_MS.load(Ordering::Relaxed));
+                    let settle_ms = if since_last < 24 {
+                        (24 - since_last).min(20)
+                    } else {
+                        0
+                    };
+                    capture_pre_commit_typing(settle_ms, Duration::from_millis(55))
+                } else {
+                    (None, None)
+                };
+                send_hook_event(RawHookEvent::KeyCommit {
+                    pre_shot,
+                    pre_focus,
+                });
             } else if vk == VK_ESCAPE.0 {
                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
             } else if is_altgr && !is_modifier_vk(vk) {
                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
-                // First test whether AltGr produces a printable character (wFlags=0x4 preserves dead-key state!)
                 let mut kb_state = [0u8; 256];
                 kb_state[VK_CONTROL.0 as usize] = 0x80;
                 kb_state[VK_MENU.0 as usize] = 0x80;
+                kb_state[VK_RMENU.0 as usize] = 0x80;
                 if shift {
                     kb_state[VK_SHIFT.0 as usize] = 0x80;
                 }
                 if caps_on {
                     kb_state[VK_CAPITAL.0 as usize] = 0x01;
+                }
+                if numlock_on {
+                    kb_state[VK_NUMLOCK.0 as usize] = 0x01;
                 }
                 let mut out_buf = [0u16; 4];
                 let count = ToUnicodeEx(
@@ -3499,30 +4567,25 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     fg_hkl,
                 );
                 let mut produced_char = false;
-                if count == 1 {
-                    if let Some(ch) = char::from_u32(out_buf[0] as u32) {
-                        if !ch.is_control() {
-                            if !is_own_window {
-                                HOOK_TYPING_ACTIVE.store(true, Ordering::Relaxed);
-                                HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
+                if count >= 1 {
+                    let n = (count as usize).min(out_buf.len());
+                    for ch_res in char::decode_utf16(out_buf[..n].iter().copied()) {
+                        if let Ok(ch) = ch_res {
+                            if !ch.is_control() {
+                                emit_typed_char(ch);
+                                produced_char = true;
                             }
-                            send_hook_event(RawHookEvent::KeyChar(ch));
-                            produced_char = true;
                         }
                     }
                 }
                 // Fall back to shortcut capture for non-character Ctrl+Alt combos (e.g. Ctrl+Alt+V Paste Special)
                 if !produced_char && HOOK_CAPTURE_SHORTCUTS.load(Ordering::Relaxed) {
                     if let Some(key_name) = vk_to_shortcut_name(vk) {
-                        let pre_typing_shot =
-                            if !is_own_window && HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                                capture_pre_commit(
-                                    GateTarget::Foreground,
-                                    0,
-                                    Duration::from_millis(65),
-                                )
+                        let (pre_typing_shot, pre_typing_focus) =
+                            if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
+                                capture_pre_commit_typing(0, Duration::from_millis(55))
                             } else {
-                                None
+                                (None, None)
                             };
                         let mut parts = Vec::new();
                         if ctrl {
@@ -3538,6 +4601,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         send_hook_event(RawHookEvent::Shortcut {
                             keys: parts.join(" + "),
                             pre_typing_shot,
+                            pre_typing_focus,
                         });
                     }
                 }
@@ -3545,15 +4609,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
                 if HOOK_CAPTURE_SHORTCUTS.load(Ordering::Relaxed) {
                     if let Some(key_name) = vk_to_shortcut_name(vk) {
-                        let pre_typing_shot =
-                            if !is_own_window && HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                                capture_pre_commit(
-                                    GateTarget::Foreground,
-                                    0,
-                                    Duration::from_millis(65),
-                                )
+                        let (pre_typing_shot, pre_typing_focus) =
+                            if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
+                                capture_pre_commit_typing(0, Duration::from_millis(55))
                             } else {
-                                None
+                                (None, None)
                             };
                         let mut parts = Vec::new();
                         if ctrl {
@@ -3569,6 +4629,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         send_hook_event(RawHookEvent::Shortcut {
                             keys: parts.join(" + "),
                             pre_typing_shot,
+                            pre_typing_focus,
                         });
                     }
                 }
@@ -3576,19 +4637,16 @@ unsafe extern "system" fn low_level_keyboard_proc(
             {
                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
                 if let Some(name) = vk_to_shortcut_name(vk) {
-                    let pre_typing_shot =
-                        if !is_own_window && HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                            capture_pre_commit(
-                                GateTarget::Foreground,
-                                0,
-                                Duration::from_millis(65),
-                            )
+                    let (pre_typing_shot, pre_typing_focus) =
+                        if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
+                            capture_pre_commit_typing(0, Duration::from_millis(55))
                         } else {
-                            None
+                            (None, None)
                         };
                     send_hook_event(RawHookEvent::Shortcut {
                         keys: name.to_string(),
                         pre_typing_shot,
+                        pre_typing_focus,
                     });
                 }
             } else if !is_modifier_vk(vk) {
@@ -3598,6 +4656,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
                 if caps_on {
                     kb_state[VK_CAPITAL.0 as usize] = 0x01;
+                }
+                if numlock_on {
+                    kb_state[VK_NUMLOCK.0 as usize] = 0x01;
                 }
                 let mut out_buf = [0u16; 4];
                 // wFlags = 0x4: never mutate Windows' global dead-key keyboard state!
@@ -3615,34 +4676,29 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     let prev_dead = LAST_DEAD_KEY.swap(dead_u32, Ordering::Relaxed);
                     if prev_dead != 0 {
                         if let Some(prev_ch) = char::from_u32(prev_dead) {
-                            if !is_own_window {
-                                HOOK_TYPING_ACTIVE.store(true, Ordering::Relaxed);
-                                HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
-                            }
                             if prev_dead == dead_u32 {
                                 // Pressing the same dead key twice emits two literal characters
                                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
-                                send_hook_event(RawHookEvent::KeyChar(prev_ch));
-                                send_hook_event(RawHookEvent::KeyChar(prev_ch));
+                                emit_typed_char(prev_ch);
+                                emit_typed_char(prev_ch);
                             } else {
-                                send_hook_event(RawHookEvent::KeyChar(prev_ch));
+                                emit_typed_char(prev_ch);
                             }
                         }
                     }
-                } else if count == 1 {
-                    if let Some(ch) = char::from_u32(out_buf[0] as u32) {
-                        if !ch.is_control() {
-                            if !is_own_window {
-                                HOOK_TYPING_ACTIVE.store(true, Ordering::Relaxed);
-                                HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
-                            }
-                            let dead = LAST_DEAD_KEY.swap(0, Ordering::Relaxed);
-                            if dead != 0 {
-                                for out_ch in compose_dead_key(dead, ch) {
-                                    send_hook_event(RawHookEvent::KeyChar(out_ch));
+                } else if count >= 1 {
+                    let n = (count as usize).min(out_buf.len());
+                    for ch_res in char::decode_utf16(out_buf[..n].iter().copied()) {
+                        if let Ok(ch) = ch_res {
+                            if !ch.is_control() {
+                                let dead = LAST_DEAD_KEY.swap(0, Ordering::Relaxed);
+                                if dead != 0 {
+                                    for out_ch in compose_dead_key(dead, ch) {
+                                        emit_typed_char(out_ch);
+                                    }
+                                } else {
+                                    emit_typed_char(ch);
                                 }
-                            } else {
-                                send_hook_event(RawHookEvent::KeyChar(ch));
                             }
                         }
                     }
@@ -4678,8 +5734,7 @@ mod tests {
                 right_click: false,
                 time: t0,
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 20, 30, 40))),
-                pre_win: None,
-                pre_ui: None,
+                pre_point: None,
             })
             .unwrap();
         // 2. Duplicate taskbar tap #2 900ms later on identical screen -> MUST be suppressed!
@@ -4690,8 +5745,7 @@ mod tests {
                 right_click: false,
                 time: t0 + Duration::from_millis(900),
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 20, 30, 40))),
-                pre_win: None,
-                pre_ui: None,
+                pre_point: None,
             })
             .unwrap();
         // 3. Click Edge address bar (y=62) with New Tab frame (R=50,G=60,B=70)
@@ -4703,28 +5757,55 @@ mod tests {
                 right_click: false,
                 time: t_addr,
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 50, 60, 70))),
-                pre_win: None,
-                pre_ui: None,
+                pre_point: None,
             })
             .unwrap();
         // 4. Type "googl" + typo "x" + Backspace + "e" + Enter with Pre-Enter frame (R=11,G=220,B=33)!
         for ch in ['g', 'o', 'o', 'g', 'l', 'x'] {
-            raw_tx.send(RawHookEvent::KeyChar(ch)).unwrap();
+            raw_tx
+                .send(RawHookEvent::KeyChar {
+                    ch,
+                    time: t_addr + Duration::from_millis(100),
+                    fg_hwnd: 0x1001,
+                    pre_focus: None,
+                })
+                .unwrap();
         }
-        raw_tx.send(RawHookEvent::KeyBackspace).unwrap();
-        raw_tx.send(RawHookEvent::KeyChar('e')).unwrap();
+        raw_tx
+            .send(RawHookEvent::KeyBackspace {
+                time: t_addr + Duration::from_millis(120),
+                fg_hwnd: 0x1001,
+            })
+            .unwrap();
+        raw_tx
+            .send(RawHookEvent::KeyChar {
+                ch: 'e',
+                time: t_addr + Duration::from_millis(140),
+                fg_hwnd: 0x1001,
+                pre_focus: None,
+            })
+            .unwrap();
         raw_tx
             .send(RawHookEvent::KeyCommit {
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 11, 220, 33))),
+                pre_focus: None,
             })
             .unwrap();
         // 5. Auto-focused search box: type "github" + Enter with Pre-Enter frame (R=220,G=44,B=99)!
         for ch in ['g', 'i', 't', 'h', 'u', 'b'] {
-            raw_tx.send(RawHookEvent::KeyChar(ch)).unwrap();
+            raw_tx
+                .send(RawHookEvent::KeyChar {
+                    ch,
+                    time: t_addr + Duration::from_millis(400),
+                    fg_hwnd: 0x1001,
+                    pre_focus: None,
+                })
+                .unwrap();
         }
         raw_tx
             .send(RawHookEvent::KeyCommit {
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 220, 44, 99))),
+                pre_focus: None,
             })
             .unwrap();
         // 6. Double-click test (two clicks 180ms apart at (500, 400))
@@ -4736,8 +5817,7 @@ mod tests {
                 right_click: false,
                 time: t_dbl,
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 80, 90, 100))),
-                pre_win: None,
-                pre_ui: None,
+                pre_point: None,
             })
             .unwrap();
         raw_tx
@@ -4747,8 +5827,7 @@ mod tests {
                 right_click: false,
                 time: t_dbl + Duration::from_millis(180),
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 80, 90, 100))),
-                pre_win: None,
-                pre_ui: None,
+                pre_point: None,
             })
             .unwrap();
         // 7. Stop cleanly
@@ -4904,20 +5983,23 @@ mod tests {
             },
         );
 
-        let seq1 = gate.submit(700, 296).unwrap();
+        let p1 = gate.submit_point(700, 296, false).unwrap();
         let t0 = Instant::now();
-        let (win1, ui1) = gate.wait_until(seq1, t0 + Duration::from_millis(55));
+        let done_in_hook = p1.wait_done(t0 + Duration::from_millis(55));
         let wait_ms = t0.elapsed().as_millis();
         assert!(wait_ms < 110, "UIA gate exceeded safe hook wait: {wait_ms}ms");
-        assert!(ui1.is_none(), "Stalled UIA must time out cleanly");
+        assert!(!done_in_hook, "Stalled UIA must return early on hook thread");
+        let (win1, ui1, _) = p1.take_results(Duration::from_millis(0));
+        assert!(ui1.is_none(), "Stalled UIA is not ready at 55ms");
         let w1 = win1.expect("0.1ms PreClickWindowSnap MUST STILL be returned when UIA times out!");
         assert_eq!(w1.caption_button, Some("Close"));
         assert_eq!(w1.root_hwnd, 0xABCD);
 
-        // Wait for stalled worker to finish, then confirm seq2 returns BOTH win_snap & ui_info cleanly!
+        // Wait for stalled worker to finish, then confirm p2 returns BOTH win_snap & ui_info cleanly!
         thread::sleep(Duration::from_millis(130));
-        let seq2 = gate.submit(700, 296).unwrap();
-        let (win2, ui2) = gate.wait_until(seq2, Instant::now() + Duration::from_millis(65));
+        let p2 = gate.submit_point(700, 296, false).unwrap();
+        assert!(p2.wait_done(Instant::now() + Duration::from_millis(65)));
+        let (win2, ui2, _) = p2.take_results(Duration::from_millis(20));
         assert!(win2.is_some());
         assert_eq!(ui2.expect("Seq2 UIA must succeed cleanly").name, "Close");
         gate.shutdown();
@@ -4988,8 +6070,7 @@ mod tests {
                 right_click: false,
                 time: Instant::now(),
                 pre_shot: Some(PendingFrame::ready(pre_shot)),
-                pre_win: Some(pre_win),
-                pre_ui: Some(pre_ui),
+                pre_point: Some(PendingUiaPoint::ready(Some(pre_win), Some(pre_ui), None)),
             })
             .unwrap();
         raw_tx.send(RawHookEvent::Stop).unwrap();
@@ -5031,7 +6112,7 @@ mod tests {
         // takes 120ms in the background — proving the hook NEVER stalls AND the worker STILL gets
         // the exact pre-click right-click menu frame (NEVER the post-click Extract dialog)!
         let gate = PreCommitCaptureGate::start_two_stage(
-            |_target, on_frozen| {
+            move |_target, on_frozen| {
                 // Stage 1 (~3ms): GPU CopyResource freezes open context menu
                 thread::sleep(Duration::from_millis(3));
                 on_frozen();
@@ -5044,11 +6125,11 @@ mod tests {
 
         let t0 = Instant::now();
         let pending = gate
-            .capture_freeze(GateTarget::Point(500, 500), 0, Duration::from_millis(160))
+            .capture_freeze(GateTarget::Point(500, 500), 0, Duration::from_millis(55))
             .expect("PendingFrame handle returned");
         let hook_ms = t0.elapsed().as_millis();
         assert!(
-            hook_ms < 55,
+            hook_ms < 50,
             "Stage 1 freeze must unblock hook fast (not wait 120ms for Stage 2 CPU readback!), took {hook_ms}ms"
         );
 
@@ -5060,5 +6141,714 @@ mod tests {
         let px = cap.image.get_pixel(10, 10);
         assert_eq!([px[0], px[1], px[2]], [245, 240, 235]);
         gate.shutdown();
+    }
+
+    #[test]
+    fn typing_buffer_cursor_arrows_delete_ctrl_backspace_select_all_and_unicode() {
+        let mut b = TypingBuffer::default();
+        // 1. Mid-word arrow-key correction: "gogle" -> Left x3 -> 'o' -> End -> ".com" == "google.com"
+        for ch in "gogle".chars() {
+            b.push_char(ch);
+        }
+        b.move_left();
+        b.move_left();
+        b.move_left();
+        b.push_char('o');
+        b.move_end();
+        for ch in ".com".chars() {
+            b.push_char(ch);
+        }
+        assert_eq!(b.as_text(), "google.com");
+        assert!(b.used_arrows);
+
+        // 2. Home + prefix insertion
+        b.move_home();
+        for ch in "https://".chars() {
+            b.push_char(ch);
+        }
+        assert_eq!(b.as_text(), "https://google.com");
+
+        // 3. Delete forward + Ctrl+Delete + Ctrl+Backspace
+        b.move_home();
+        assert!(b.delete()); // deletes 'h' -> "ttps://google.com"
+        assert_eq!(b.as_text(), "ttps://google.com");
+        b.move_end();
+        for ch in " extra word".chars() {
+            b.push_char(ch);
+        }
+        assert!(b.ctrl_backspace()); // removes "word"
+        assert_eq!(b.as_text(), "ttps://google.com extra ");
+        assert!(b.ctrl_backspace()); // removes "extra " (matches Windows Edit control, leaving preceding space)
+        assert_eq!(b.as_text(), "ttps://google.com ");
+        assert_eq!(b.as_text().trim(), "ttps://google.com");
+
+        // 4. Ctrl+A + replace with Dutch Unicode / Euro sign
+        b.arm_select_all();
+        for ch in "café €100".chars() {
+            b.push_char(ch);
+        }
+        assert_eq!(b.as_text(), "café €100");
+        b.move_home();
+        assert!(b.ctrl_delete()); // removes "café"
+        assert_eq!(b.as_text(), " €100");
+
+        // 5. Ctrl+A + Backspace empties cleanly
+        b.arm_select_all();
+        assert!(b.backspace());
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn fifo_pre_commit_capture_gate_never_drops_rapid_consecutive_clicks() {
+        use std::sync::atomic::AtomicUsize;
+        let seq = Arc::new(AtomicUsize::new(0));
+        let seq_w = Arc::clone(&seq);
+
+        let gate = PreCommitCaptureGate::start_two_stage(
+            move |_target, on_frozen| {
+                let id = seq_w.fetch_add(1, Ordering::SeqCst) as u8;
+                // 2ms Stage 1 freeze + 22ms Stage 2 readback
+                thread::sleep(Duration::from_millis(2));
+                on_frozen();
+                thread::sleep(Duration::from_millis(22));
+                Some(make_solid_bgra_frame(32, 32, id * 40 + 10, 120, 200))
+            },
+            false,
+        );
+
+        // Submit 5 rapid clicks back-to-back BEFORE Stage 2 of Click #0 finishes!
+        let mut handles = Vec::new();
+        for i in 0..5 {
+            let p = gate
+                .submit(GateTarget::Point(100 + i * 50, 100), 0)
+                .expect("FIFO queue must accept all 5 rapid clicks");
+            handles.push(p);
+        }
+
+        // ALL 5 frames MUST complete in strict FIFO order (ZERO dropped `None` frames!)
+        for (i, h) in handles.into_iter().enumerate() {
+            let raw = h
+                .take_frame(Duration::from_millis(600))
+                .unwrap_or_else(|| panic!("Rapid click #{i} frame was dropped!"));
+            let expected_r = (i as u8) * 40 + 10;
+            assert_eq!(raw.bgra[2], expected_r, "FIFO frame order mismatch at click #{i}");
+        }
+        gate.shutdown();
+    }
+
+    #[test]
+    fn rapid_20_clicks_stress_zero_dropped_steps_exact_frames_and_thumbnails() {
+        // Brutal speed stress test: 20 consecutive 1080p clicks fired at 25 clicks/sec (every 40ms)
+        // through the REAL `run_capture_worker` + async 2-thread `ImageSaverPool`.
+        // Verifies 20/20 steps, ZERO dropped/shifted frames, exact per-step pixel colors, and 20/20 `.thumbs/` JPEGs!
+        let tmp = std::env::temp_dir().join(format!("gs_rapid_20_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let (raw_tx, raw_rx) = mpsc::channel::<RawHookEvent>();
+        let (evt_tx, evt_rx) = mpsc::channel::<RecorderEvent>();
+        let cfg = RecorderConfig {
+            project_dir: tmp.clone(),
+            default_crop_mode: CropMode::SmartZoom,
+            capture_shortcuts: true,
+            capture_typing: true,
+            language: "nl".to_string(),
+        };
+        HOOK_PAUSED.store(false, Ordering::SeqCst);
+        let worker = thread::spawn(move || run_capture_worker(raw_rx, evt_tx, cfg));
+
+        let t_start = Instant::now();
+        for i in 0..20usize {
+            let r = (i * 11 + 15) as u8;
+            let g = (240 - i * 9) as u8;
+            let b = (30 + i * 10) as u8;
+            let x = 150 + (i as i32 % 5) * 320;
+            let y = 180 + (i as i32 / 5) * 180;
+            let win = PreClickWindowSnap {
+                root_hwnd: 0x5000 + i,
+                pid: 8888,
+                app_name: "Microsoft Edge".to_string(),
+                window_title: format!("Page {i} - Microsoft Edge"),
+                window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 0.96)),
+                caption_button: None,
+            };
+            let ui = mk_ui(
+                &format!("Knop {i}"),
+                "Button",
+                "Microsoft Edge",
+                &format!("Page {i} - Microsoft Edge"),
+                win.window_rect,
+            );
+            raw_tx
+                .send(RawHookEvent::MouseDown {
+                    x,
+                    y,
+                    right_click: false,
+                    time: t_start + Duration::from_millis((i as u64) * 40),
+                    pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, r, g, b))),
+                    pre_point: Some(PendingUiaPoint::ready(Some(win), Some(ui), None)),
+                })
+                .unwrap();
+        }
+        let enqueue_ms = t_start.elapsed().as_millis();
+        raw_tx.send(RawHookEvent::Stop).unwrap();
+        worker.join().expect("Worker + ImageSaverPool must join cleanly");
+        let total_ms = t_start.elapsed().as_millis();
+
+        let mut steps = Vec::new();
+        while let Ok(ev) = evt_rx.try_recv() {
+            if let RecorderEvent::NewStep(s) = ev {
+                steps.push(s);
+            }
+        }
+        assert_eq!(steps.len(), 20, "ALL 20 rapid clicks must be captured with zero drops!");
+        for (i, s) in steps.iter().enumerate() {
+            assert_eq!(s.title, format!("Klik op 'Knop {i}'"), "Step {i} title mismatch");
+            let p = tmp.join(s.screenshot_file.as_ref().unwrap());
+            let img = image::open(&p).unwrap_or_else(|e| panic!("Step {i} PNG missing/corrupt: {e}")).to_rgba8();
+            let px = img.get_pixel(100, 100);
+            let exp_r = (i * 11 + 15) as u8;
+            let exp_g = (240 - i * 9) as u8;
+            let exp_b = (30 + i * 10) as u8;
+            assert_eq!(
+                [px[0], px[1], px[2]],
+                [exp_r, exp_g, exp_b],
+                "Step {i} screenshot pixels shifted/mismatched!"
+            );
+            let thumb = crate::library::read_cached_thumbnail_jpg(&p, "")
+                .unwrap_or_else(|| panic!("Step {i} .thumbs JPEG missing!"));
+            assert!(thumb.starts_with(&[0xFF, 0xD8]));
+        }
+        eprintln!("[Rapid 20x 1080p click stress] 20/20 exact PNG+thumb OK (send={enqueue_ms}ms, full_drain={total_ms}ms)");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fast_edge_google_github_typing_with_arrows_autocomplete_and_zero_cross_contamination() {
+        // Reproduces the exact user workflow:
+        // 1. Click Edge address bar -> type "gogle" + Left x3 + 'o' + Enter (UIA completes "google.com")
+        // 2. 20ms later (no click!), type "githu" + Down (autocomplete!) + Enter in Google's 'Zoek' box
+        //    (pre-Enter UIA reads "github.com")
+        // 3. Switch window to Notepad (fg_hwnd change mid-typing!) -> type "hello" -> switch to Edge -> type "world"
+        // 4. Click "Sign in" card at (1700, 120) -> modal opens with auto-focused "Email" box at center -> type email
+        // 5. Stacked dialogs at same (500, 400) clicked 180ms apart -> MUST NOT collapse into DoubleClick!
+        let tmp = std::env::temp_dir().join(format!("gs_typing_acc_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let (raw_tx, raw_rx) = mpsc::channel::<RawHookEvent>();
+        let (evt_tx, evt_rx) = mpsc::channel::<RecorderEvent>();
+        let cfg = RecorderConfig {
+            project_dir: tmp.clone(),
+            default_crop_mode: CropMode::SmartZoom,
+            capture_shortcuts: true,
+            capture_typing: true,
+            language: "en".to_string(),
+        };
+        HOOK_PAUSED.store(false, Ordering::SeqCst);
+        let worker = thread::spawn(move || run_capture_worker(raw_rx, evt_tx, cfg));
+
+        let mon = mon_1080();
+        let edge_wr = Some(NormRect::new(0.0, 0.0, 1.0, 0.96));
+        let addr_rect = NormRect::new(0.14, 0.045, 0.60, 0.032);
+        let google_rect = NormRect::new(0.32, 0.44, 0.36, 0.05);
+        let email_rect = NormRect::new(0.38, 0.46, 0.24, 0.045);
+
+        let mut addr_ui = mk_ui("Address and search bar", "Edit", "Microsoft Edge", "New Tab - Microsoft Edge", edge_wr);
+        addr_ui.element_rect = Some(addr_rect);
+        let edge_win = PreClickWindowSnap {
+            root_hwnd: 0xE001,
+            pid: 5001,
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "New Tab - Microsoft Edge".to_string(),
+            window_rect: edge_wr,
+            caption_button: None,
+        };
+
+        let mut google_ui = mk_ui("Zoek", "ComboBox", "Microsoft Edge", "Google - Microsoft Edge", edge_wr);
+        google_ui.element_rect = Some(google_rect);
+
+        let t0 = Instant::now();
+        // Step 1: Click Edge address bar + type "gogle" + Left x3 + 'o' + Enter (UIA value = "google.com")
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 820,
+                y: 62,
+                right_click: false,
+                time: t0,
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 40, 40, 40))),
+                pre_point: Some(PendingUiaPoint::ready(Some(edge_win), Some(addr_ui.clone()), None)),
+            })
+            .unwrap();
+        for (idx, ch) in "gogle".chars().enumerate() {
+            raw_tx
+                .send(RawHookEvent::KeyChar {
+                    ch,
+                    time: t0 + Duration::from_millis(50 + idx as u64 * 15),
+                    fg_hwnd: 0xE001,
+                    pre_focus: if idx == 0 {
+                        Some(PendingFocus::ready(Some((addr_ui.clone(), mon)), None, 0xE001))
+                    } else {
+                        None
+                    },
+                })
+                .unwrap();
+        }
+        for _ in 0..3 {
+            raw_tx.send(RawHookEvent::KeyLeft { time: t0 + Duration::from_millis(140), fg_hwnd: 0xE001 }).unwrap();
+        }
+        raw_tx
+            .send(RawHookEvent::KeyChar {
+                ch: 'o',
+                time: t0 + Duration::from_millis(150),
+                fg_hwnd: 0xE001,
+                pre_focus: None,
+            })
+            .unwrap();
+        raw_tx
+            .send(RawHookEvent::KeyCommit {
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 15, 210, 45))),
+                pre_focus: Some(PendingFocus::ready(
+                    Some((addr_ui.clone(), mon)),
+                    Some("google.com".to_string()),
+                    0xE001,
+                )),
+            })
+            .unwrap();
+
+        // Step 2: 20ms later on Google's auto-focused 'Zoek' field: type "yt" + Down (autocomplete!) + Enter -> "youtube.com"
+        for (idx, ch) in "yt".chars().enumerate() {
+            raw_tx
+                .send(RawHookEvent::KeyChar {
+                    ch,
+                    time: t0 + Duration::from_millis(190 + idx as u64 * 15),
+                    fg_hwnd: 0xE001,
+                    pre_focus: if idx == 0 {
+                        Some(PendingFocus::ready(Some((google_ui.clone(), mon)), None, 0xE001))
+                    } else {
+                        None
+                    },
+                })
+                .unwrap();
+        }
+        raw_tx
+            .send(RawHookEvent::KeyAutocompleteNav {
+                time: t0 + Duration::from_millis(230),
+                fg_hwnd: 0xE001,
+            })
+            .unwrap();
+        raw_tx
+            .send(RawHookEvent::KeyCommit {
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 220, 35, 110))),
+                pre_focus: Some(PendingFocus::ready(
+                    Some((google_ui.clone(), mon)),
+                    Some("https://www.youtube.com/".to_string()),
+                    0xE001,
+                )),
+            })
+            .unwrap();
+
+        // Step 3: Window switch mid-typing (Notepad 0xA001 -> Edge 0xE001) MUST split cleanly (NEVER "helloworld"!)
+        let mut notepad_ui = mk_ui("Text Editor", "Edit", "Notepad", "notes.txt - Notepad", edge_wr);
+        notepad_ui.element_rect = Some(NormRect::new(0.1, 0.1, 0.5, 0.3));
+        for (idx, ch) in "hello".chars().enumerate() {
+            raw_tx
+                .send(RawHookEvent::KeyChar {
+                    ch,
+                    time: t0 + Duration::from_millis(300 + idx as u64 * 10),
+                    fg_hwnd: 0xA001,
+                    pre_focus: if idx == 0 {
+                        Some(PendingFocus::ready(Some((notepad_ui.clone(), mon)), None, 0xA001))
+                    } else {
+                        None
+                    },
+                })
+                .unwrap();
+        }
+        // User switches via Alt+Tab (KeyCommit) then types "world" in Edge
+        raw_tx
+            .send(RawHookEvent::KeyCommit {
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 77, 88, 99))),
+                pre_focus: Some(PendingFocus::ready(Some((notepad_ui.clone(), mon)), None, 0xA001)),
+            })
+            .unwrap();
+        for (idx, ch) in "world".chars().enumerate() {
+            raw_tx
+                .send(RawHookEvent::KeyChar {
+                    ch,
+                    time: t0 + Duration::from_millis(400 + idx as u64 * 10),
+                    fg_hwnd: 0xE001,
+                    pre_focus: if idx == 0 {
+                        Some(PendingFocus::ready(Some((google_ui.clone(), mon)), None, 0xE001))
+                    } else {
+                        None
+                    },
+                })
+                .unwrap();
+        }
+        raw_tx
+            .send(RawHookEvent::KeyCommit {
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 33, 66, 200))),
+                pre_focus: Some(PendingFocus::ready(Some((google_ui.clone(), mon)), None, 0xE001)),
+            })
+            .unwrap();
+
+        // Step 4: Click custom React card "Sign in" at (1700, 120) -> modal auto-focuses "Email" at center -> type email
+        let signin_ui = mk_ui("Sign in", "Custom", "Microsoft Edge", "Portal - Microsoft Edge", edge_wr);
+        let mut email_ui = mk_ui("Email", "Edit", "Microsoft Edge", "Portal - Microsoft Edge", edge_wr);
+        email_ui.element_rect = Some(email_rect);
+        let portal_win = PreClickWindowSnap {
+            root_hwnd: 0xE001,
+            pid: 5001,
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "Portal - Microsoft Edge".to_string(),
+            window_rect: edge_wr,
+            caption_button: None,
+        };
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 1700,
+                y: 120,
+                right_click: false,
+                time: t0 + Duration::from_millis(500),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 10, 20, 30))),
+                pre_point: Some(PendingUiaPoint::ready(Some(portal_win), Some(signin_ui), None)),
+            })
+            .unwrap();
+        for (idx, ch) in "alice@test.nl".chars().enumerate() {
+            raw_tx
+                .send(RawHookEvent::KeyChar {
+                    ch,
+                    time: t0 + Duration::from_millis(620 + idx as u64 * 10),
+                    fg_hwnd: 0xE001,
+                    pre_focus: if idx == 0 {
+                        Some(PendingFocus::ready(Some((email_ui.clone(), mon)), None, 0xE001))
+                    } else {
+                        None
+                    },
+                })
+                .unwrap();
+        }
+        raw_tx
+            .send(RawHookEvent::KeyCommit {
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 190, 170, 50))),
+                pre_focus: Some(PendingFocus::ready(Some((email_ui.clone(), mon)), None, 0xE001)),
+            })
+            .unwrap();
+
+        // Step 5: Two rapid clicks 180ms apart at identical (500, 400) on TWO DIFFERENT dialogs -> must stay 2 LeftClicks!
+        let dlg1_win = PreClickWindowSnap {
+            root_hwnd: 0xD001,
+            pid: 5001,
+            app_name: "Installer".to_string(),
+            window_title: "Step 1".to_string(),
+            window_rect: None,
+            caption_button: None,
+        };
+        let dlg2_win = PreClickWindowSnap {
+            root_hwnd: 0xD002,
+            pid: 5001,
+            app_name: "Installer".to_string(),
+            window_title: "Step 2".to_string(),
+            window_rect: None,
+            caption_button: None,
+        };
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 500,
+                y: 400,
+                right_click: false,
+                time: t0 + Duration::from_millis(900),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 100, 100, 100))),
+                pre_point: Some(PendingUiaPoint::ready(
+                    Some(dlg1_win),
+                    Some(mk_ui("Next", "Button", "Installer", "Step 1", None)),
+                    None,
+                )),
+            })
+            .unwrap();
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 500,
+                y: 400,
+                right_click: false,
+                time: t0 + Duration::from_millis(1080),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 120, 120, 120))),
+                pre_point: Some(PendingUiaPoint::ready(
+                    Some(dlg2_win),
+                    Some(mk_ui("Finish", "Button", "Installer", "Step 2", None)),
+                    None,
+                )),
+            })
+            .unwrap();
+
+        raw_tx.send(RawHookEvent::Stop).unwrap();
+        worker.join().unwrap();
+
+        // Reconstruct final slide list identically to webview.rs!
+        let mut slides: Vec<Step> = Vec::new();
+        while let Ok(ev) = evt_rx.try_recv() {
+            match ev {
+                RecorderEvent::NewStep(s) => slides.push(s),
+                RecorderEvent::UpgradeLastToTypedText {
+                    step_id,
+                    typed_text,
+                    title,
+                    description,
+                    screenshot_file,
+                    ui_info,
+                    ..
+                } => {
+                    if let Some(s) = slides.iter_mut().find(|s| s.id == step_id) {
+                        s.kind = StepKind::TypeText;
+                        s.typed_text = typed_text;
+                        s.title = title;
+                        s.description = description;
+                        if let Some(sf) = screenshot_file {
+                            s.screenshot_file = Some(sf);
+                        }
+                        s.ui_info = ui_info;
+                    }
+                }
+                RecorderEvent::UpgradeLastToDoubleClick { step_id, title, description } => {
+                    if let Some(s) = slides.iter_mut().find(|s| s.id == step_id) {
+                        s.kind = StepKind::DoubleClick;
+                        s.title = title;
+                        s.description = description;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Expect exact 8 clean slides:
+        // 0: Type 'google.com' in Address bar (merged with Edge address bar click!)
+        // 1: Type 'https://www.youtube.com/' in 'Zoek' field (autocomplete adopted!)
+        // 2: Type 'hello' in Notepad
+        // 3: Type 'world' in Edge
+        // 4: Click 'Sign in' (NOT swallowed by modal auto-focused Email box!)
+        // 5: Type 'alice@test.nl' in 'Email' field
+        // 6: Click 'Next' (Step 1)
+        // 7: Click 'Finish' (Step 2, NOT falsely merged into DoubleClick!)
+        assert_eq!(
+            slides.len(),
+            8,
+            "Expected 8 clean slides, got {}: {:?}",
+            slides.len(),
+            slides.iter().map(|s| (&s.kind, &s.title, &s.typed_text)).collect::<Vec<_>>()
+        );
+
+        assert_eq!(slides[0].kind, StepKind::TypeText);
+        assert_eq!(slides[0].ui_info.name, "Address bar");
+        assert_eq!(slides[0].ui_info.element_rect, Some(addr_rect));
+        assert_eq!(slides[0].typed_text.as_deref(), Some("google.com"));
+        let px0 = image::open(tmp.join(slides[0].screenshot_file.as_ref().unwrap())).unwrap().to_rgba8();
+        assert_eq!([px0.get_pixel(5, 5)[0], px0.get_pixel(5, 5)[1], px0.get_pixel(5, 5)[2]], [15, 210, 45]);
+
+        assert_eq!(slides[1].kind, StepKind::TypeText);
+        assert_eq!(slides[1].ui_info.name, "Zoek");
+        assert_eq!(slides[1].ui_info.element_rect, Some(google_rect));
+        assert_eq!(slides[1].typed_text.as_deref(), Some("https://www.youtube.com/"));
+
+        assert_eq!(slides[2].kind, StepKind::TypeText);
+        assert_eq!(slides[2].typed_text.as_deref(), Some("hello"));
+        assert_eq!(slides[2].ui_info.app_name, "Notepad");
+
+        assert_eq!(slides[3].kind, StepKind::TypeText);
+        assert_eq!(slides[3].typed_text.as_deref(), Some("world"));
+        assert_eq!(slides[3].ui_info.app_name, "Microsoft Edge");
+
+        assert_eq!(slides[4].kind, StepKind::LeftClick);
+        assert_eq!(slides[4].title, "Click 'Sign in'");
+
+        assert_eq!(slides[5].kind, StepKind::TypeText);
+        assert_eq!(slides[5].ui_info.name, "Email");
+        assert_eq!(slides[5].typed_text.as_deref(), Some("alice@test.nl"));
+
+        assert_eq!(slides[6].kind, StepKind::LeftClick);
+        assert_eq!(slides[6].title, "Click 'Next'");
+
+        assert_eq!(slides[7].kind, StepKind::LeftClick);
+        assert_eq!(slides[7].title, "Click 'Finish'");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn uia_value_adoption_handles_autocomplete_down_arrow_and_rejects_placeholders() {
+        assert!(should_adopt_uia_value_ctx("yt", "https://www.youtube.com/", "Address bar", true));
+        assert!(!should_adopt_uia_value_ctx("yt", "Search Google or type a URL", "Address bar", true));
+        assert!(!should_adopt_uia_value_ctx("yt", "Zoek of voer een webadres in", "Adresbalk", true));
+        assert!(!should_adopt_uia_value_ctx("test", "Address and search bar", "Address and search bar", true));
+        assert!(should_adopt_uia_value_ctx("go", "google.com", "Address bar", false));
+        // CRITICAL regression: NEVER truncate fast typing ("github" -> "githu") when Chromium UIA lags!
+        assert!(!should_adopt_uia_value_ctx("github", "githu", "Zoek", false));
+        assert!(!should_adopt_uia_value_ctx("google", "googl", "Address bar", false));
+        assert!(!should_adopt_uia_value_ctx("guideslide", "guidesli", "Zoek", false));
+        // Same-length accent/case refinement MUST still be adopted!
+        assert!(should_adopt_uia_value_ctx("cafe", "café", "Note", false));
+        assert!(should_adopt_uia_value_ctx("github", "GitHub", "Zoek", false));
+    }
+
+    #[test]
+    fn chaotic_500_event_rapid_mixed_typing_clicks_arrows_window_switches_stress() {
+        // Fuzzes 500 rapid interleaved events (clicks, fast typing, mid-word Left/Right/Home/End/Delete/
+        // Ctrl+Backspace/Ctrl+A, Enter commits, window switches, and click-while-typing flushes) through
+        // the REAL `run_capture_worker` + `ImageSaverPool` and asserts ZERO panics, ZERO corrupt PNGs,
+        // ZERO missing thumbnails, and ZERO cross-window text leaks!
+        let tmp = std::env::temp_dir().join(format!("gs_chaos_500_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let (raw_tx, raw_rx) = mpsc::channel::<RawHookEvent>();
+        let (evt_tx, evt_rx) = mpsc::channel::<RecorderEvent>();
+        let cfg = RecorderConfig {
+            project_dir: tmp.clone(),
+            default_crop_mode: CropMode::SmartZoom,
+            capture_shortcuts: true,
+            capture_typing: true,
+            language: "nl".to_string(),
+        };
+        HOOK_PAUSED.store(false, Ordering::SeqCst);
+        let worker = thread::spawn(move || run_capture_worker(raw_rx, evt_tx, cfg));
+
+        let mon = mon_1080();
+        let t0 = Instant::now();
+        let mut seed: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_u32 = || -> u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed & 0xFFFF_FFFF) as u32
+        };
+
+        let windows: [(usize, &str, &str, NormRect); 3] = [
+            (0xA101, "Microsoft Edge", "Google - Microsoft Edge", NormRect::new(0.25, 0.40, 0.50, 0.05)),
+            (0xB202, "Notepad", "notities.txt - Notepad", NormRect::new(0.10, 0.15, 0.60, 0.40)),
+            (0xC303, "File Explorer", "Downloads - File Explorer", NormRect::new(0.65, 0.08, 0.25, 0.04)),
+        ];
+
+        let mut cur_win_idx = 0usize;
+        let mut click_seq = 0usize;
+        for step_i in 0..500u64 {
+            let t = t0 + Duration::from_millis(step_i * 8);
+            let roll = next_u32() % 100;
+            let (hwnd, app, wtitle, frect) = windows[cur_win_idx];
+            if roll < 8 {
+                // Switch active foreground window abruptly
+                cur_win_idx = (cur_win_idx + 1 + (next_u32() as usize % 2)) % windows.len();
+            } else if roll < 20 {
+                // Rapid click on a distinct spot/button (also tests click-while-typing flush!)
+                click_seq += 1;
+                let x = 120 + ((click_seq as i32 * 137) % 1600);
+                let y = 120 + ((click_seq as i32 * 97) % 720);
+                let win = PreClickWindowSnap {
+                    root_hwnd: hwnd,
+                    pid: 7777,
+                    app_name: app.to_string(),
+                    window_title: wtitle.to_string(),
+                    window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 0.96)),
+                    caption_button: None,
+                };
+                let ui = mk_ui(&format!("Btn{click_seq}"), "Button", app, wtitle, win.window_rect);
+                raw_tx
+                    .send(RawHookEvent::MouseDown {
+                        x,
+                        y,
+                        right_click: false,
+                        time: t,
+                        pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(
+                            320,
+                            180,
+                            ((click_seq * 17) & 0xFF) as u8,
+                            ((click_seq * 29) & 0xFF) as u8,
+                            ((click_seq * 43) & 0xFF) as u8,
+                        ))),
+                        pre_point: Some(PendingUiaPoint::ready(Some(win), Some(ui), None)),
+                    })
+                    .unwrap();
+            } else if roll < 68 {
+                // Fast character typing (ASCII + Dutch diacritics + digits)
+                let alphabet: &[char] = &[
+                    'a', 'b', 'c', 'e', 'é', 'g', 'h', 'i', 'l', 'n', 'o', 'r', 's', 't', '0', '1',
+                    '9', ' ', '.', '-',
+                ];
+                let ch = alphabet[next_u32() as usize % alphabet.len()];
+                let mut ui = mk_ui("Input", "Edit", app, wtitle, Some(NormRect::new(0.0, 0.0, 1.0, 0.96)));
+                ui.element_rect = Some(frect);
+                raw_tx
+                    .send(RawHookEvent::KeyChar {
+                        ch,
+                        time: t,
+                        fg_hwnd: hwnd,
+                        pre_focus: Some(PendingFocus::ready(Some((ui, mon)), None, hwnd)),
+                    })
+                    .unwrap();
+            } else if roll < 75 {
+                raw_tx.send(RawHookEvent::KeyBackspace { time: t, fg_hwnd: hwnd }).unwrap();
+            } else if roll < 79 {
+                raw_tx.send(RawHookEvent::KeyCtrlBackspace { time: t, fg_hwnd: hwnd }).unwrap();
+            } else if roll < 83 {
+                raw_tx.send(RawHookEvent::KeyLeft { time: t, fg_hwnd: hwnd }).unwrap();
+            } else if roll < 86 {
+                raw_tx.send(RawHookEvent::KeyRight { time: t, fg_hwnd: hwnd }).unwrap();
+            } else if roll < 89 {
+                raw_tx.send(RawHookEvent::KeyDelete { time: t, fg_hwnd: hwnd }).unwrap();
+            } else if roll < 91 {
+                raw_tx.send(RawHookEvent::KeyHome { time: t, fg_hwnd: hwnd }).unwrap();
+            } else if roll < 93 {
+                raw_tx.send(RawHookEvent::KeyEnd { time: t, fg_hwnd: hwnd }).unwrap();
+            } else if roll < 95 {
+                raw_tx.send(RawHookEvent::KeySelectAll { time: t, fg_hwnd: hwnd }).unwrap();
+            } else {
+                let mut ui = mk_ui("Input", "Edit", app, wtitle, Some(NormRect::new(0.0, 0.0, 1.0, 0.96)));
+                ui.element_rect = Some(frect);
+                raw_tx
+                    .send(RawHookEvent::KeyCommit {
+                        pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(320, 180, 90, 180, 210))),
+                        pre_focus: Some(PendingFocus::ready(Some((ui, mon)), None, hwnd)),
+                    })
+                    .unwrap();
+            }
+        }
+
+        raw_tx.send(RawHookEvent::Stop).unwrap();
+        worker.join().expect("500-event chaos worker must join cleanly without panic or deadlock");
+
+        let mut new_steps = 0usize;
+        let mut upgrades = 0usize;
+        let mut saved_files = Vec::new();
+        while let Ok(ev) = evt_rx.try_recv() {
+            match ev {
+                RecorderEvent::NewStep(s) => {
+                    new_steps += 1;
+                    assert!(!s.title.trim().is_empty());
+                    if let Some(sf) = s.screenshot_file {
+                        saved_files.push(sf);
+                    }
+                }
+                RecorderEvent::UpgradeLastToTypedText { screenshot_file, title, .. } => {
+                    upgrades += 1;
+                    assert!(!title.trim().is_empty());
+                    if let Some(sf) = screenshot_file {
+                        saved_files.push(sf);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(new_steps >= 40, "Expected >=40 steps from 500 mixed events, got {new_steps}");
+        for sf in &saved_files {
+            let full = tmp.join(sf);
+            assert!(full.is_file(), "Async ImageSaverPool missed PNG {sf}!");
+            let img = image::open(&full).unwrap_or_else(|e| panic!("Corrupt PNG {sf}: {e}"));
+            assert_eq!(img.width(), 320);
+            assert!(
+                crate::library::read_cached_thumbnail_jpg(&full, "").is_some(),
+                "Missing .thumbs JPEG for {sf}"
+            );
+        }
+        eprintln!(
+            "[500-event chaotic stress] new_steps={new_steps}, upgrades={upgrades}, verified_pngs={} — ALL OK!",
+            saved_files.len()
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

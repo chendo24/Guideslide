@@ -48,6 +48,34 @@ pub struct AiPolishResult {
     pub tone_label: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiTranslatedStep {
+    pub index: usize,
+    #[serde(default)]
+    pub step_id: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default)]
+    pub tip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiTranslateResult {
+    #[serde(default)]
+    pub project_id: String,
+    pub target_lang: String,
+    #[serde(default)]
+    pub create_copy: bool,
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub introduction: Option<String>,
+    pub steps: Vec<AiTranslatedStep>,
+    #[serde(default)]
+    pub translated_steps: usize,
+    #[serde(default)]
+    pub timed_out_steps: usize,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct AiStepVisionResult {
@@ -1353,6 +1381,379 @@ pub fn polish_project_with_precomputed_analyses(
     })
 }
 
+fn build_translate_step_system_prompt(target_lang: &str) -> String {
+    let meta = crate::i18n::language_meta(target_lang);
+    if meta.code == "nl" {
+        "Je bent een precieze vertaler van stapsgewijze softwarehandleidingen. \
+Vertaal de gegeven titel, uitleg en eventuele tip naar natuurlijk, helder Nederlands in de gebiedende wijs. \
+BELANGRIJK: behoud exacte schermnamen, knopnamen, menu-items, bestandsnamen, sneltoetsen en ingevoerde waarden tussen enkele aanhalingstekens ('...') letterlijk zodat ze overeenkomen met de screenshots. \
+Verzin niets extra en gebruik geen HTML of Markdown. \
+Geef exact drie regels:\n\
+Titel: vertaalde korte actietitel zonder punt\n\
+Uitleg: vertaalde uitleg in 1 of 2 heldere zinnen\n\
+Tip: vertaalde tip, of letterlijk 'geen' als de brontip 'geen' is."
+            .to_string()
+    } else {
+        format!(
+            "You are a precise translator of step-by-step software manuals. \
+Translate the given title, description, and optional tip into natural, clear {} ({}) using concise imperative phrasing. \
+IMPORTANT: keep exact single-quoted on-screen UI labels, menu items, filenames, shortcuts, and typed values ('...') verbatim so they still match the screenshots. \
+Do not invent extra steps or details. No HTML or Markdown. \
+Return exactly three lines using these exact key labels:\n\
+Title: translated short action title in {} without trailing period\n\
+Description: translated 1 or 2 clear sentences in {}\n\
+Tip: translated tip in {}, or literally 'none' if the source tip is 'none'.",
+            meta.english_name, meta.native_name, meta.english_name, meta.english_name, meta.english_name
+        )
+    }
+}
+
+fn build_translate_cover_system_prompt(target_lang: &str) -> String {
+    let meta = crate::i18n::language_meta(target_lang);
+    if meta.code == "nl" {
+        "Je bent een precieze vertaler van softwarehandleidingen. \
+Vertaal de gegeven titel, ondertitel en inleiding naar natuurlijk, helder Nederlands. \
+Behoud merknamen en programmanamen. Geen HTML of Markdown. \
+Geef exact deze regels:\n\
+Titel: vertaalde titel\n\
+Ondertitel: vertaalde ondertitel\n\
+Inleiding: vertaalde inleiding"
+            .to_string()
+    } else {
+        format!(
+            "You are a precise translator of software manuals. \
+Translate the given title, subtitle, and introduction into natural, clear {} ({}). \
+Keep product and brand names intact. No HTML or Markdown. \
+Return exactly these lines using these exact key labels:\n\
+Title: translated title in {}\n\
+Subtitle: translated subtitle in {}\n\
+Introduction: translated introduction in {}",
+            meta.english_name, meta.native_name, meta.english_name, meta.english_name, meta.english_name
+        )
+    }
+}
+
+/// 100% local in-process Candle Qwen 2.5 manual translator supporting all 20 languages.
+/// Translates every slide (including custom ManualNotes & author tips) plus the cover page,
+/// preserving quoted UI labels verbatim so instructions still match every screenshot!
+pub fn translate_project_with_ai_with_progress(
+    project: &Project,
+    cfg: &AiConfig,
+    target_lang: &str,
+    create_copy: bool,
+    mut on_progress: impl FnMut(f32, String),
+) -> Result<AiTranslateResult, String> {
+    let meta = crate::i18n::language_meta(target_lang);
+    let lang = meta.code;
+
+    cleanup_legacy_llama_binaries();
+    let model_path = builtin_model_path(cfg.builtin_preset);
+    if !is_builtin_ai_installed(cfg.builtin_preset) {
+        return Err(
+            "Download eerst eenmalig de lokale schrijfhulp via 'Schrijfhulp' rechtsboven (of kies 'Snel omzetten zonder AI')."
+                .to_string(),
+        );
+    }
+
+    on_progress(
+        0.05,
+        format!("Lokale vertaalhulp voorbereiden ({})…", meta.native_name),
+    );
+    local_llm::ensure_model_loaded(cfg.builtin_preset, &model_path)?;
+    if local_llm::is_cancelled() {
+        return Err(CANCELLED_ERR.to_string());
+    }
+
+    let step_sys = build_translate_step_system_prompt(lang);
+    let step_prefix = if lang == "nl" { "Titel:" } else { "Title:" };
+    let step_timeout = match cfg.builtin_preset {
+        BuiltInModelPreset::Qwen3B => Duration::from_secs(120),
+        BuiltInModelPreset::Qwen15B => Duration::from_secs(60),
+        BuiltInModelPreset::Qwen05B => Duration::from_secs(35),
+    };
+
+    // Quick-converted clone acts as an instant localized fallback if any individual step times out
+    let mut quick_fallback_proj = project.clone();
+    quick_fallback_proj.convert_language_quick(lang, true);
+
+    let total_steps = project.steps.len();
+    let mut translated_steps_vec = Vec::with_capacity(total_steps);
+    let mut translated_count = 0usize;
+    let mut timed_out_steps = 0usize;
+    let mut consecutive_timeouts = 0usize;
+
+    let min_title_chars = if matches!(lang, "zh" | "ja" | "ko") { 2 } else { 3 };
+    let min_desc_chars = if matches!(lang, "zh" | "ja" | "ko") { 4 } else { 8 };
+    let min_tip_chars = if matches!(lang, "zh" | "ja" | "ko") { 4 } else { 6 };
+
+    for (i, step) in project.steps.iter().enumerate() {
+        if local_llm::is_cancelled() {
+            return Err(CANCELLED_ERR.to_string());
+        }
+        let frac_start = 0.10 + 0.74 * (i as f32 / total_steps.max(1) as f32);
+        let frac_span = 0.74 / total_steps.max(1) as f32;
+        let label_msg = format!(
+            "Dia {} van {} vertalen naar {}…",
+            i + 1,
+            total_steps,
+            meta.native_name
+        );
+        on_progress(frac_start, label_msg.clone());
+
+        let fb_step = &quick_fallback_proj.steps[i];
+        let src_tip = step.tip.trim();
+        let has_src_tip = !src_tip.is_empty();
+
+        if consecutive_timeouts >= 2
+            || (step.title.trim().is_empty() && step.description.trim().is_empty() && !has_src_tip)
+        {
+            if consecutive_timeouts >= 2 {
+                timed_out_steps += 1;
+            }
+            translated_steps_vec.push(AiTranslatedStep {
+                index: i,
+                step_id: step.id.clone(),
+                title: fb_step.title.clone(),
+                description: fb_step.description.clone(),
+                tip: step.tip.clone(),
+            });
+            continue;
+        }
+
+        let user_prompt = if lang == "nl" {
+            format!(
+                "Titel: {}\nUitleg: {}\nTip: {}",
+                step.title.trim(),
+                step.description.trim(),
+                if has_src_tip { src_tip } else { "geen" }
+            )
+        } else {
+            format!(
+                "Title: {}\nDescription: {}\nTip: {}",
+                step.title.trim(),
+                step.description.trim(),
+                if has_src_tip { src_tip } else { "none" }
+            )
+        };
+
+        let outcome = match local_llm::run_inprocess_qwen_chat_streaming(
+            cfg.builtin_preset,
+            &model_path,
+            &step_sys,
+            &user_prompt,
+            step_prefix,
+            180,
+            step_timeout,
+            has_complete_step_lines,
+            |sub| {
+                on_progress((frac_start + sub * frac_span).min(0.84), label_msg.clone());
+            },
+        ) {
+            Ok(out) => out,
+            Err(e) if e == CANCELLED_ERR => return Err(e),
+            Err(_) => {
+                timed_out_steps += 1;
+                consecutive_timeouts += 1;
+                translated_steps_vec.push(AiTranslatedStep {
+                    index: i,
+                    step_id: step.id.clone(),
+                    title: fb_step.title.clone(),
+                    description: fb_step.description.clone(),
+                    tip: step.tip.clone(),
+                });
+                continue;
+            }
+        };
+
+        if (outcome.timed_out || outcome.hit_token_limit) && !has_complete_step_lines(&outcome.text) {
+            if outcome.timed_out {
+                timed_out_steps += 1;
+                consecutive_timeouts += 1;
+            }
+            translated_steps_vec.push(AiTranslatedStep {
+                index: i,
+                step_id: step.id.clone(),
+                title: fb_step.title.clone(),
+                description: fb_step.description.clone(),
+                tip: step.tip.clone(),
+            });
+            continue;
+        }
+        consecutive_timeouts = 0;
+
+        let (ai_title, ai_desc, ai_tip) = parse_step_lines(&outcome.text);
+        let accepted_title = ai_title
+            .filter(|t| is_valid_output_for_lang(t, min_title_chars, lang) && t.chars().count() <= 92);
+        let accepted_desc = ai_desc
+            .filter(|d| is_valid_output_for_lang(d, min_desc_chars, lang))
+            .map(ensure_sentence_end);
+
+        if accepted_title.is_some() || accepted_desc.is_some() {
+            translated_count += 1;
+        }
+
+        let final_tip = if has_src_tip {
+            ai_tip
+                .map(|t| clean_tip_line(&t))
+                .filter(|t| !is_empty_tip_sentinel(t) && is_valid_output_for_lang(t, min_tip_chars, lang))
+                .map(ensure_sentence_end)
+                .unwrap_or_else(|| src_tip.to_string())
+        } else {
+            String::new()
+        };
+
+        translated_steps_vec.push(AiTranslatedStep {
+            index: i,
+            step_id: step.id.clone(),
+            title: accepted_title.unwrap_or_else(|| fb_step.title.clone()),
+            description: accepted_desc.unwrap_or_else(|| fb_step.description.clone()),
+            tip: final_tip,
+        });
+    }
+
+    if local_llm::is_cancelled() {
+        return Err(CANCELLED_ERR.to_string());
+    }
+
+    // Phase 2: Translate cover page (title, subtitle, introduction)
+    let cover_msg = format!("Voorblad vertalen naar {}…", meta.native_name);
+    on_progress(0.86, cover_msg.clone());
+
+    let src_title = crate::library::strip_lang_tag_suffix(&project.title).trim();
+    let src_sub = project.subtitle.trim();
+    let src_intro = project.introduction.trim();
+
+    let (cov_t, cov_s, cov_i) = if consecutive_timeouts >= 2
+        || (src_title.is_empty() && src_sub.is_empty() && src_intro.is_empty())
+    {
+        (None, None, None)
+    } else {
+        let cover_sys = build_translate_cover_system_prompt(lang);
+        let cover_prefix = if lang == "nl" { "Titel:" } else { "Title:" };
+        let cover_user = if lang == "nl" {
+            format!(
+                "Titel: {}\nOndertitel: {}\nInleiding: {}",
+                src_title, src_sub, src_intro
+            )
+        } else {
+            format!(
+                "Title: {}\nSubtitle: {}\nIntroduction: {}",
+                src_title, src_sub, src_intro
+            )
+        };
+        match local_llm::run_inprocess_qwen_chat_streaming(
+            cfg.builtin_preset,
+            &model_path,
+            &cover_sys,
+            &cover_user,
+            cover_prefix,
+            180,
+            step_timeout,
+            has_complete_cover_lines,
+            |sub| {
+                on_progress((0.86 + sub * 0.13).min(0.99), cover_msg.clone());
+            },
+        ) {
+            Ok(out)
+                if (!out.timed_out && !out.hit_token_limit)
+                    || has_complete_cover_lines(&out.text) =>
+            {
+                parse_cover_lines(&out.text)
+            }
+            Err(e) if e == CANCELLED_ERR => return Err(e),
+            _ => (None, None, None),
+        }
+    };
+
+    let min_sub_len = if matches!(lang, "zh" | "ja" | "ko") { 2 } else { 4 };
+    let min_intro_len = if matches!(lang, "zh" | "ja" | "ko") { 6 } else { 12 };
+
+    let final_title = if src_title.is_empty() {
+        None
+    } else {
+        cov_t
+            .filter(|t| is_valid_output_for_lang(t, 2, lang) && t.chars().count() <= 92)
+            .or_else(|| Some(quick_fallback_proj.title.clone()))
+    };
+    let final_sub = if src_sub.is_empty() {
+        None
+    } else {
+        cov_s
+            .filter(|s| is_valid_output_for_lang(s, min_sub_len, lang) && s.chars().count() <= 110)
+            .or_else(|| Some(quick_fallback_proj.subtitle.clone()))
+    };
+    let final_intro = if src_intro.is_empty() {
+        None
+    } else {
+        cov_i
+            .filter(|s| is_valid_output_for_lang(s, min_intro_len, lang))
+            .map(ensure_sentence_end)
+            .or_else(|| Some(quick_fallback_proj.introduction.clone()))
+    };
+
+    on_progress(1.0, format!("Handleiding vertaald naar {}!", meta.native_name));
+
+    Ok(AiTranslateResult {
+        project_id: project.id.clone(),
+        target_lang: lang.to_string(),
+        create_copy,
+        title: final_title,
+        subtitle: final_sub,
+        introduction: final_intro,
+        steps: translated_steps_vec,
+        translated_steps: translated_count,
+        timed_out_steps,
+    })
+}
+
+/// Applies a completed `AiTranslateResult` cleanly to `project`, localizing built-in Windows app
+/// names and adding a ` (XX)` title tag when saved as a translated copy in the Library.
+pub fn apply_ai_translation(project: &mut Project, res: &AiTranslateResult) {
+    let lang = crate::i18n::language_meta(&res.target_lang).code;
+    project.language = lang.to_string();
+
+    if let Some(ref t) = res.title {
+        let clean = crate::library::strip_lang_tag_suffix(t);
+        project.title = if res.create_copy {
+            crate::library::append_lang_tag_suffix(clean, lang)
+        } else {
+            clean.to_string()
+        };
+    } else if res.create_copy {
+        project.title = crate::library::append_lang_tag_suffix(&project.title, lang);
+    }
+
+    if let Some(ref s) = res.subtitle {
+        project.subtitle = s.clone();
+    }
+    if let Some(ref i) = res.introduction {
+        project.introduction = i.clone();
+    }
+
+    for ts in &res.steps {
+        let target = if !ts.step_id.is_empty() {
+            project.steps.iter_mut().find(|s| s.id == ts.step_id)
+        } else {
+            project.steps.get_mut(ts.index)
+        };
+        if let Some(step) = target {
+            if !ts.title.trim().is_empty() {
+                step.title = ts.title.clone();
+            }
+            if !ts.description.trim().is_empty() {
+                step.description = ts.description.clone();
+            }
+            if !step.tip.trim().is_empty() && !ts.tip.trim().is_empty() {
+                step.tip = ts.tip.clone();
+            }
+            if !step.ui_info.app_name.trim().is_empty() {
+                step.ui_info.app_name =
+                    crate::model::localize_builtin_app_name(&step.ui_info.app_name, lang);
+            }
+        }
+    }
+}
+
 /// Builds the KV-cached system prompt for all steps in a manual, injecting the manual's goal,
 /// active UI language, user-provided steering context (`project.ai_context`), and global writing instructions.
 fn build_step_system_prompt(project: &Project, cfg: &AiConfig, lang: &str) -> String {
@@ -2247,6 +2648,53 @@ mod tests {
         assert!(cd.contains("484039") && cd.contains("Ctrl + C"));
         let copy_prompt = build_step_user_prompt(0, 2, &copy_step, "", &ScreenshotAnalysis::default(), None, None, None, "nl");
         assert!(copy_prompt.contains("Kopieer '484039'"));
+    }
+
+    #[test]
+    fn translation_prompts_and_apply_ai_translation_handle_all_languages_and_copy_tags() {
+        let sys_de = build_translate_step_system_prompt("de");
+        assert!(sys_de.contains("German (Deutsch)"));
+        assert!(sys_de.contains("verbatim"));
+
+        let sys_ja = build_translate_step_system_prompt("ja");
+        assert!(sys_ja.contains("Japanese (日本語)"));
+
+        let sys_nl = build_translate_cover_system_prompt("nl");
+        assert!(sys_nl.contains("Titel:") && sys_nl.contains("Inleiding:"));
+
+        let mut proj = Project::new_localized("Factuur versturen", crate::model::BrandingConfig::default(), "nl");
+        let mut s1 = Step::new_manual("Klik op 'Extract All...'", "Klik op 'Extract All...' in Windows Verkenner.");
+        s1.kind = StepKind::LeftClick;
+        s1.ui_info.app_name = "Windows Verkenner".to_string();
+        s1.tip = "Controleer de doelmap.".to_string();
+        let s1_id = s1.id.clone();
+        proj.steps.push(s1);
+
+        let res = AiTranslateResult {
+            project_id: proj.id.clone(),
+            target_lang: "en".to_string(),
+            create_copy: true,
+            title: Some("Send an invoice".to_string()),
+            subtitle: Some("Step-by-step guide".to_string()),
+            introduction: Some("Follow these steps to send an invoice.".to_string()),
+            steps: vec![AiTranslatedStep {
+                index: 0,
+                step_id: s1_id,
+                title: "Click 'Extract All...'".to_string(),
+                description: "Click 'Extract All...' in File Explorer.".to_string(),
+                tip: "Check the destination folder.".to_string(),
+            }],
+            translated_steps: 1,
+            timed_out_steps: 0,
+        };
+
+        apply_ai_translation(&mut proj, &res);
+        assert_eq!(proj.effective_language(), "en");
+        assert_eq!(proj.title, "Send an invoice (EN)");
+        assert_eq!(proj.subtitle, "Step-by-step guide");
+        assert_eq!(proj.steps[0].title, "Click 'Extract All...'");
+        assert_eq!(proj.steps[0].tip, "Check the destination folder.");
+        assert_eq!(proj.steps[0].ui_info.app_name, "File Explorer");
     }
 
     #[test]

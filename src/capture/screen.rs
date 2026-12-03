@@ -10,6 +10,7 @@ pub struct MonitorRect {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub struct CapturedScreen {
     pub image: RgbaImage,
     pub monitor: MonitorRect,
@@ -38,6 +39,40 @@ impl RawBgraFrame {
             image,
             monitor: self.monitor,
         })
+    }
+
+    /// Converts ONLY a tiny cropped pixel sub-region `(x0, y0, cw, ch)` from BGRA to RGBA
+    /// (~0.05ms vs ~25ms for a full 4K frame!), used by rare live OCR fallbacks off the saver pool.
+    pub fn crop_rgba(&self, x0: u32, y0: u32, cw: u32, ch: u32) -> Option<RgbaImage> {
+        if cw == 0 || ch == 0 || x0 + cw > self.width || y0 + ch > self.height {
+            return None;
+        }
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)?;
+        if self.bgra.len() < expected {
+            return None;
+        }
+        let mut out = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        let stride = (self.width as usize) * 4;
+        for row in 0..ch as usize {
+            let src_off = (y0 as usize + row) * stride + (x0 as usize) * 4;
+            let dst_off = row * (cw as usize) * 4;
+            let src_row = &self.bgra[src_off..src_off + (cw as usize) * 4];
+            let dst_row = &mut out[dst_off..dst_off + (cw as usize) * 4];
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        }
+        RgbaImage::from_raw(cw, ch, out)
+    }
+
+    /// Clones into a freshly swizzled `RgbaImage` without consuming `self`.
+    pub fn to_rgba_image(&self) -> Option<RgbaImage> {
+        self.crop_rgba(0, 0, self.width, self.height)
     }
 }
 
@@ -130,6 +165,7 @@ pub fn foreground_monitor_rect() -> MonitorRect {
 
 /// Captures the monitor that currently contains the active foreground window.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn capture_foreground_monitor() -> Result<CapturedScreen, String> {
     capture_rect(foreground_monitor_rect())
 }
@@ -1085,25 +1121,7 @@ pub fn friendly_process_name(pid: u32) -> String {
 /// Localizes built-in Windows shell app names ("Windows Verkenner" <-> "File Explorer",
 /// "Kladblok" <-> "Notepad") so English/German/French guides never leak Dutch app names.
 pub fn localize_app_name(app_name: &str, lang: &str) -> String {
-    let base = lang.to_ascii_lowercase();
-    let base = base.split(['-', '_']).next().unwrap_or("en");
-    match app_name.trim() {
-        "Windows Verkenner" | "File Explorer" | "Explorer" => match base {
-            "nl" => "Windows Verkenner".to_string(),
-            "de" => "Datei-Explorer".to_string(),
-            "fr" => "Explorateur de fichiers".to_string(),
-            "es" => "Explorador de archivos".to_string(),
-            _ => "File Explorer".to_string(),
-        },
-        "Kladblok" | "Notepad" => match base {
-            "nl" => "Kladblok".to_string(),
-            "de" => "Editor".to_string(),
-            "fr" => "Bloc-notes".to_string(),
-            "es" => "Bloc de notas".to_string(),
-            _ => "Notepad".to_string(),
-        },
-        other => other.to_string(),
-    }
+    crate::model::localize_builtin_app_name(app_name, lang)
 }
 
 #[cfg(test)]

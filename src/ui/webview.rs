@@ -231,6 +231,7 @@ enum UserEvent {
         path: PathBuf,
     },
     BgAiPolishDone(AiPolishResult),
+    BgAiTranslateDone(ai::AiTranslateResult),
     BgAiInstallDone {
         preset: BuiltInModelPreset,
         message: String,
@@ -598,8 +599,10 @@ pub fn run_app() -> Result<(), String> {
                     progress,
                     text,
                 } => {
-                    let cancellable =
-                        task == "ai_polish" || task == "ai_install" || task == "ota_update";
+                    let cancellable = task == "ai_polish"
+                        || task == "ai_translate"
+                        || task == "ai_install"
+                        || task == "ota_update";
                     push_js(
                         &webview,
                         "progress",
@@ -675,6 +678,96 @@ pub fn run_app() -> Result<(), String> {
                                 "clear_progress": true
                             }),
                         );
+                    }
+                }
+                UserEvent::BgAiTranslateDone(res) => {
+                    let meta = i18n::language_meta(&res.target_lang);
+                    let outcome: Result<(bool, String), String> = {
+                        let Ok(mut st) = shared.lock() else { return };
+                        if !res.project_id.is_empty() && st.project.id != res.project_id {
+                            Ok((false, String::new()))
+                        } else if res.create_copy {
+                            match library::duplicate_project_as_translation(
+                                &st.project,
+                                &st.project_dir,
+                                meta.code,
+                            ) {
+                                Ok((mut copy, copy_dir)) => {
+                                    ai::apply_ai_translation(&mut copy, &res);
+                                    if let Err(e) = copy.save_to_dir(&copy_dir) {
+                                        Err(format!("Opslaan van vertaalde kopie mislukt: {e}"))
+                                    } else {
+                                        let new_title = copy.title.clone();
+                                        st.project = copy;
+                                        st.project_dir = copy_dir;
+                                        st.clear_caches_and_history();
+                                        Ok((true, new_title))
+                                    }
+                                }
+                                Err(e) => Err(format!("Kon geen vertaalde kopie maken: {e}")),
+                            }
+                        } else {
+                            let prev_snapshot = st.project.clone();
+                            ai::apply_ai_translation(&mut st.project, &res);
+                            st.last_undo_coalesce = None;
+                            st.undo_stack.push(prev_snapshot);
+                            if st.undo_stack.len() > MAX_UNDO_HISTORY {
+                                st.undo_stack.remove(0);
+                            }
+                            st.redo_stack.clear();
+                            st.cover_cache.clear();
+                            let dir = st.project_dir.clone();
+                            let title = st.project.title.clone();
+                            match st.project.save_to_dir(&dir) {
+                                Ok(_) => Ok((true, title)),
+                                Err(e) => Err(format!("Opslaan mislukt: {e}")),
+                            }
+                        }
+                    };
+                    match outcome {
+                        Ok((true, new_title)) => {
+                            push_snapshot_with_sync(&shared, &webview, recorder.as_ref(), true);
+                            let msg = if res.create_copy {
+                                format!(
+                                    "Opgeslagen als '{}' in je Bibliotheek ({} van {} dia's vertaald).",
+                                    new_title,
+                                    res.translated_steps,
+                                    res.steps.len()
+                                )
+                            } else {
+                                format!(
+                                    "{} van {} dia's vertaald naar {}. Met Ctrl+Z kun je dit altijd ongedaan maken.",
+                                    res.translated_steps,
+                                    res.steps.len(),
+                                    meta.native_name
+                                )
+                            };
+                            push_js(
+                                &webview,
+                                "toast",
+                                json!({
+                                    "kind": "success",
+                                    "title": format!("Vertaald naar {}", meta.native_name),
+                                    "message": msg,
+                                    "clear_progress": true
+                                }),
+                            );
+                        }
+                        Ok((false, _)) => {
+                            push_js(
+                                &webview,
+                                "toast",
+                                json!({
+                                    "kind": "info",
+                                    "title": "Vertalen afgerond",
+                                    "message": "Je was intussen overgestapt naar een andere handleiding; er is niets overschreven.",
+                                    "clear_progress": true
+                                }),
+                            );
+                        }
+                        Err(e) => {
+                            push_js(&webview, "error", json!({ "message": e }));
+                        }
                     }
                 }
                 UserEvent::BgAiInstallDone { preset, message } => {
@@ -1342,7 +1435,7 @@ fn handle_ipc(
                     .and_then(|s| s.to_str())
                     == Some("demo-factuurportaal");
                 let eff_lang = i18n::resolve_effective_language(&st.settings.language).to_string();
-                let created_new = if force_new || is_demo {
+                let (created_new, rec_lang) = if force_new || is_demo {
                     let branding = st.settings.branding.clone();
                     let default_title = Step::default_new_recording_title(&eff_lang);
                     match library::create_new_guide_localized(default_title, branding, &eff_lang) {
@@ -1350,7 +1443,7 @@ fn handle_ipc(
                             st.project = proj;
                             st.project_dir = dir;
                             st.clear_caches_and_history();
-                            true
+                            (true, eff_lang)
                         }
                         Err(e) => return push_js(
                             webview,
@@ -1362,7 +1455,12 @@ fn handle_ipc(
                     if st.project.language.trim().is_empty() && st.project.steps.is_empty() {
                         st.project.language = eff_lang.clone();
                     }
-                    false
+                    let guide_lang = if !st.project.language.trim().is_empty() {
+                        st.project.effective_language().to_string()
+                    } else {
+                        eff_lang
+                    };
+                    (false, guide_lang)
                 };
                 Ok((
                     RecorderConfig {
@@ -1370,7 +1468,7 @@ fn handle_ipc(
                         default_crop_mode: st.settings.default_crop_mode,
                         capture_shortcuts: st.settings.capture_shortcuts,
                         capture_typing: st.settings.capture_typing,
-                        language: eff_lang,
+                        language: rec_lang,
                     },
                     created_new,
                 ))
@@ -2530,7 +2628,11 @@ fn handle_ipc(
                         let _ = st.project.save_to_dir(&dir);
                     }
                 }
-                let lang = i18n::resolve_effective_language(&st.settings.language).to_string();
+                let lang = if !st.project.language.trim().is_empty() {
+                    st.project.effective_language().to_string()
+                } else {
+                    i18n::resolve_effective_language(&st.settings.language).to_string()
+                };
                 (
                     st.project.clone(),
                     st.project_dir.clone(),
@@ -2615,7 +2717,11 @@ fn handle_ipc(
                         let _ = st.project.save_to_dir(&dir);
                     }
                 }
-                let lang = i18n::resolve_effective_language(&st.settings.language).to_string();
+                let lang = if !st.project.language.trim().is_empty() {
+                    st.project.effective_language().to_string()
+                } else {
+                    i18n::resolve_effective_language(&st.settings.language).to_string()
+                };
                 (
                     st.project.clone(),
                     st.project_dir.clone(),
@@ -2664,6 +2770,179 @@ fn handle_ipc(
                     Err(_) => {
                         let _ = p.send_event(UserEvent::BgError(
                             "De schrijfhulp liep onverwacht vast bij deze dia.".to_string(),
+                        ));
+                    }
+                }
+            });
+        }
+        "set_guide_language" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
+            let raw_lang = msg.payload["language"].as_str().unwrap_or("en");
+            let meta = i18n::language_meta(raw_lang);
+            let convert_steps = msg.payload["convert_steps"].as_bool().unwrap_or(true);
+            let create_copy = msg.payload["create_copy"].as_bool().unwrap_or(false);
+
+            let res: Result<(usize, String, bool), String> = {
+                let Ok(mut st) = shared.lock() else { return };
+                if create_copy {
+                    match library::duplicate_project_as_translation(
+                        &st.project,
+                        &st.project_dir,
+                        meta.code,
+                    ) {
+                        Ok((mut copy, copy_dir)) => {
+                            let base_no_tag = library::strip_lang_tag_suffix(&copy.title).to_string();
+                            copy.title = base_no_tag;
+                            let changed = copy.convert_language_quick(meta.code, convert_steps);
+                            copy.title = library::append_lang_tag_suffix(&copy.title, meta.code);
+                            match copy.save_to_dir(&copy_dir) {
+                                Ok(_) => {
+                                    let new_title = copy.title.clone();
+                                    st.project = copy;
+                                    st.project_dir = copy_dir;
+                                    st.clear_caches_and_history();
+                                    Ok((changed, new_title, true))
+                                }
+                                Err(e) => Err(format!("Kon de vertaalde kopie niet opslaan: {e}")),
+                            }
+                        }
+                        Err(e) => Err(format!("Kon geen vertaalde kopie maken: {e}")),
+                    }
+                } else {
+                    st.record_undo();
+                    let changed = st.project.convert_language_quick(meta.code, convert_steps);
+                    st.cover_cache.clear();
+                    let dir = st.project_dir.clone();
+                    let title = st.project.title.clone();
+                    match st.project.save_to_dir(&dir) {
+                        Ok(_) => Ok((changed, title, false)),
+                        Err(e) => Err(format!("Kon taalwijziging niet opslaan: {e}")),
+                    }
+                }
+            };
+
+            match res {
+                Ok((changed, new_title, copied)) => {
+                    push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
+                    let message = if copied {
+                        if convert_steps {
+                            format!(
+                                "Opgeslagen als '{}' in je Bibliotheek ({} opgenomen stappen omgezet).",
+                                new_title, changed
+                            )
+                        } else {
+                            format!(
+                                "Opgeslagen als '{}' met export- en opnametaal {}.",
+                                new_title, meta.native_name
+                            )
+                        }
+                    } else if convert_steps {
+                        format!(
+                            "Taal ingesteld op {} en {} opgenomen stappen omgezet. Met Ctrl+Z maak je dit ongedaan.",
+                            meta.native_name, changed
+                        )
+                    } else {
+                        format!(
+                            "Export- en opnametaal ingesteld op {} (bestaande teksten ongewijzigd).",
+                            meta.native_name
+                        )
+                    };
+                    push_js(
+                        webview,
+                        "toast",
+                        json!({
+                            "kind": "success",
+                            "title": format!("Taal: {}", meta.native_name),
+                            "message": message
+                        }),
+                    );
+                }
+                Err(e) => push_js(webview, "error", json!({ "message": e })),
+            }
+        }
+        "translate_guide_ai" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
+            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
+            if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({ "kind": "info", "title": "Even geduld", "message": "De lokale AI is al bezig. Klik op Annuleren om eerst te stoppen." }),
+                );
+                return;
+            }
+            let raw_lang = msg.payload["language"].as_str().unwrap_or("en");
+            let meta = i18n::language_meta(raw_lang);
+            let target_lang = meta.code.to_string();
+            let create_copy = msg.payload["create_copy"].as_bool().unwrap_or(false);
+
+            let (proj, cfg) = {
+                let Ok(st) = shared.lock() else {
+                    AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                    return;
+                };
+                (st.project.clone(), st.settings.ai.clone())
+            };
+
+            if !ai::is_builtin_ai_installed(cfg.builtin_preset) {
+                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                push_js(
+                    webview,
+                    "error",
+                    json!({ "message": "Download eerst eenmalig de lokale schrijfhulp (of kies 'Snel omzetten zonder AI')." }),
+                );
+                return;
+            }
+
+            ai::reset_cancel_flag();
+            let p = proxy.clone();
+            let _ = p.send_event(UserEvent::BgProgress {
+                task: "ai_translate".to_string(),
+                progress: 0.04,
+                text: format!("Handleiding vertalen naar {}…", meta.native_name),
+            });
+            thread::spawn(move || {
+                let p_prog = p.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ai::translate_project_with_ai_with_progress(
+                        &proj,
+                        &cfg,
+                        &target_lang,
+                        create_copy,
+                        move |frac, text| {
+                            let _ = p_prog.send_event(UserEvent::BgProgress {
+                                task: "ai_translate".to_string(),
+                                progress: frac,
+                                text,
+                            });
+                        },
+                    )
+                }));
+                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                match outcome {
+                    Ok(Ok(res)) => {
+                        let _ = p.send_event(UserEvent::BgAiTranslateDone(res));
+                    }
+                    Ok(Err(e)) if e == ai::CANCELLED_ERR => {
+                        let _ = p.send_event(UserEvent::BgAiCancelled(
+                            "Het vertalen is gestopt. Je originele handleiding is ongewijzigd gebleven."
+                                .to_string(),
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        let _ = p.send_event(UserEvent::BgError(e));
+                    }
+                    Err(_) => {
+                        let _ = p.send_event(UserEvent::BgError(
+                            "Er ging iets onverwachts mis tijdens het vertalen. Probeer 'Snel omzetten zonder AI' of probeer het opnieuw."
+                                .to_string(),
                         ));
                     }
                 }

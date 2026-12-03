@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to publish (e.g. v0.7.6)"
+        description: "Release tag to publish (e.g. v0.7.7)"
         required: true
-        default: "v0.7.6"
+        default: "v0.7.7"
 
 permissions:
   contents: write
@@ -356,7 +356,7 @@ jobs:
             "version": "${VER}",
             "tag": "${TAG}",
             "published_at": "${PUBLISHED_AT}",
-            "notes": "GuideSlide ${TAG} voor Windows 10/11: volledig ingericht op Microsoft Store (MSIX) met automatische Store-updates, expliciet toestemmingsscherm bij opname en vernieuwd app-icoon.",
+            "notes": "GuideSlide ${TAG} voor Windows 10/11: razendsnelle asynchrone opname zonder achterlopen bij snel klikken, veel nauwkeurigere typherkenning (pijltjestoetsen, Numpad, AltGr, Alt+Tab-splitsing en juiste typ-focus) en handleidingen in 20 talen direct omzetten of volledig lokaal vertalen.",
             "release_url": "https://github.com/${REPO}/releases/tag/${TAG}",
             "msix": {
               "name": "${MSIX_FILE}",
@@ -402,9 +402,9 @@ jobs:
           - **Windows Portable:** \`Guideslide.exe\` — losse single-file executable zonder installatie
 
           ### Nieuw in ${TAG}
-          - **Volledige Microsoft Store (MSIX)-ondersteuning**: Inclusief officieel \`AppxManifest.xml\`, 20 schaal- en taakbalk-iconen (\`resources.pri\`), \`.guideslide\`/\`.gsconfig\`-bestandskoppelingen en automatische Store-detectie (Microsoft Store Policy 10.2.5 compliant).
-          - **Expliciet toestemmingsscherm op Windows**: Vraagt altijd eerst om toestemming vóór scherm- of klikopname start, met keuze voor klik-only modus (zonder toetsenbord-hook).
-          - **Vernieuwd icoon & zijbalk**: Strak nieuw GuideSlide-icoon en compacte ☀/🌙 schakelaar naast Instellingen.
+          - **Razendsnel klikken & achterlopen opgelost**: Schermfoto's en miniaturen worden nu asynchroon op meerdere achtergrond-threads opgeslagen met een FIFO pre-klik wachtrij, zodat snel achter elkaar klikken geen enkele stap of afbeelding meer overslaat.
+          - **Veel nauwkeurigere typherkenning & veld-focus**: Volledige cursor-ondersteuning (`Pijltjes`, `Home`, `End`, `Delete`, `Ctrl+Backspace`, `Ctrl+A`, `Numpad` en `AltGr`), geen afgekorte browserteksten meer (`githu` → `github`), directe focusherkenning vóór `Enter`/`Tab`/`Alt+Tab` en automatische opsplitsing bij vensterwissel.
+          - **Handleidingen in 20 talen & lokaal vertalen**: Wijzig per handleiding de taal direct vanuit de balk, het voorblad of de Schrijfhulp — kies uit snel omzetten zonder AI, volledig lokaal vertalen met AI (met behoud van exacte schermknoppen `'...'`) of opslaan als vertaalde kopie (`[EN]`, `[DE]`, enz.) in je Bibliotheek.
           EOF
           )
 
