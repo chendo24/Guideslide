@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to publish (e.g. v0.7.0)"
+        description: "Release tag to publish (e.g. v0.7.1)"
         required: true
-        default: "v0.7.0"
+        default: "v0.7.1"
 
 permissions:
   contents: write
@@ -30,19 +30,23 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests (MSVC static CRT)
+      - name: Run unit tests (MSVC static CRT + WACK security flags)
         shell: pwsh
         env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo test --target x86_64-pc-windows-msvc
+          RUSTFLAGS: "-C target-feature=+crt-static -C control-flow-guard=yes -C link-arg=/DYNAMICBASE -C link-arg=/HIGHENTROPYVA -C link-arg=/NXCOMPAT -C link-arg=/GUARD:CF"
+          CFLAGS: "/guard:cf"
+        run: |
+          cargo test --target x86_64-pc-windows-msvc
+          cargo test --target x86_64-pc-windows-msvc --features store-msix
 
-      - name: Build single-file standalone Guideslide.exe
+      - name: Build single-file standalone Guideslide.exe (with CFG/ASLR/DEP)
         shell: pwsh
         env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
+          RUSTFLAGS: "-C target-feature=+crt-static -C control-flow-guard=yes -C link-arg=/DYNAMICBASE -C link-arg=/HIGHENTROPYVA -C link-arg=/NXCOMPAT -C link-arg=/GUARD:CF"
+          CFLAGS: "/guard:cf"
         run: cargo build --release --bin guideslide --target x86_64-pc-windows-msvc
 
-      - name: Verify zero non-OS DLL dependencies & run standalone selftest
+      - name: Verify zero non-OS DLL dependencies, WACK security headers & standalone selftest
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -75,6 +79,13 @@ jobs:
             if ($deps -match "VCRUNTIME140") {
               throw "ERROR: Guideslide.exe still depends on VCRUNTIME140.dll!"
             }
+            $hdrs = & $dumpbin.FullName /headers $standaloneExe | Out-String
+            foreach ($flag in @("Dynamic base", "High entropy VA", "NX compatible", "Guard")) {
+              if ($hdrs -notmatch [regex]::Escape($flag)) {
+                throw "ERROR: Missing required WACK/BinScope PE mitigation flag '$flag' in Guideslide.exe!"
+              }
+            }
+            Write-Host "WACK BinScope PE security flags verified: Dynamic base, High entropy VA, NX compatible, Guard (CFG)!"
           }
 
           $expDir = Join-Path $env:RUNNER_TEMP "standalone-exports"
@@ -88,15 +99,36 @@ jobs:
           $info = Get-Item "Guideslide.exe"
           Write-Host "Standalone Guideslide.exe ready: $($info.Length) bytes"
 
-      - name: Build Microsoft Store MSIX Package (GuideSlide-x64.msix)
+      - name: Build dedicated Microsoft Store binary (--features store-msix) & MSIX Package
         shell: pwsh
         env:
+          RUSTFLAGS: "-C target-feature=+crt-static -C control-flow-guard=yes -C link-arg=/DYNAMICBASE -C link-arg=/HIGHENTROPYVA -C link-arg=/NXCOMPAT -C link-arg=/GUARD:CF"
+          CFLAGS: "/guard:cf"
           MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
           MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
           MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
         run: |
           $ErrorActionPreference = "Stop"
-          & ".\msix\build-msix.ps1" -ExePath ".\Guideslide.exe" -OutDir "."
+          cargo build --release --bin guideslide --target x86_64-pc-windows-msvc --features store-msix
+          $storeStage = Join-Path $env:RUNNER_TEMP "guideslide-store"
+          if (Test-Path $storeStage) { Remove-Item $storeStage -Recurse -Force }
+          New-Item -ItemType Directory -Path $storeStage | Out-Null
+          $storeExe = Join-Path $storeStage "Guideslide.exe"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\guideslide.exe" -Destination $storeExe
+
+          # Verify strict Microsoft Store Policy 10.2.5 static cleanliness (ZERO OTA URLs, ZERO PowerShell!)
+          $raw = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($storeExe))
+          foreach ($forbidden in @("latest.json", "powershell.exe", "-EncodedCommand", "-ExecutionPolicy", "GuideSlide-Setup")) {
+            if ($raw.Contains($forbidden)) {
+              throw "Store MSIX binary still contains forbidden string: '$forbidden'!"
+            }
+          }
+          if (-not $raw.Contains('level="asInvoker" uiAccess="false"')) {
+            throw "Store MSIX binary is missing embedded asInvoker PE manifest!"
+          }
+          Write-Host "Store MSIX binary verified: zero OTA URLs, zero PowerShell, embedded asInvoker manifest!"
+
+          & ".\msix\build-msix.ps1" -ExePath $storeExe -OutDir "."
           $msix = Get-ChildItem -Filter "GuideSlide-*-x64.msix" | Select-Object -First 1
           if (-not $msix) { throw "MSIX package not found after build!" }
           Write-Host "Microsoft Store MSIX ready: $($msix.Name) ($($msix.Length) bytes)"

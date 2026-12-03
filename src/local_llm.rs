@@ -54,6 +54,7 @@ fn configure_candle_threads_once() {
 pub struct GenerationOutcome {
     pub text: String,
     pub timed_out: bool,
+    pub hit_token_limit: bool,
 }
 
 /// Pure-Rust GPT-2 / Qwen2.5 byte-level BPE tokenizer loaded directly from GGUF metadata.
@@ -67,6 +68,7 @@ pub struct GgufBpeTokenizer {
     pub im_start_id: u32,
     pub im_end_id: u32,
     pub eos_id: u32,
+    pub endoftext_id: u32,
 }
 
 impl GgufBpeTokenizer {
@@ -111,6 +113,7 @@ impl GgufBpeTokenizer {
             .unwrap_or(151645);
         let im_start_id = token_to_id.get("<|im_start|>").copied().unwrap_or(151644);
         let im_end_id = token_to_id.get("<|im_end|>").copied().unwrap_or(eos_id);
+        let endoftext_id = token_to_id.get("<|endoftext|>").copied().unwrap_or(151643);
 
         Ok(Self {
             id_to_token,
@@ -121,6 +124,7 @@ impl GgufBpeTokenizer {
             im_start_id,
             im_end_id,
             eos_id,
+            endoftext_id,
         })
     }
 
@@ -193,7 +197,11 @@ impl GgufBpeTokenizer {
     pub fn decode_tokens(&self, tokens: &[u32]) -> String {
         let mut raw_bytes = Vec::with_capacity(tokens.len() * 4);
         for &id in tokens {
-            if id == self.im_start_id || id == self.im_end_id || id == self.eos_id {
+            if id == self.im_start_id
+                || id == self.im_end_id
+                || id == self.eos_id
+                || id == self.endoftext_id
+            {
                 continue;
             }
             let Some(tok) = self.id_to_token.get(id as usize) else {
@@ -485,6 +493,7 @@ struct LocalQwen2Weights {
     norm: RmsNorm,
     output: QMatMul,
     masks: HashMap<(usize, usize), Tensor>,
+    max_ctx: usize,
 }
 
 fn precompute_freqs_cis(
@@ -527,6 +536,19 @@ impl LocalQwen2Weights {
         let embedding_length = md_u32("qwen2.embedding_length")?;
         let context_length = md_u32("qwen2.context_length")?;
         let block_count = md_u32("qwen2.block_count")?;
+        if head_count == 0
+            || head_count_kv == 0
+            || head_count % head_count_kv != 0
+            || embedding_length == 0
+            || embedding_length % head_count != 0
+            || (embedding_length / head_count) % 2 != 0
+            || context_length == 0
+            || block_count == 0
+            || block_count > 256
+        {
+            return Err("Het taalbestand van de schrijfhulp heeft ongeldige model-dimensies.".to_string());
+        }
+        let max_ctx = context_length.min(4096);
         let rms_norm_eps = ct
             .metadata
             .get("qwen2.attention.layer_norm_rms_epsilon")
@@ -538,7 +560,7 @@ impl LocalQwen2Weights {
             .and_then(|m| m.to_f32().ok())
             .unwrap_or(10000f32);
 
-        let head_dim = embedding_length / head_count.max(1);
+        let head_dim = embedding_length / head_count;
         let neg_inf = Tensor::new(f32::NEG_INFINITY, device)
             .map_err(|_| "Kon de schrijfhulp niet starten op je computer.".to_string())?;
 
@@ -638,6 +660,7 @@ impl LocalQwen2Weights {
             norm,
             output,
             masks: HashMap::new(),
+            max_ctx,
         })
     }
 
@@ -687,6 +710,9 @@ impl LocalQwen2Weights {
         };
         let mut layer_in = self.tok_embeddings.forward(x)?;
         for layer in self.layers.iter_mut() {
+            if is_cancelled() {
+                return Err(candle_core::Error::Msg(CANCELLED_ERR.to_string()));
+            }
             let x = layer_in;
             let residual = &x;
             let x = layer.attention_norm.forward(&x)?;
@@ -841,7 +867,7 @@ pub fn run_inprocess_qwen_chat_streaming(
         .as_mut()
         .ok_or_else(|| "Kon de schrijfhulp niet starten op je computer.".to_string())?;
 
-    let (prefix_tokens, suffix_tokens) = loaded.tokenizer.encode_qwen_chat_parts(
+    let (mut prefix_tokens, mut suffix_tokens) = loaded.tokenizer.encode_qwen_chat_parts(
         system_prompt,
         user_prompt,
         assistant_prefix,
@@ -849,6 +875,22 @@ pub fn run_inprocess_qwen_chat_streaming(
     if suffix_tokens.is_empty() {
         return Err("Kon geen tekst voorbereiden voor de schrijfhulp.".to_string());
     }
+    let max_ctx = loaded.model.max_ctx;
+    // Clamp prompt + generation strictly within the model's RoPE context table (`max_ctx`)!
+    let max_prompt = max_ctx.saturating_sub(32).max(16);
+    if prefix_tokens.len() + suffix_tokens.len() > max_prompt {
+        let keep_prefix = prefix_tokens.len().min(max_prompt / 2);
+        prefix_tokens.truncate(keep_prefix);
+        let avail_suffix = max_prompt.saturating_sub(prefix_tokens.len()).max(1);
+        if suffix_tokens.len() > avail_suffix {
+            // Keep the tail of suffix (closing <|im_end|> + assistant prefix!)
+            let drop_cnt = suffix_tokens.len() - avail_suffix;
+            suffix_tokens.drain(0..drop_cnt);
+        }
+    }
+    let allowed_new_tokens = max_new_tokens.min(
+        max_ctx.saturating_sub(prefix_tokens.len() + suffix_tokens.len()),
+    );
 
     let call_start = Instant::now();
     let chunk_size = 48usize;
@@ -876,6 +918,7 @@ pub fn run_inprocess_qwen_chat_streaming(
                 return Ok(GenerationOutcome {
                     text: String::new(),
                     timed_out: true,
+                    hit_token_limit: false,
                 });
             }
             let end = (pos + chunk_size).min(plen);
@@ -883,10 +926,13 @@ pub fn run_inprocess_qwen_chat_streaming(
             let input = Tensor::new(chunk, &loaded.device)
                 .and_then(|t| t.unsqueeze(0))
                 .map_err(|_| "Kon de invoer niet verwerken.".to_string())?;
-            loaded
-                .model
-                .forward(&input, pos, false)
-                .map_err(|_| "De schrijfhulp liep tegen een fout aan tijdens het lezen.".to_string())?;
+            loaded.model.forward(&input, pos, false).map_err(|e| {
+                if is_cancelled() || e.to_string().contains(CANCELLED_ERR) {
+                    CANCELLED_ERR.to_string()
+                } else {
+                    "De schrijfhulp liep tegen een fout aan tijdens het lezen.".to_string()
+                }
+            })?;
             pos = end;
             on_progress(0.12 * (pos as f32 / plen.max(1) as f32));
         }
@@ -908,6 +954,7 @@ pub fn run_inprocess_qwen_chat_streaming(
             return Ok(GenerationOutcome {
                 text: String::new(),
                 timed_out: true,
+                hit_token_limit: false,
             });
         }
         let end = (s_pos + chunk_size).min(slen);
@@ -916,10 +963,13 @@ pub fn run_inprocess_qwen_chat_streaming(
         let input = Tensor::new(chunk, &loaded.device)
             .and_then(|t| t.unsqueeze(0))
             .map_err(|_| "Kon de invoer niet verwerken.".to_string())?;
-        let out = loaded
-            .model
-            .forward(&input, pos, is_last)
-            .map_err(|_| "De schrijfhulp liep tegen een fout aan tijdens het lezen.".to_string())?;
+        let out = loaded.model.forward(&input, pos, is_last).map_err(|e| {
+            if is_cancelled() || e.to_string().contains(CANCELLED_ERR) {
+                CANCELLED_ERR.to_string()
+            } else {
+                "De schrijfhulp liep tegen een fout aan tijdens het lezen.".to_string()
+            }
+        })?;
         if is_last {
             logits = out;
         }
@@ -929,13 +979,14 @@ pub fn run_inprocess_qwen_chat_streaming(
     }
 
     let mut logits = logits.ok_or_else(|| "Lege invoer voor de schrijfhulp.".to_string())?;
-    let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens.min(256));
+    let mut generated: Vec<u32> = Vec::with_capacity(allowed_new_tokens.min(256));
     // Gentle anti-loop penalty only (too high >1.08 suppresses valid repeated Dutch nouns like 'factuur'!)
     let repeat_window = 20usize;
     let repeat_penalty = 1.03f32;
     let mut timed_out = false;
+    let mut finished_cleanly = false;
 
-    for step_idx in 0..max_new_tokens {
+    for step_idx in 0..allowed_new_tokens {
         if is_cancelled() {
             return Err(CANCELLED_ERR.to_string());
         }
@@ -950,24 +1001,29 @@ pub fn run_inprocess_qwen_chat_streaming(
             repeat_window,
             repeat_penalty,
         )?;
-        if next_token == loaded.tokenizer.im_end_id || next_token == loaded.tokenizer.eos_id {
+        if next_token == loaded.tokenizer.im_end_id
+            || next_token == loaded.tokenizer.eos_id
+            || next_token == loaded.tokenizer.endoftext_id
+        {
+            finished_cleanly = true;
             break;
         }
         generated.push(next_token);
 
         if step_idx % 3 == 2 {
-            let frac = 0.28 + 0.70 * ((step_idx + 1) as f32 / max_new_tokens.max(1) as f32);
+            let frac = 0.28 + 0.70 * ((step_idx + 1) as f32 / allowed_new_tokens.max(1) as f32);
             on_progress(frac.min(0.98));
         }
 
         if generated.len() >= 8 && generated.len() % 2 == 0 {
             let partial = format!("{assistant_prefix}{}", loaded.tokenizer.decode_tokens(&generated));
             if should_stop_early(&partial) {
+                finished_cleanly = true;
                 break;
             }
         }
 
-        if step_idx + 1 >= max_new_tokens {
+        if step_idx + 1 >= allowed_new_tokens || pos + 1 >= max_ctx {
             break;
         }
 
@@ -977,14 +1033,25 @@ pub fn run_inprocess_qwen_chat_streaming(
         logits = loaded
             .model
             .forward(&next_input, pos, true)
-            .map_err(|_| "De schrijfhulp liep tegen een fout aan tijdens het schrijven.".to_string())?
+            .map_err(|e| {
+                if is_cancelled() || e.to_string().contains(CANCELLED_ERR) {
+                    CANCELLED_ERR.to_string()
+                } else {
+                    "De schrijfhulp liep tegen een fout aan tijdens het schrijven.".to_string()
+                }
+            })?
             .ok_or_else(|| "Leeg antwoord van de schrijfhulp.".to_string())?;
         pos += 1;
     }
 
     on_progress(1.0);
     let text = format!("{assistant_prefix}{}", loaded.tokenizer.decode_tokens(&generated));
-    Ok(GenerationOutcome { text, timed_out })
+    let hit_token_limit = !timed_out && !finished_cleanly && generated.len() >= allowed_new_tokens;
+    Ok(GenerationOutcome {
+        text,
+        timed_out,
+        hit_token_limit,
+    })
 }
 
 fn sample_greedy_with_repeat_penalty(
@@ -998,28 +1065,33 @@ fn sample_greedy_with_repeat_penalty(
         .and_then(|t| t.to_dtype(DType::F32))
         .and_then(|t| t.to_vec1::<f32>())
         .map_err(|_| "Kon het resultaat van de schrijfhulp niet uitlezen.".to_string())?;
+    if flat.is_empty() {
+        return Err("Lege uitvoer van het taalmodel.".to_string());
+    }
 
     let mut scores = flat;
     let start = recent.len().saturating_sub(window);
     for &tok in &recent[start..] {
         if let Some(v) = scores.get_mut(tok as usize) {
-            if *v > 0.0 {
-                *v /= penalty;
-            } else {
-                *v *= penalty;
+            if v.is_finite() {
+                if *v > 0.0 {
+                    *v /= penalty;
+                } else {
+                    *v *= penalty;
+                }
             }
         }
     }
 
-    let mut best_id = 0u32;
+    let mut best_id: Option<u32> = None;
     let mut best_val = f32::NEG_INFINITY;
     for (i, &val) in scores.iter().enumerate() {
-        if val > best_val {
+        if val.is_finite() && val > best_val {
             best_val = val;
-            best_id = i as u32;
+            best_id = Some(i as u32);
         }
     }
-    Ok(best_id)
+    best_id.ok_or_else(|| "Ongeldige berekening in de lokale schrijfhulp (NaN).".to_string())
 }
 
 #[cfg(test)]

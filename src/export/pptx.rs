@@ -19,6 +19,20 @@ pub fn export_pptx(
     project_dir: &Path,
     output_path: &Path,
 ) -> Result<(), String> {
+    let tmp_path = crate::export::sibling_temp_path(output_path);
+    let res = export_pptx_to_file(project, project_dir, &tmp_path);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    crate::export::atomic_replace_file(&tmp_path, output_path)
+}
+
+fn export_pptx_to_file(
+    project: &Project,
+    project_dir: &Path,
+    output_path: &Path,
+) -> Result<(), String> {
     let file = File::create(output_path)
         .map_err(|e| format!("Kon PowerPoint bestand niet aanmaken: {e}"))?;
     let mut zip = ZipWriter::new(file);
@@ -87,9 +101,9 @@ pub fn export_pptx(
     let app_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
-  <Application>Guideslide</Application>
-  <Slides>{total_slides}</Slides>
   <PresentationFormat>Widescreen</PresentationFormat>
+  <Slides>{total_slides}</Slides>
+  <Application>Guideslide</Application>
 </Properties>"#
     );
     write_zip_str(&mut zip, "docProps/app.xml", &app_xml, opts)?;
@@ -287,12 +301,12 @@ pub fn export_pptx(
             }))
         };
         if step_count <= 2 || workers <= 1 {
-            return project
+            return Ok(project
                 .steps
                 .iter()
                 .enumerate()
                 .map(|(idx, step)| prepare_one(idx, step))
-                .collect();
+                .collect());
         }
         let chunk_size = step_count.div_ceil(workers);
         let handles: Vec<_> = project
@@ -312,12 +326,13 @@ pub fn export_pptx(
             .collect();
         let mut merged = Vec::with_capacity(step_count);
         for h in handles {
-            if let Ok(part) = h.join() {
-                merged.extend(part);
-            }
+            let part = h
+                .join()
+                .map_err(|_| "Render-thread onverwacht afgebroken bij PowerPoint-export".to_string())?;
+            merged.extend(part);
         }
-        merged
-    });
+        Ok::<Vec<Result<Option<PreparedPptxImg>, String>>, String>(merged)
+    })?;
 
     for (idx, (step, img_res)) in project.steps.iter().zip(prepared_imgs.into_iter()).enumerate() {
         let slide_num = idx + 2;
@@ -655,10 +670,14 @@ fn build_step_slide_xml(
             if let Some(er) = box_rect {
                 let pad_x = (pic_w as f64 * 0.005).round() as i64;
                 let pad_y = (pic_h as f64 * 0.008).round() as i64;
+                let fx_min = pic_x + 15_000;
+                let fx_max = (pic_x + pic_w - 80_000).max(fx_min);
+                let fy_min = pic_y + 15_000;
+                let fy_max = (pic_y + pic_h - 60_000).max(fy_min);
                 let fx = (pic_x + (er.x as f64 * pic_w as f64).round() as i64 - pad_x)
-                    .clamp(pic_x + 15_000, pic_x + pic_w - 80_000);
+                    .clamp(fx_min, fx_max);
                 let fy = (pic_y + (er.y as f64 * pic_h as f64).round() as i64 - pad_y)
-                    .clamp(pic_y + 15_000, pic_y + pic_h - 60_000);
+                    .clamp(fy_min, fy_max);
                 let fw = ((er.w as f64 * pic_w as f64).round() as i64 + pad_x * 2)
                     .clamp(80_000, (pic_x + pic_w - fx - 15_000).max(80_000));
                 let fh = ((er.h as f64 * pic_h as f64).round() as i64 + pad_y * 2)
@@ -1166,7 +1185,8 @@ fn text_box_with_anchor(
 ) -> String {
     let b = if bold { "1" } else { "0" };
     let mut paras = String::new();
-    for line in text.split('\n') {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    for line in normalized.split('\n') {
         let esc = xml_escape(line);
         if esc.is_empty() {
             paras.push_str(&format!(
@@ -1363,6 +1383,7 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\n' | '\r' => out.push(' '),
             _ => out.push(ch),
         }
     }
@@ -1404,9 +1425,8 @@ fn extract_xml_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let close = format!("</{tag}>");
     let start = xml.find(&open)?;
     let after = &xml[start..];
-    // Ensure tag boundary (space or '>')
     let next_ch = after.as_bytes().get(open.len()).copied()?;
-    if next_ch != b' ' && next_ch != b'>' {
+    if !matches!(next_ch, b' ' | b'\t' | b'\n' | b'\r' | b'>') {
         return None;
     }
     let end = after.find(&close)? + close.len();
@@ -1417,14 +1437,57 @@ fn extract_xml_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(slice)
 }
 
+/// Strips `<a:extLst>...</a:extLst>` blocks and rejects any XML slice referencing
+/// namespace prefixes other than `a:` / `xml:` (preventing unbound `thm15:` / `a14:` / `mc:`
+/// prefixes from corrupting `ppt/theme/theme1.xml`).
+fn clean_spliced_theme_block(block: &str) -> Option<String> {
+    let mut cleaned = block.to_string();
+    while let Some(s) = cleaned.find("<a:extLst") {
+        if let Some(end_rel) = cleaned[s..].find("</a:extLst>") {
+            cleaned.replace_range(s..s + end_rel + "</a:extLst>".len(), "");
+        } else if let Some(gt_rel) = cleaned[s..].find("/>") {
+            cleaned.replace_range(s..s + gt_rel + 2, "");
+        } else {
+            return None;
+        }
+    }
+    // Verify every prefixed element tag uses only `a:` (which is declared on our `<a:theme>`)
+    let bytes = cleaned.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len()
+                && !matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')
+            {
+                j += 1;
+            }
+            let tag_name = &cleaned[name_start..j];
+            if let Some((prefix, _)) = tag_name.split_once(':') {
+                if prefix != "a" {
+                    return None;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    Some(cleaned)
+}
+
 fn sanitize_template_theme_into_base(base: &str, template_xml: &str) -> String {
     let mut out = base.to_string();
     for tag in ["a:clrScheme", "a:fontScheme"] {
         if let (Some(src_block), Some(dst_block)) = (
-            extract_xml_element(template_xml, tag),
+            extract_xml_element(template_xml, tag).and_then(clean_spliced_theme_block),
             extract_xml_element(&out, tag).map(|s| s.to_string()),
         ) {
-            out = out.replacen(&dst_block, src_block, 1);
+            out = out.replacen(&dst_block, &src_block, 1);
         }
     }
     out

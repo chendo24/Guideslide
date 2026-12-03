@@ -10,18 +10,28 @@ fn main() {
 
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-changed=assets/guideslide.ico");
+        println!("cargo:rerun-if-changed=assets/guideslide.manifest");
 
-        // 1. Embed Windows executable icon & metadata
+        // 1. Embed Windows executable icon, PE version metadata & application manifest
+        //    (asInvoker, Windows 10/11 supportedOS, PerMonitorV2 DPI, longPathAware, Common Controls v6)
         let ico_path = PathBuf::from("assets/guideslide.ico");
-        if ico_path.exists() {
+        let manifest_path = PathBuf::from("assets/guideslide.manifest");
+        if ico_path.exists() || manifest_path.exists() {
             let mut res = winresource::WindowsResource::new();
-            res.set_icon("assets/guideslide.ico");
+            if ico_path.exists() {
+                res.set_icon("assets/guideslide.ico");
+            }
+            if manifest_path.exists() {
+                res.set_manifest_file("assets/guideslide.manifest");
+            }
             res.set("ProductName", "GuideSlide");
-            res.set("FileDescription", "GuideSlide — Lokale Windows Handleiding Studio");
+            res.set("CompanyName", "Chendo");
+            res.set("FileDescription", "GuideSlide - Lokale Windows Handleiding Studio");
             res.set("OriginalFilename", "Guideslide.exe");
-            res.set("LegalCopyright", "GuideSlide");
+            res.set("InternalName", "Guideslide");
+            res.set("LegalCopyright", "Copyright (c) 2026 Chendo - MIT License");
             if let Err(e) = res.compile() {
-                println!("cargo:warning=Kon Windows-icoon resource niet inbouwen: {e}");
+                println!("cargo:warning=Kon Windows resource/manifest niet inbouwen: {e}");
             }
         }
 

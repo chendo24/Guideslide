@@ -275,21 +275,31 @@ pub fn render_step_image(
             imageops::crop_imm(source, crop.x, crop.y, crop.w, crop.h).to_image()
         }
     } else {
-        // Apply privacy blur on cropped output by mapping each blur rect into crop space
+        // Apply privacy blur on cropped output by mapping each blur rect directly to integer
+        // crop pixels (never discard thin/edge redactions via CropBox::map_rect's 0.004 UI threshold!)
         let mut img = if is_full {
             source.clone()
         } else {
             imageops::crop_imm(source, crop.x, crop.y, crop.w, crop.h).to_image()
         };
-        let (ow, oh) = (img.width() as f32, img.height() as f32);
+        let (ow, oh) = (img.width() as i32, img.height() as i32);
+        let (fw, fh) = (orig_w as f32, orig_h as f32);
         for br in &step.blur_rects {
-            if let Some(mb) = crop.map_rect(*br, orig_w, orig_h) {
+            let sx0 = (br.x * fw).floor() as i32;
+            let sy0 = (br.y * fh).floor() as i32;
+            let sx1 = ((br.x + br.w) * fw).ceil() as i32;
+            let sy1 = ((br.y + br.h) * fh).ceil() as i32;
+            let lx0 = (sx0 - crop.x as i32).clamp(0, ow);
+            let ly0 = (sy0 - crop.y as i32).clamp(0, oh);
+            let lx1 = (sx1 - crop.x as i32).clamp(0, ow);
+            let ly1 = (sy1 - crop.y as i32).clamp(0, oh);
+            if lx1 > lx0 && ly1 > ly0 {
                 apply_privacy_blur(
                     &mut img,
-                    (mb.x * ow).round() as u32,
-                    (mb.y * oh).round() as u32,
-                    (mb.w * ow).round() as u32,
-                    (mb.h * oh).round() as u32,
+                    lx0 as u32,
+                    ly0 as u32,
+                    (lx1 - lx0) as u32,
+                    (ly1 - ly0) as u32,
                 );
             }
         }
@@ -896,12 +906,27 @@ pub fn wrap_text_lines(fonts: &FontSet, bold: bool, size: f32, text: &str, max_w
             } else {
                 format!("{current} {word}")
             };
-            if measure_text_width(fonts, bold, size, &candidate) <= max_width || current.is_empty()
-            {
+            if measure_text_width(fonts, bold, size, &candidate) <= max_width {
                 current = candidate;
             } else {
-                lines.push(current);
-                current = word.to_string();
+                if !current.is_empty() {
+                    lines.push(current);
+                    current = String::new();
+                }
+                if measure_text_width(fonts, bold, size, word) <= max_width {
+                    current = word.to_string();
+                } else {
+                    // Split overly long unbroken tokens (URLs, file paths) char-by-char so they never bleed off-frame
+                    for ch in word.chars() {
+                        let next = format!("{current}{ch}");
+                        if !current.is_empty() && measure_text_width(fonts, bold, size, &next) > max_width {
+                            lines.push(current);
+                            current = ch.to_string();
+                        } else {
+                            current = next;
+                        }
+                    }
+                }
             }
         }
         if !current.is_empty() {

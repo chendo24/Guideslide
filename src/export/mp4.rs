@@ -65,46 +65,21 @@ pub fn render_mp4_frames(
         .collect();
     let total_frames = intro_frames + step_frame_counts.iter().sum::<usize>() + outro_frames;
 
-    // Parallel screenshot decoding + destructive privacy blur across CPU cores
-    let step_sources: Vec<Option<RgbaImage>> = std::thread::scope(|scope| {
-        let count = project.steps.len();
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 8)
-            .min(count.max(1));
-        let decode_step = |step: &Step| -> Option<RgbaImage> {
-            let path = Project::resolve_screenshot_path(project_dir, step)?;
-            let mut rgba = image::open(path).ok()?.to_rgba8();
-            let (ow, oh) = (rgba.width(), rgba.height());
-            for br in &step.blur_rects {
-                apply_privacy_blur(
-                    &mut rgba,
-                    (br.x * ow as f32).round() as u32,
-                    (br.y * oh as f32).round() as u32,
-                    (br.w * ow as f32).round() as u32,
-                    (br.h * oh as f32).round() as u32,
-                );
-            }
-            Some(rgba)
-        };
-        if count <= 2 || workers <= 1 {
-            return project.steps.iter().map(decode_step).collect();
+    let decode_step = |step: &Step| -> Option<RgbaImage> {
+        let path = Project::resolve_screenshot_path(project_dir, step)?;
+        let mut rgba = image::open(path).ok()?.to_rgba8();
+        let (ow, oh) = (rgba.width(), rgba.height());
+        for br in &step.blur_rects {
+            apply_privacy_blur(
+                &mut rgba,
+                (br.x * ow as f32).floor().max(0.0) as u32,
+                (br.y * oh as f32).floor().max(0.0) as u32,
+                (br.w * ow as f32).ceil().max(1.0) as u32,
+                (br.h * oh as f32).ceil().max(1.0) as u32,
+            );
         }
-        let chunk_size = count.div_ceil(workers);
-        let handles: Vec<_> = project
-            .steps
-            .chunks(chunk_size)
-            .map(|slice| scope.spawn(move || slice.iter().map(decode_step).collect::<Vec<_>>()))
-            .collect();
-        let mut merged = Vec::with_capacity(count);
-        for h in handles {
-            if let Ok(part) = h.join() {
-                merged.extend(part);
-            }
-        }
-        merged
-    });
+        Some(rgba)
+    };
 
     let sc = video_h as f32 / 720.0;
     let caption_h = (132.0 * sc).round() as u32;
@@ -155,7 +130,9 @@ pub fn render_mp4_frames(
             sc,
         );
 
-        let src_ref = step_sources[s_idx].as_ref();
+        // Decode on-demand per step and drop immediately after this step finishes (zero multi-GB 4K RAM spike!)
+        let decoded_src = decode_step(step);
+        let src_ref = decoded_src.as_ref();
         // Check if this step actually animates zoom; if full-frame, reuse settled_bg from frame 0!
         let has_zoom_anim = src_ref.is_some_and(|src| {
             let tc = compute_crop_box(step, src.width().max(1), src.height().max(1));
@@ -307,13 +284,29 @@ fn export_mp4_windows(
         format!("H.264 encoder starten ({video_w}x{video_h} @ {fps}fps)..."),
     );
 
-    unsafe {
+    // Use a unique sibling `.tmp.mp4` file so Media Foundation recognizes the `.mp4` container
+    // AND existing output files are never corrupted on error/cancel!
+    let mut tmp_os = std::ffi::OsString::from(output_path.as_os_str());
+    tmp_os.push(format!(".{}.tmp.mp4", uuid::Uuid::new_v4().simple()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+
+    struct MfGuard;
+    impl Drop for MfGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+    }
+
+    let encode_result = unsafe {
         let _com_guard = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
             .map_err(|e| format!("MFStartup mislukt: {e}"))?;
+        let _mf_guard = MfGuard;
 
-        let result = (|| -> Result<(), String> {
-            let out_hstr = HSTRING::from(output_path.as_os_str());
+        (|| -> Result<(), String> {
+            let out_hstr = HSTRING::from(tmp_path.as_os_str());
             let writer = MFCreateSinkWriterFromURL(&out_hstr, None, None)
                 .map_err(|e| format!("Kan MP4 SinkWriter niet aanmaken: {e}"))?;
 
@@ -429,11 +422,14 @@ fn export_mp4_windows(
                 .map_err(|e| format!("MP4 Finalize mislukt: {e}"))?;
             on_progress(1.0, format!("MP4 ({video_w}x{video_h} @ {fps}fps) voltooid!"));
             Ok(())
-        })();
+        })()
+    };
 
-        let _ = MFShutdown();
-        result
+    if let Err(e) = encode_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
+    crate::export::atomic_replace_file(&tmp_path, output_path)
 }
 
 #[cfg(windows)]

@@ -203,11 +203,15 @@ pub fn focused_caret_rect(monitor: MonitorRect) -> Option<crate::model::NormRect
             return None;
         }
 
-        // Build a clean input-field highlight around the caret position
-        let box_h = (ch + 16).clamp(32, 84);
-        let box_w = ((monitor.width as f32 * 0.22).round() as i32).clamp(220, 420);
-        let box_x = (tl.x - box_w / 3).clamp(monitor.left, monitor.left + monitor.width - box_w);
-        let box_y = (tl.y - (box_h - ch) / 2).clamp(monitor.top, monitor.top + monitor.height - box_h);
+        // Build a clean input-field highlight around the caret position (guard small monitors against min > max panic)
+        let box_h = (ch + 16).clamp(1, monitor.height.max(1)).clamp(32.min(monitor.height.max(1)), 84.min(monitor.height.max(1)));
+        let box_w = ((monitor.width as f32 * 0.22).round() as i32)
+            .clamp(1, monitor.width.max(1))
+            .clamp(220.min(monitor.width.max(1)), 420.min(monitor.width.max(1)));
+        let max_x = (monitor.left + monitor.width - box_w).max(monitor.left);
+        let max_y = (monitor.top + monitor.height - box_h).max(monitor.top);
+        let box_x = (tl.x - box_w / 3).clamp(monitor.left, max_x);
+        let box_y = (tl.y - (box_h - ch) / 2).clamp(monitor.top, max_y);
 
         crate::model::NormRect::from_pixels(
             box_x - monitor.left,
@@ -280,6 +284,9 @@ pub fn capture_rect(monitor: MonitorRect) -> Result<CapturedScreen, String> {
             ..Default::default()
         };
 
+        // Win32 GetDIBits contract: hbm MUST NOT be selected into any DC during GetDIBits!
+        SelectObject(hdc_mem, old_obj);
+
         let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
         let lines = if blt_ok.is_ok() {
             GetDIBits(
@@ -295,7 +302,6 @@ pub fn capture_rect(monitor: MonitorRect) -> Result<CapturedScreen, String> {
             0
         };
 
-        SelectObject(hdc_mem, old_obj);
         let _ = DeleteObject(hbm);
         let _ = DeleteDC(hdc_mem);
         ReleaseDC(HWND::default(), hdc_screen);

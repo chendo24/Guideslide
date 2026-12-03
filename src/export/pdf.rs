@@ -2,7 +2,6 @@ use crate::model::Project;
 use crate::render::{render_step_image, FontSet};
 use image::codecs::jpeg::JpegEncoder;
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref};
-use std::fs;
 use std::path::Path;
 
 const PAGE_W: f32 = 595.28; // A4 portrait width (pt)
@@ -41,12 +40,12 @@ pub fn export_pdf(
             .clamp(1, 8)
             .min(step_count.max(1));
         if step_count <= 2 || workers <= 1 {
-            return project
+            return Ok(project
                 .steps
                 .iter()
                 .enumerate()
                 .map(|(idx, step)| prepare_pdf_step(idx, step, project_dir, &project.branding, fonts, jq))
-                .collect();
+                .collect());
         }
         let chunk_size = step_count.div_ceil(workers);
         let handles: Vec<_> = project
@@ -69,12 +68,13 @@ pub fn export_pdf(
             .collect();
         let mut merged = Vec::with_capacity(step_count);
         for h in handles {
-            if let Ok(part) = h.join() {
-                merged.extend(part);
-            }
+            let part = h
+                .join()
+                .map_err(|_| "Render-thread onverwacht afgebroken bij PDF-export".to_string())?;
+            merged.extend(part);
         }
-        merged
-    });
+        Ok::<Vec<Result<PreparedStepPdf, String>>, String>(merged)
+    })?;
 
     let mut prepared = Vec::with_capacity(results.len());
     for r in results {
@@ -494,7 +494,7 @@ pub fn export_pdf(
         pdf.stream(content_id, &c.finish());
     }
 
-    fs::write(output_path, pdf.finish())
+    crate::export::atomic_write_bytes(output_path, &pdf.finish())
         .map_err(|e| format!("Kon PDF niet opslaan: {e}"))?;
     Ok(())
 }
@@ -531,11 +531,25 @@ fn wrap_pdf_lines(text: &str, font_size: f32, max_width_pt: f32, bold: bool) -> 
             } else {
                 format!("{cur} {word}")
             };
-            if cand.chars().count() <= max_chars || cur.is_empty() {
+            if cand.chars().count() <= max_chars {
                 cur = cand;
             } else {
-                lines.push(cur);
-                cur = word.to_string();
+                if !cur.is_empty() {
+                    lines.push(cur);
+                    cur = String::new();
+                }
+                if word.chars().count() <= max_chars {
+                    cur = word.to_string();
+                } else {
+                    // Split overly long URLs/paths across lines so they never bleed off the A4 page
+                    for ch in word.chars() {
+                        if cur.chars().count() >= max_chars {
+                            lines.push(cur);
+                            cur = String::new();
+                        }
+                        cur.push(ch);
+                    }
+                }
             }
         }
         if !cur.is_empty() {
@@ -581,7 +595,18 @@ fn to_winansi(s: &str) -> Vec<u8> {
         };
         match ch {
             '\u{20AC}' => out.push(0x80), // €
+            '\u{201A}' => out.push(0x82), // ‚
+            '\u{0192}' => out.push(0x83), // ƒ
+            '\u{201E}' => out.push(0x84), // „
             '\u{2026}' => out.push(0x85), // …
+            '\u{2020}' => out.push(0x86), // †
+            '\u{2021}' => out.push(0x87), // ‡
+            '\u{02C6}' => out.push(0x88), // ˆ
+            '\u{2030}' => out.push(0x89), // ‰
+            '\u{0160}' => out.push(0x8A), // Š
+            '\u{2039}' => out.push(0x8B), // ‹
+            '\u{0152}' => out.push(0x8C), // Œ
+            '\u{017D}' => out.push(0x8E), // Ž
             '\u{2018}' => out.push(0x91), // ‘
             '\u{2019}' => out.push(0x92), // ’
             '\u{201C}' => out.push(0x93), // “
@@ -589,6 +614,24 @@ fn to_winansi(s: &str) -> Vec<u8> {
             '\u{2022}' => out.push(0x95), // •
             '\u{2013}' => out.push(0x96), // –
             '\u{2014}' => out.push(0x97), // —
+            '\u{02DC}' => out.push(0x98), // ˜
+            '\u{2122}' => out.push(0x99), // ™
+            '\u{0161}' => out.push(0x9A), // š
+            '\u{203A}' => out.push(0x9B), // ›
+            '\u{0153}' => out.push(0x9C), // œ
+            '\u{017E}' => out.push(0x9E), // ž
+            '\u{0178}' => out.push(0x9F), // Ÿ
+            // Common European Latin fallbacks outside CP1252 (Polish, Turkish, Czech, etc.)
+            'ą' => out.push(b'a'), 'Ą' => out.push(b'A'),
+            'ć' => out.push(b'c'), 'Ć' => out.push(b'C'),
+            'ę' => out.push(b'e'), 'Ę' => out.push(b'E'),
+            'ł' => out.push(b'l'), 'Ł' => out.push(b'L'),
+            'ń' => out.push(b'n'), 'Ń' => out.push(b'N'),
+            'ś' => out.push(b's'), 'Ś' => out.push(b'S'),
+            'ź' | 'ż' => out.push(b'z'), 'Ź' | 'Ż' => out.push(b'Z'),
+            'ğ' => out.push(b'g'), 'Ğ' => out.push(b'G'),
+            'ı' => out.push(b'i'), 'İ' => out.push(b'I'),
+            'ş' => out.push(b's'), 'Ş' => out.push(b'S'),
             '→' | '➜' | '➔' | '⟶' => out.extend_from_slice(b"->"),
             '←' | '⟵' => out.extend_from_slice(b"<-"),
             '✓' | '✔' => out.push(b'v'),

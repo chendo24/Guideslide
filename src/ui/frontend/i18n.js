@@ -132,6 +132,38 @@
       drop_title: 'Laat los om te openen in GuideSlide',
       drop_sub: 'Ondersteunt .guideslide-handleidingen, .gsconfig-instellingen en afbeeldingen (.png / .jpg)',
       settings_saved_title: 'Instellingen opgeslagen', settings_saved_msg: 'Je voorkeuren zijn direct toegepast.',
+      template_name_ph: 'Bijv. Standaard, Intern of Klant A',
+      header_sender_ph: 'Optioneel: jouw naam, team of project',
+      choose_word_tpl: 'Kies .dotx/.docx…', choose_pptx_tpl: 'Kies .potx/.pptx…',
+      capture_typing_opt: 'Typen tijdens opname ook als dia herkennen (zet uit voor alleen klik-opnames)',
+      recording_consent_opt: 'Toestemming gegeven voor scherm- en klikopname (zet uit om opnieuw te vragen)',
+      whats_new: 'Wat is er nieuw in deze versie?', update_now: 'Nu bijwerken & herstarten',
+      updates_msix_badge: 'Automatisch via Microsoft Store ✓',
+      updates_msix_desc: 'GuideSlide is geïnstalleerd via de Microsoft Store. Nieuwe versies worden automatisch en veilig door Microsoft bijgewerkt.',
+      updates_checking: 'Controleren…', updates_checking_desc: 'Verbinding maken met het officiële GuideSlide-updatekanaal…',
+      updates_offline: 'Geen verbinding', updates_uptodate: 'Up-to-date ✓', updates_ready: 'Gereed',
+      updates_ready_desc: 'Klik op Controleren op updates om direct te kijken of er een nieuwere versie beschikbaar is.',
+      consent_title: 'Klaarzetten voor opnemen',
+      consent_sub: 'Geef eerst toestemming — alles blijft 100% lokaal op je eigen pc.',
+      consent_screen_title: 'Scherm- en klikopname', consent_req: '(vereist)',
+      consent_screen_desc: 'Maakt alleen tijdens een actieve opname een afbeelding van je scherm en herkent op welke knop je klikt.',
+      consent_typing_title: 'Typen & sneltoetsen herkennen', consent_opt: '(optioneel)',
+      consent_typing_desc: 'Legt getypte tekst tijdens de opname vast. Wachtwoordvelden worden altijd overgeslagen. Zet uit om alleen muisklikken op te nemen.',
+      consent_privacy_note: 'Zodra je op Stop klikt stopt de opname volledig. Buiten een opname kijkt of luistert GuideSlide nooit mee. Je kunt dit altijd weer uitzetten bij Instellingen.',
+      consent_allow_btn: 'Toestemming geven & starten',
+      open_file: 'Open bestand', open_folder: 'Open map', saved_suffix: 'opgeslagen',
+      outline_blurred_suffix: 'vervaagd', outline_check_label: 'Controleer',
+      confirm_del_guide_title: 'Handleiding verwijderen?',
+      confirm_del_guide_ok: 'Definitief verwijderen',
+      confirm_del_tpl_title: 'Sjabloon verwijderen?',
+      admin_badge: 'Beheerder',
+      admin_details_summary: "Windows-beheerprogramma's opnemen (optioneel)",
+      admin_details_desc: "Voor normale programma's (browser, Office, mail) heb je geen beheerdersrechten nodig. Alleen bij Windows-beheervensters (zoals Taakbeheer of installatiewizards) blokkeert Windows automatische klikopname uit veiligheid.",
+      admin_active_badge: 'Actief als administrator ✓',
+      relaunch_admin_btn: 'Opnieuw starten als administrator…',
+      admin_msix_hint: "Gebruik tijdens het opnemen de cameraknop voor een losse foto, of klik in het Startmenu met rechts op GuideSlide → 'Als administrator uitvoeren'.",
+      admin_elevated_dnd_hint: "In beheerdersmodus blokkeert Windows het slepen van bestanden vanuit Verkenner. Gebruik in plaats daarvan 'Handleiding importeren…' of 'Andere foto'.",
+      rec_elevated_pill: 'Beheervenster actief — klik op de camera voor een dia',
     },
 
     en: {
@@ -237,6 +269,38 @@
       drop_title: 'Drop to open in GuideSlide',
       drop_sub: 'Supports .guideslide manuals, .gsconfig settings bundles, and images (.png / .jpg)',
       settings_saved_title: 'Settings saved', settings_saved_msg: 'Your preferences have been applied.',
+      template_name_ph: 'E.g. Default, Internal, or Client A',
+      header_sender_ph: 'Optional: your name, team, or project',
+      choose_word_tpl: 'Choose .dotx/.docx…', choose_pptx_tpl: 'Choose .potx/.pptx…',
+      capture_typing_opt: 'Also recognize typing during recording (turn off for click-only recordings)',
+      recording_consent_opt: 'Permission granted for screen & click recording (turn off to ask again)',
+      whats_new: "What's new in this version?", update_now: 'Update & restart now',
+      updates_msix_badge: 'Managed by Microsoft Store ✓',
+      updates_msix_desc: 'GuideSlide is installed from the Microsoft Store. New versions are delivered automatically and securely by Microsoft.',
+      updates_checking: 'Checking…', updates_checking_desc: 'Connecting to the official GuideSlide update channel…',
+      updates_offline: 'No connection', updates_uptodate: 'Up to date ✓', updates_ready: 'Ready',
+      updates_ready_desc: 'Click Check for updates to see whether a newer version is available.',
+      consent_title: 'Ready to record',
+      consent_sub: 'Grant permission first — everything stays 100% local on your PC.',
+      consent_screen_title: 'Screen & click capture', consent_req: '(required)',
+      consent_screen_desc: 'Captures screenshots only while recording is active and detects which button you click.',
+      consent_typing_title: 'Recognize typing & shortcuts', consent_opt: '(optional)',
+      consent_typing_desc: 'Records typed text during recording. Password fields are always skipped. Turn off to record mouse clicks only.',
+      consent_privacy_note: 'As soon as you click Stop, recording ends completely. GuideSlide never watches or listens outside an active recording. You can change this anytime in Settings.',
+      consent_allow_btn: 'Grant permission & start',
+      open_file: 'Open file', open_folder: 'Open folder', saved_suffix: 'saved',
+      outline_blurred_suffix: 'blurred', outline_check_label: 'Check',
+      confirm_del_guide_title: 'Delete guide?',
+      confirm_del_guide_ok: 'Delete permanently',
+      confirm_del_tpl_title: 'Delete template?',
+      admin_badge: 'Admin',
+      admin_details_summary: 'Recording Windows admin apps (optional)',
+      admin_details_desc: 'Normal apps (browser, Office, email) never need administrator rights. Only elevated Windows tools (such as Task Manager or setup wizards) are isolated by Windows security.',
+      admin_active_badge: 'Running as administrator ✓',
+      relaunch_admin_btn: 'Restart as administrator…',
+      admin_msix_hint: "Use the camera button on the recording bar for a manual slide, or right-click GuideSlide in Start → 'Run as administrator'.",
+      admin_elevated_dnd_hint: "While elevated, Windows blocks drag-and-drop from File Explorer. Use 'Import guide…' or 'Replace image' instead.",
+      rec_elevated_pill: 'Admin window active — click the camera button for a slide',
     },
 
     de: {
@@ -598,14 +662,20 @@
 
   function populateLanguageSelect(selectEl, detectedSysLang) {
     if (!selectEl) return;
-    const prev = selectEl.value || 'auto';
-    selectEl.innerHTML = '<button><selectedcontent></selectedcontent></button>';
     const sysMeta = LANG_META.find((m) => m.code === resolveLang(detectedSysLang || activeLang));
-    const autoOpt = document.createElement('option');
-    autoOpt.value = 'auto';
-    autoOpt.textContent = sysMeta
+    const autoText = sysMeta
       ? `${t('language_auto')} (${sysMeta.native})`
       : t('language_auto');
+    if (selectEl.dataset.populated === '1' && selectEl.options.length === LANG_META.length + 1) {
+      const autoOpt = selectEl.querySelector('option[value="auto"]');
+      if (autoOpt) autoOpt.textContent = autoText;
+      return;
+    }
+    const prev = selectEl.value || 'auto';
+    selectEl.innerHTML = '<button><selectedcontent></selectedcontent></button>';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = 'auto';
+    autoOpt.textContent = autoText;
     selectEl.appendChild(autoOpt);
 
     LANG_META.forEach((m) => {
@@ -614,6 +684,7 @@
       opt.textContent = m.native;
       selectEl.appendChild(opt);
     });
+    selectEl.dataset.populated = '1';
     selectEl.value = prev;
   }
 

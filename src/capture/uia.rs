@@ -346,11 +346,40 @@ fn sanitize_uia_name(raw: &str) -> String {
 
 fn looks_like_password_field(name: &str) -> bool {
     let l = name.to_lowercase();
-    l.contains("wachtwoord")
-        || l.contains("password")
-        || l.contains("pincode")
-        || l.contains("passcode")
-        || l.contains("secret")
+    const PATTERNS: &[&str] = &[
+        "wachtwoord",
+        "password",
+        "passwort",
+        "kennwort",
+        "mot de passe",
+        "contraseña",
+        "contrasena",
+        "clave",
+        "hasło",
+        "haslo",
+        "şifre",
+        "sifre",
+        "пароль",
+        "비밀번호",
+        "パスワード",
+        "密码",
+        "pincode",
+        "pin-code",
+        "pin code",
+        "passcode",
+        "secret",
+        "otp",
+        "2fa",
+        "mfa",
+        "cvv",
+        "cvc",
+        "api key",
+        "api-key",
+        "apikey",
+        "access token",
+        "bearer",
+    ];
+    PATTERNS.iter().any(|p| l.contains(p))
 }
 
 fn is_interactive_control(id: i32) -> bool {

@@ -44,12 +44,12 @@ pub fn export_docx(
             .clamp(1, 8)
             .min(step_count.max(1));
         if step_count <= 2 || workers <= 1 {
-            return project
+            return Ok(project
                 .steps
                 .iter()
                 .enumerate()
                 .map(|(idx, step)| prepare_docx_step(idx, step, project_dir, &project.branding, fonts, jq))
-                .collect();
+                .collect());
         }
         let chunk_size = step_count.div_ceil(workers);
         let handles: Vec<_> = project
@@ -72,26 +72,35 @@ pub fn export_docx(
             .collect();
         let mut merged = Vec::with_capacity(step_count);
         for h in handles {
-            if let Ok(part) = h.join() {
-                merged.extend(part);
-            }
+            let part = h
+                .join()
+                .map_err(|_| "Render-thread onverwacht afgebroken bij Word-export".to_string())?;
+            merged.extend(part);
         }
-        merged
-    });
+        Ok::<Vec<Result<PreparedDocxStep, String>>, String>(merged)
+    })?;
 
     let mut prepared = Vec::with_capacity(results.len());
     for r in results.drain(..) {
         prepared.push(r?);
     }
 
-    if let Some(ref tpl_str) = project.branding.docx_template_path {
+    let tmp_path = crate::export::sibling_temp_path(output_path);
+    let res = if let Some(ref tpl_str) = project.branding.docx_template_path {
         let tpl_path = Path::new(tpl_str);
         if tpl_path.exists() {
-            return export_into_word_template(project, &prepared, tpl_path, output_path);
+            export_into_word_template(project, &prepared, tpl_path, &tmp_path)
+        } else {
+            export_standalone_docx(project, &prepared, &tmp_path)
         }
+    } else {
+        export_standalone_docx(project, &prepared, &tmp_path)
+    };
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
-
-    export_standalone_docx(project, &prepared, output_path)
+    crate::export::atomic_replace_file(&tmp_path, output_path)
 }
 
 fn prepare_docx_step(
@@ -157,7 +166,8 @@ fn export_into_word_template(
     let mut content_types_xml = String::new();
 
     // Copy all untouched template files (headers, footers, theme, styles, media, settings, etc.)
-    // Skip any previously-injected Guideslide step images so re-importing a Guideslide .docx never duplicates filenames!
+    // Skip any previously-injected Guideslide step images & VBA/macro parts (including signatures)
+    // so re-importing or exporting from .dotm/.docm never duplicates filenames or orphans content types.
     for i in 0..tpl_zip.len() {
         let mut entry = tpl_zip.by_index(i).map_err(|e| e.to_string())?;
         let raw_name = entry.name().to_string();
@@ -165,24 +175,24 @@ fn export_into_word_template(
         if entry.is_dir() || name.ends_with('/') {
             continue;
         }
-        if name.starts_with("word/media/gs_step_")
-            || name == "word/vbaProject.bin"
-            || name == "word/vbaData.xml"
-            || name == "word/_rels/vbaProject.bin.rels"
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("word/media/gs_step_")
+            || lower.starts_with("word/vba")
+            || lower.starts_with("word/_rels/vba")
         {
             continue;
         }
-        if name == "word/document.xml" {
+        if lower == "word/document.xml" {
             entry.read_to_string(&mut doc_xml).map_err(|e| e.to_string())?;
             continue;
         }
-        if name == "word/_rels/document.xml.rels" {
+        if lower == "word/_rels/document.xml.rels" {
             entry
                 .read_to_string(&mut doc_rels_xml)
                 .map_err(|e| e.to_string())?;
             continue;
         }
-        if name == "[Content_Types].xml" {
+        if lower == "[content_types].xml" {
             entry
                 .read_to_string(&mut content_types_xml)
                 .map_err(|e| e.to_string())?;
@@ -198,6 +208,9 @@ fn export_into_word_template(
     doc_xml = doc_xml.trim_start_matches('\u{FEFF}').to_string();
     doc_rels_xml = doc_rels_xml.trim_start_matches('\u{FEFF}').to_string();
     content_types_xml = content_types_xml.trim_start_matches('\u{FEFF}').to_string();
+    if doc_xml.trim().is_empty() || content_types_xml.trim().is_empty() {
+        return Err("Het gekozen Word-sjabloon is ongeldig (word/document.xml of [Content_Types].xml ontbreekt).".to_string());
+    }
 
     // Normalize `.dotx` / `.dotm` / `.docm` main content types to standard `.docx`
     // and strip any VBA overrides so Microsoft Word never rejects macro-template packages saved as `.docx`.
@@ -292,13 +305,25 @@ fn export_into_word_template(
 }
 
 /// Removes individual XML elements (e.g. `<Relationship .../>` or `<Override .../>`)
-/// whose text contains `needle`, strictly bounded to each single tag (never eats intervening tags!).
+/// whose text contains `needle` (case-insensitive), strictly respecting tag-name boundaries
+/// so `<Relationship` never matches the `<Relationships` root container.
 fn strip_self_closing_tags_containing(xml: &str, tag_prefix: &str, needle: &str) -> String {
+    let needle_lower = needle.to_ascii_lowercase();
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     while let Some(start) = rest.find(tag_prefix) {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
+        let next_b = after.as_bytes().get(tag_prefix.len()).copied();
+        let is_tag_boundary = matches!(
+            next_b,
+            Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')
+        );
+        if !is_tag_boundary {
+            out.push_str(tag_prefix);
+            rest = &after[tag_prefix.len()..];
+            continue;
+        }
         let Some(gt) = after.find('>') else {
             out.push_str(after);
             rest = "";
@@ -307,18 +332,17 @@ fn strip_self_closing_tags_containing(xml: &str, tag_prefix: &str, needle: &str)
         let is_self_closing = gt > 0 && after.as_bytes()[gt - 1] == b'/';
         if is_self_closing {
             let tag = &after[..gt + 1];
-            if !tag.contains(needle) {
+            if !tag.to_ascii_lowercase().contains(&needle_lower) {
                 out.push_str(tag);
             }
             rest = &after[gt + 1..];
         } else {
-            // Non-self-closing tag: advance past this opening tag cleanly without eating following tags
             let tag_name = tag_prefix.trim_start_matches('<');
             let close_pat = format!("</{tag_name}>");
             if let Some(close_pos) = after[gt + 1..].find(&close_pat) {
                 let full_end = gt + 1 + close_pos + close_pat.len();
                 let elem = &after[..full_end];
-                if !elem.contains(needle) {
+                if !elem.to_ascii_lowercase().contains(&needle_lower) {
                     out.push_str(elem);
                 }
                 rest = &after[full_end..];
@@ -330,6 +354,55 @@ fn strip_self_closing_tags_containing(xml: &str, tag_prefix: &str, needle: &str)
     }
     out.push_str(rest);
     out
+}
+
+/// Extracts the final top-level balanced `<w:sectPr>...</w:sectPr>` inside `<w:body>`,
+/// ignoring nested `<w:sectPrChange><w:sectPr>...</w:sectPr></w:sectPrChange>` Track Changes nodes.
+fn extract_body_sect_pr(body_xml: &str) -> Option<String> {
+    let bytes = body_xml.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut outer_start: Option<usize> = None;
+    let mut last_outer: Option<&str> = None;
+    let open = b"<w:sectPr";
+    let close = b"</w:sectPr>";
+    while i < bytes.len() {
+        if bytes[i..].starts_with(open) {
+            let boundary = bytes.get(i + open.len()).copied();
+            if matches!(boundary, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')) {
+                if let Some(gt_rel) = body_xml[i..].find('>') {
+                    let end = i + gt_rel + 1;
+                    let self_closing = gt_rel > 0 && bytes[i + gt_rel - 1] == b'/';
+                    if self_closing {
+                        if depth == 0 {
+                            last_outer = Some(&body_xml[i..end]);
+                        }
+                    } else {
+                        if depth == 0 {
+                            outer_start = Some(i);
+                        }
+                        depth += 1;
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        } else if bytes[i..].starts_with(close) {
+            let end = i + close.len();
+            if depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(s) = outer_start.take() {
+                        last_outer = Some(&body_xml[s..end]);
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    last_outer.map(|s| strip_self_closing_tags_containing(s, "<w:sectPrChange", ""))
 }
 
 fn inject_into_document_xml(template_doc: &str, guide_body: &str) -> String {
@@ -357,33 +430,54 @@ fn inject_into_document_xml(template_doc: &str, guide_body: &str) -> String {
         }
     }
 
-    // Preserve final body-level <w:sectPr>...</w:sectPr> (carries headers, footers & page margins!)
-    let sect_pr = match (doc.rfind("<w:sectPr"), doc.rfind("</w:sectPr>")) {
-        (Some(s_start), Some(s_end)) if s_start < s_end => {
-            doc[s_start..s_end + "</w:sectPr>".len()].to_string()
-        }
-        _ => DEFAULT_SECT_PR.to_string(),
-    };
-
-    if let (Some(b_open_start), Some(b_close)) = (doc.find("<w:body"), doc.rfind("</w:body>")) {
+    if let Some(b_open_start) = doc.find("<w:body") {
         if let Some(gt_rel) = doc[b_open_start..].find('>') {
-            let body_content_start = b_open_start + gt_rel + 1;
-            if body_content_start <= b_close {
-                let mut out = String::with_capacity(doc.len() + guide_body.len());
-                out.push_str(&doc[..body_content_start]);
-                out.push('\n');
+            let tag_end = b_open_start + gt_rel + 1;
+            let is_self_closing = gt_rel > 0 && doc.as_bytes()[b_open_start + gt_rel - 1] == b'/';
+            if is_self_closing {
+                let mut out = String::with_capacity(doc.len() + guide_body.len() + 256);
+                out.push_str(&doc[..b_open_start]);
+                out.push_str("<w:body>\n");
                 out.push_str(guide_body);
                 out.push('\n');
-                out.push_str(&sect_pr);
-                out.push('\n');
-                out.push_str(&doc[b_close..]);
+                out.push_str(DEFAULT_SECT_PR);
+                out.push_str("\n</w:body>");
+                out.push_str(&doc[tag_end..]);
                 return out;
+            }
+            if let Some(b_close) = doc.rfind("</w:body>") {
+                if tag_end <= b_close {
+                    let inner_body = &doc[tag_end..b_close];
+                    let sect_pr = extract_body_sect_pr(inner_body)
+                        .unwrap_or_else(|| DEFAULT_SECT_PR.to_string());
+                    let mut out = String::with_capacity(doc.len() + guide_body.len());
+                    out.push_str(&doc[..tag_end]);
+                    out.push('\n');
+                    out.push_str(guide_body);
+                    out.push('\n');
+                    out.push_str(&sect_pr);
+                    out.push('\n');
+                    out.push_str(&doc[b_close..]);
+                    return out;
+                }
             }
         }
     }
 
-    // Fallback: wrap cleanly
-    wrap_standalone_document_xml(guide_body)
+    // Safe fallback without dangling rId2/rId3 header/footer references
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:body>
+{guide_body}
+    {DEFAULT_SECT_PR}
+  </w:body>
+</w:document>"#
+    )
 }
 
 fn export_standalone_docx(
@@ -544,7 +638,7 @@ fn build_guide_body_xml(
     if let Some((rid, lw, lh)) = logo_info {
         body.push_str(&format!(
             r#"<w:p><w:pPr><w:spacing w:after="160"/></w:pPr>{}</w:p>"#,
-            inline_image_run(rid, docpr_id, "CompanyLogo", *lw, *lh)
+            inline_image_run(rid, docpr_id, "CompanyLogo.png", *lw, *lh)
         ));
         docpr_id += 1;
     }
@@ -705,8 +799,13 @@ fn build_guide_body_xml(
 
 fn inline_image_run(rid: &str, id: u32, name: &str, cx: i64, cy: i64) -> String {
     let safe_name = xml_escape(name);
+    let file_name = if safe_name.ends_with(".png") || safe_name.ends_with(".jpg") {
+        safe_name.clone()
+    } else {
+        format!("{safe_name}.jpg")
+    };
     format!(
-        r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="{safe_name}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{id}" name="{safe_name}.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="{safe_name}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{id}" name="{file_name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
     )
 }
 
@@ -760,7 +859,7 @@ fn build_header_xml(project: &Project, font: &str, accent: &str) -> String {
     };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/main">
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:p>
     <w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="{accent}"/></w:pBdr><w:jc w:val="right"/></w:pPr>
     <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="64748B"/><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{header_text}</w:t></w:r>
@@ -779,7 +878,7 @@ fn build_footer_xml(project: &Project, font: &str) -> String {
     };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/main">
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:p>
     <w:pPr><w:jc w:val="center"/></w:pPr>
     <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="94A3B8"/><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">{prefix}</w:t></w:r>
@@ -994,5 +1093,21 @@ mod tests {
         assert_eq!(open_tag.matches("xmlns:r=").count(), 1);
         assert_eq!(open_tag.matches("xmlns:wp=").count(), 1);
         assert_eq!(open_tag.matches("xmlns:pic=").count(), 1);
+
+        // Strictly verify every WordprocessingML XML part uses the ECMA-376 /2006/main namespace!
+        for part in ["word/document.xml", "word/styles.xml", "word/header1.xml", "word/footer1.xml"] {
+            if names.contains(part) {
+                let mut xml = String::new();
+                z.by_name(part).unwrap().read_to_string(&mut xml).unwrap();
+                assert!(
+                    xml.contains("http://schemas.openxmlformats.org/wordprocessingml/2006/main"),
+                    "{part} missing official WordprocessingML 2006/main namespace"
+                );
+                assert!(
+                    !xml.contains("http://schemas.openxmlformats.org/wordprocessingml/main"),
+                    "{part} contains invalid WordprocessingML namespace without /2006/"
+                );
+            }
+        }
     }
 }

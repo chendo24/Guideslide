@@ -17,7 +17,7 @@ pub fn create_demo_project(project_dir: &Path, branding: BrandingConfig) -> Resu
     project.introduction =
         "In deze handleiding zie je stap voor stap hoe je een nieuwe verkoopfactuur aanmaakt, de klantgegevens invult en deze direct als PDF naar de klant verstuurt.".to_string();
 
-    let fonts = FontSet::load();
+    let fonts = FontSet::global();
     let w = 1280u32;
     let h = 720u32;
 

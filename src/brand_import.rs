@@ -18,9 +18,41 @@ pub struct BrandImportResult {
 pub fn brand_assets_dir() -> PathBuf {
     let dir = directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
         .map(|d| d.data_local_dir().join("brand"))
-        .unwrap_or_else(|| PathBuf::from("brand"));
+        .unwrap_or_else(|| std::env::temp_dir().join("Guideslide-Brand"));
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+/// Strictly verifies a path resolves inside GuideSlide's own `brand_assets_dir()` before reading/deleting.
+/// Handles both direct canonical paths and MSIX VFS-merged legacy `%LOCALAPPDATA%` paths cleanly.
+pub fn is_inside_brand_assets_dir(candidate: &Path) -> bool {
+    // Reject any path containing parent traversal components (`..`)
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let root_raw = brand_assets_dir();
+    if let (Ok(root), Ok(canon)) = (fs::canonicalize(&root_raw), fs::canonicalize(candidate)) {
+        if canon.starts_with(&root) {
+            return true;
+        }
+    }
+    // MSIX VFS fallback: when migrating from Inno/Portable to Microsoft Store MSIX, existing
+    // brand files in real `%LOCALAPPDATA%\Guideslide\...\brand\` remain readable through VFS
+    // while `canonicalize(brand_assets_dir())` resolves to `LocalCache\Local\...`.
+    if candidate.is_absolute() && candidate.starts_with(&root_raw) && candidate.exists() {
+        return true;
+    }
+    false
+}
+
+fn safe_remove_brand_file(path_str: &str) {
+    let p = Path::new(path_str);
+    if is_inside_brand_assets_dir(p) {
+        let _ = fs::remove_file(p);
+    }
 }
 
 pub fn brand_assets_dir_for_profile(profile_id: &str) -> PathBuf {
@@ -46,11 +78,13 @@ pub fn delete_profile_assets(profile_id: &str, branding: &BrandingConfig) {
     .into_iter()
     .flatten()
     {
-        let _ = fs::remove_file(p);
+        safe_remove_brand_file(p);
     }
     if !profile_id.is_empty() && profile_id != "default" {
         let dir = brand_assets_dir_for_profile(profile_id);
-        let _ = fs::remove_dir_all(dir);
+        if is_inside_brand_assets_dir(&dir) {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -123,7 +157,7 @@ pub fn clear_brand_target_for_profile(
     match target {
         "word" => {
             if let Some(ref tpl) = branding.docx_template_path {
-                let _ = fs::remove_file(tpl);
+                safe_remove_brand_file(tpl);
             }
             let _ = fs::remove_file(assets_dir.join("template.docx"));
             branding.docx_template_path = None;
@@ -131,7 +165,7 @@ pub fn clear_brand_target_for_profile(
         }
         "pptx" => {
             if let Some(ref tpl) = branding.pptx_template_path {
-                let _ = fs::remove_file(tpl);
+                safe_remove_brand_file(tpl);
             }
             let _ = fs::remove_file(assets_dir.join("template.potx"));
             branding.pptx_template_path = None;
@@ -139,7 +173,7 @@ pub fn clear_brand_target_for_profile(
         }
         "logo" | "general" => {
             if let Some(ref logo) = branding.logo_path {
-                let _ = fs::remove_file(logo);
+                safe_remove_brand_file(logo);
             }
             let _ = fs::remove_file(assets_dir.join("logo.png"));
             branding.logo_path = None;
@@ -147,13 +181,13 @@ pub fn clear_brand_target_for_profile(
         }
         _ => {
             if let Some(ref tpl) = branding.docx_template_path {
-                let _ = fs::remove_file(tpl);
+                safe_remove_brand_file(tpl);
             }
             if let Some(ref tpl) = branding.pptx_template_path {
-                let _ = fs::remove_file(tpl);
+                safe_remove_brand_file(tpl);
             }
             if let Some(ref logo) = branding.logo_path {
-                let _ = fs::remove_file(logo);
+                safe_remove_brand_file(logo);
             }
             let _ = fs::remove_file(assets_dir.join("template.docx"));
             let _ = fs::remove_file(assets_dir.join("template.potx"));
@@ -432,6 +466,11 @@ fn import_from_pdf(
     assets_dir: &Path,
     branding: &mut BrandingConfig,
 ) -> Result<BrandImportResult, String> {
+    const MAX_PDF_IMPORT_BYTES: u64 = 40 * 1024 * 1024;
+    let meta = fs::metadata(source_path).map_err(|e| format!("Kon PDF niet lezen: {e}"))?;
+    if meta.len() > MAX_PDF_IMPORT_BYTES {
+        return Err("Dit PDF-bestand is groter dan 40 MB en kan niet als huisstijl worden ingelezen.".to_string());
+    }
     let bytes = fs::read(source_path).map_err(|e| format!("Kon PDF niet lezen: {e}"))?;
     if !bytes.starts_with(b"%PDF") {
         return Err("Dit bestand is geen geldig PDF-document.".to_string());
@@ -439,15 +478,22 @@ fn import_from_pdf(
 
     let mut found_color = extract_pdf_brand_color(&bytes);
     let mut found_logo = false;
+    let can_replace_logo = branding.logo_path.is_none()
+        || branding
+            .logo_source_name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Logo uit "));
 
     // Scan for embedded JPEG images (SOI 0xFF 0xD8 0xFF .. EOI 0xFF 0xD9) to pick out a crisp logo
-    if let Some(logo_img) = extract_best_pdf_jpeg_logo(&bytes) {
-        let logo_dest = assets_dir.join("logo.png");
-        if logo_img.save(&logo_dest).is_ok() {
-            branding.logo_path = Some(logo_dest.to_string_lossy().to_string());
-            found_logo = true;
-            if found_color.is_none() {
-                found_color = dominant_brand_color_from_image(&logo_img);
+    if can_replace_logo {
+        if let Some(logo_img) = extract_best_pdf_jpeg_logo(&bytes) {
+            let logo_dest = assets_dir.join("logo.png");
+            if logo_img.save(&logo_dest).is_ok() {
+                branding.logo_path = Some(logo_dest.to_string_lossy().to_string());
+                found_logo = true;
+                if found_color.is_none() {
+                    found_color = dominant_brand_color_from_image(&logo_img);
+                }
             }
         }
     }
@@ -538,13 +584,46 @@ fn extract_ooxml_accent_color(xml: &str) -> Option<[u8; 3]> {
     extract_first_hex_attr(xml, "srgbClr val=\"")
 }
 
+fn unescape_xml_basic(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn percent_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn extract_ooxml_major_font(xml: &str) -> Option<String> {
     let pos = xml.find("<a:majorFont>")?;
     let slice = safe_slice_from(xml, pos, 280);
     let tp = slice.find("typeface=\"")?;
     let rest = &slice[tp + 10..];
     let end = rest.find('"')?;
-    let name = rest[..end].trim();
+    let decoded = unescape_xml_basic(rest[..end].trim());
+    let name: String = decoded
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '{' | '}' | ';'))
+        .collect();
+    let name = name.trim();
     if name.is_empty() || name.starts_with('+') {
         None
     } else {
@@ -608,24 +687,23 @@ fn extract_header_or_master_logo(archive: &mut zip::ZipArchive<File>, is_word: b
                     rest = &rest[pos + 8..];
                     if let Some(end) = rest.find('"') {
                         let target = &rest[..end];
-                        let lower = target.to_lowercase();
+                        let target_dec = percent_decode_simple(&unescape_xml_basic(target));
+                        let lower = target_dec.to_lowercase();
                         if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-                            let resolved = if is_word {
-                                let clean = target.trim_start_matches('/').trim_start_matches("../");
-                                if clean.starts_with("word/") {
-                                    clean.to_string()
-                                } else {
-                                    format!("word/{clean}")
-                                }
+                            let clean = target_dec
+                                .replace('\\', "/")
+                                .trim_start_matches('/')
+                                .trim_start_matches("./")
+                                .trim_start_matches("../")
+                                .trim_start_matches("./")
+                                .to_string();
+                            let prefix = if is_word { "word/" } else { "ppt/" };
+                            let resolved = if clean.to_ascii_lowercase().starts_with(prefix) {
+                                clean
                             } else {
-                                let clean = target.trim_start_matches('/').trim_start_matches("../");
-                                if clean.starts_with("ppt/") {
-                                    clean.to_string()
-                                } else {
-                                    format!("ppt/{clean}")
-                                }
+                                format!("{prefix}{clean}")
                             };
-                            if !media_paths.contains(&resolved) {
+                            if !media_paths.iter().any(|m| m.eq_ignore_ascii_case(&resolved)) {
                                 media_paths.push(resolved);
                             }
                         }

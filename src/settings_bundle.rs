@@ -113,6 +113,35 @@ pub fn suggested_export_filename(settings: &AppSettings) -> String {
     }
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_profile_id(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
@@ -120,7 +149,7 @@ fn sanitize_profile_id(raw: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .take(48)
         .collect();
-    if cleaned.is_empty() {
+    if cleaned.is_empty() || is_windows_reserved_name(&cleaned) {
         uuid::Uuid::new_v4().to_string()
     } else {
         cleaned
@@ -215,7 +244,7 @@ pub fn export_settings_bundle(
         }
     }
 
-    let tmp_path = dest_path.with_extension("gsconfig.tmp");
+    let tmp_path = crate::export::sibling_temp_path(dest_path);
     let write_res = (|| -> Result<SettingsBundleSummary, String> {
         let file = File::create(&tmp_path)
             .map_err(|e| format!("Kan instellingenbestand niet aanmaken: {e}"))?;
@@ -227,6 +256,7 @@ pub fn export_settings_bundle(
             has_ai_instructions: !portable.ai.custom_instructions.trim().is_empty(),
             ..Default::default()
         };
+        let mut total_written = 0u64;
 
         for (idx, prof) in portable.profiles.iter_mut().enumerate() {
             let safe_id = sanitize_profile_id(&prof.id);
@@ -240,6 +270,10 @@ pub fn export_settings_bundle(
                         .map_err(|e| format!("Kan logo niet lezen: {e}"))?;
                     if meta.len() > MAX_SINGLE_ASSET_BYTES {
                         return Err("Een gekoppeld logo is groter dan 40 MB.".to_string());
+                    }
+                    total_written = total_written.saturating_add(meta.len());
+                    if total_written > MAX_TOTAL_ARCHIVE_BYTES {
+                        return Err("Het totale instellingenbestand overschrijdt de limiet van 100 MB.".to_string());
                     }
                     let bytes = fs::read(src).map_err(|e| format!("Kan logo niet lezen: {e}"))?;
                     let ext = safe_extension(src, &["png", "jpg", "jpeg", "webp"], "png");
@@ -264,6 +298,10 @@ pub fn export_settings_bundle(
                         .map_err(|e| format!("Kan Word-sjabloon niet lezen: {e}"))?;
                     if meta.len() > MAX_SINGLE_ASSET_BYTES {
                         return Err("Een gekoppeld Word-sjabloon is groter dan 40 MB.".to_string());
+                    }
+                    total_written = total_written.saturating_add(meta.len());
+                    if total_written > MAX_TOTAL_ARCHIVE_BYTES {
+                        return Err("Het totale instellingenbestand overschrijdt de limiet van 100 MB.".to_string());
                     }
                     let bytes =
                         fs::read(src).map_err(|e| format!("Kan Word-sjabloon niet lezen: {e}"))?;
@@ -291,6 +329,10 @@ pub fn export_settings_bundle(
                         return Err(
                             "Een gekoppeld PowerPoint-thema is groter dan 40 MB.".to_string(),
                         );
+                    }
+                    total_written = total_written.saturating_add(meta.len());
+                    if total_written > MAX_TOTAL_ARCHIVE_BYTES {
+                        return Err("Het totale instellingenbestand overschrijdt de limiet van 100 MB.".to_string());
                     }
                     let bytes = fs::read(src)
                         .map_err(|e| format!("Kan PowerPoint-thema niet lezen: {e}"))?;
@@ -339,11 +381,7 @@ pub fn export_settings_bundle(
 
     match write_res {
         Ok(summary) => {
-            if dest_path.exists() {
-                let _ = fs::remove_file(dest_path);
-            }
-            fs::rename(&tmp_path, dest_path)
-                .map_err(|e| format!("Kon instellingenbestand niet opslaan op doellocatie: {e}"))?;
+            crate::export::atomic_replace_file(&tmp_path, dest_path)?;
             Ok(summary)
         }
         Err(e) => {
@@ -413,7 +451,10 @@ pub fn import_settings_bundle_into(
     // Never import another user's personal recording consent from a shared .gsconfig bundle!
     settings.recording_consent_given = false;
 
-    // 3. Sanitize & deduplicate every profile ID case-insensitively (safe on Windows NTFS & APFS!)
+    // 3. Sanitize & deduplicate every profile ID case-insensitively (safe on Windows NTFS!)
+    // Snapshot original active_profile_id so updating it once can never collide with a later profile.
+    let orig_active_id = settings.active_profile_id.clone();
+    let mut active_updated = false;
     let mut used_ids_lower: HashSet<String> = HashSet::new();
     for prof in &mut settings.profiles {
         let old_id = prof.id.clone();
@@ -422,8 +463,9 @@ pub fn import_settings_bundle_into(
             candidate = uuid::Uuid::new_v4().to_string();
         }
         used_ids_lower.insert(candidate.to_ascii_lowercase());
-        if settings.active_profile_id == old_id {
+        if !active_updated && orig_active_id == old_id {
             settings.active_profile_id = candidate.clone();
+            active_updated = true;
         }
         prof.id = candidate;
     }
@@ -528,28 +570,71 @@ pub fn import_settings_bundle_into(
         return Err(e);
     }
 
-    if let Ok(entries) = fs::read_dir(target_brand_root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p == staging_dir {
-                continue;
+    // Atomic backup-and-swap: move existing templates to .backup-<uuid> first so a locked file
+    // triggers a full rollback instead of permanently wiping the user's existing templates!
+    let backup_dir = target_brand_root.join(format!(".backup-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&backup_dir)
+        .map_err(|e| format!("Kan back-upmap niet aanmaken: {e}"))?;
+
+    let mut backed_up: Vec<std::ffi::OsString> = Vec::new();
+    let backup_res: Result<(), String> = (|| {
+        if let Ok(entries) = fs::read_dir(target_brand_root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p == staging_dir || p == backup_dir {
+                    continue;
+                }
+                let fname = entry.file_name();
+                fs::rename(&p, backup_dir.join(&fname)).map_err(|e| {
+                    format!(
+                        "Een bestaand sjabloonbestand is in gebruik (sluit Word/PowerPoint en probeer opnieuw): {e}"
+                    )
+                })?;
+                backed_up.push(fname);
             }
+        }
+        Ok(())
+    })();
+    if let Err(e) = backup_res {
+        for fname in backed_up.into_iter().rev() {
+            let _ = fs::rename(backup_dir.join(&fname), target_brand_root.join(&fname));
+        }
+        let _ = fs::remove_dir_all(&backup_dir);
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(e);
+    }
+
+    let mut promoted: Vec<std::ffi::OsString> = Vec::new();
+    let promote_res: Result<(), String> = (|| {
+        if let Ok(entries) = fs::read_dir(&staging_dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let src = entry.path();
+                let dst = target_brand_root.join(&fname);
+                fs::rename(&src, &dst)
+                    .map_err(|e| format!("Kan sjabloonbestand niet verplaatsen: {e}"))?;
+                promoted.push(fname);
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = promote_res {
+        for fname in promoted {
+            let p = target_brand_root.join(&fname);
             if p.is_dir() {
                 let _ = fs::remove_dir_all(&p);
             } else {
                 let _ = fs::remove_file(&p);
             }
         }
-    }
-
-    if let Ok(entries) = fs::read_dir(&staging_dir) {
-        for entry in entries.flatten() {
-            let src = entry.path();
-            let dst = target_brand_root.join(entry.file_name());
-            fs::rename(&src, &dst)
-                .map_err(|e| format!("Kan sjabloonbestand niet verplaatsen: {e}"))?;
+        for fname in backed_up.into_iter().rev() {
+            let _ = fs::rename(backup_dir.join(&fname), target_brand_root.join(&fname));
         }
+        let _ = fs::remove_dir_all(&backup_dir);
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(e);
     }
+    let _ = fs::remove_dir_all(&backup_dir);
     let _ = fs::remove_dir_all(&staging_dir);
 
     settings.ui_theme_v3 = true;

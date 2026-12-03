@@ -48,9 +48,9 @@ if ($verClean -notmatch '^\d+\.\d+\.\d+$') {
 
 if ([string]::IsNullOrWhiteSpace($ExePath)) {
   $candidates = @(
-    (Join-Path $rootDir "Guideslide.exe"),
     (Join-Path $rootDir "target\x86_64-pc-windows-msvc\release\guideslide.exe"),
-    (Join-Path $rootDir "target\release\guideslide.exe")
+    (Join-Path $rootDir "target\release\guideslide.exe"),
+    (Join-Path $rootDir "Guideslide.exe")
   )
   $ExePath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
@@ -132,16 +132,18 @@ function Escape-Xml([string]$s) {
 }
 
 $manifestTemplate = Get-Content (Join-Path $scriptDir "AppxManifest.xml") -Raw -Encoding UTF8
-$manifestRendered = $manifestTemplate `
-  -replace '__IDENTITY_NAME__', (Escape-Xml $IdentityName) `
-  -replace '__PUBLISHER__', (Escape-Xml $Publisher) `
-  -replace '__PUBLISHER_DISPLAY_NAME__', (Escape-Xml $PublisherDisplayName) `
-  -replace '__VERSION__', $verClean
+$manifestRendered = $manifestTemplate.
+  Replace('__IDENTITY_NAME__', (Escape-Xml $IdentityName)).
+  Replace('__PUBLISHER__', (Escape-Xml $Publisher)).
+  Replace('__PUBLISHER_DISPLAY_NAME__', (Escape-Xml $PublisherDisplayName)).
+  Replace('__VERSION__', $verClean)
 
 $manifestDest = Join-Path $stageDir "AppxManifest.xml"
 [System.IO.File]::WriteAllText($manifestDest, $manifestRendered, [System.Text.UTF8Encoding]::new($false))
 
-# 4. Generate a single unified resources.pri via MakePri.exe so scale-200/400 & altform-unplated taskbar icons resolve natively!
+if (-not $makePri) {
+  throw "Windows SDK 'makepri.exe' niet gevonden! Installeer Windows 10/11 SDK."
+}
 if ($makePri) {
   Write-Host "==> Generating unified resources.pri via MakePri.exe..."
   $priCfg = Join-Path $OutDir "priconfig.xml"
@@ -187,7 +189,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::OpenRead($msixOut)
 try {
   $entries = $zip.Entries | ForEach-Object { $_.FullName }
-  foreach ($req in @("AppxManifest.xml", "Guideslide.exe", "resources.pri", "Assets/StoreLogo.png", "Assets/Square44x44Logo.png", "Assets/Square150x150Logo.png", "Assets/Wide310x150Logo.png")) {
+  foreach ($req in @("AppxManifest.xml", "Guideslide.exe", "resources.pri", "Assets/StoreLogo.png", "Assets/SmallTile.png", "Assets/Square44x44Logo.png", "Assets/Square44x44Logo.altform-lightunplated_targetsize-48.png", "Assets/Square150x150Logo.png", "Assets/Wide310x150Logo.png")) {
     if ($entries -notcontains $req) {
       throw "MSIX verificatie mislukt — vereist bestand ontbreekt: $req"
     }

@@ -86,6 +86,7 @@ impl StepKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct UiElementInfo {
     pub name: String,
     pub control_type: String,
@@ -118,38 +119,53 @@ impl CropMode {
 pub struct Step {
     pub id: String,
     pub kind: StepKind,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub tip: String,
+    #[serde(default = "default_timestamp")]
     pub timestamp: DateTime<Local>,
 
     /// Path to screenshot file (relative to project dir if saved, or absolute)
+    #[serde(default)]
     pub screenshot_file: Option<String>,
+    #[serde(default)]
     pub image_width: u32,
+    #[serde(default)]
     pub image_height: u32,
 
     /// Normalized click coordinate (0.0..=1.0)
+    #[serde(default)]
     pub click_pos: Option<(f32, f32)>,
 
     /// Detected UI Automation metadata
+    #[serde(default)]
     pub ui_info: UiElementInfo,
 
     /// Typed text or shortcut string (internal capture/AI context)
+    #[serde(default)]
     pub typed_text: Option<String>,
     /// Optional copied or pasted text captured during Ctrl+C / Ctrl+X / Ctrl+V shortcuts
     #[serde(default)]
     pub clipboard_text: Option<String>,
+    #[serde(default)]
     pub mask_typed_text: bool,
 
     /// Visual styling & privacy
+    #[serde(default = "default_crop_mode")]
     pub crop_mode: CropMode,
     /// Zoom factor for SmartZoom (1.0 = full screen, 3.0 = close-up)
+    #[serde(default = "default_zoom_level")]
     pub zoom_level: f32,
+    #[serde(default = "default_show_click_indicator")]
     pub show_click_indicator: bool,
     /// Optional explicit toggle for the rounded input-field highlight frame (`Kader`).
     /// `None` defaults to `true` for `TypeText` steps (backwards-compatible!) and `false` otherwise.
     #[serde(default)]
     pub show_field_highlight: Option<bool>,
+    #[serde(default)]
     pub blur_rects: Vec<NormRect>,
 
     /// Duration in seconds for MP4 export (overridden cleanly by Export video tempo)
@@ -157,11 +173,28 @@ pub struct Step {
     pub duration_secs: f32,
 
     /// Whether AI/photo check flagged this step for review
+    #[serde(default)]
     pub flagged_misclick: bool,
 
     /// Human-readable Dutch explanation from automatic screenshot checking
     #[serde(default)]
     pub check_note: String,
+}
+
+fn default_timestamp() -> DateTime<Local> {
+    Local::now()
+}
+
+fn default_crop_mode() -> CropMode {
+    CropMode::SmartZoom
+}
+
+fn default_zoom_level() -> f32 {
+    1.55
+}
+
+fn default_show_click_indicator() -> bool {
+    true
 }
 
 fn default_step_duration() -> f32 {
@@ -463,35 +496,19 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BrandingConfig {
     pub accent_color: [u8; 3],
     pub company_name: String,
-    #[serde(default = "default_show_step_numbers")]
     pub show_step_numbers: bool,
-    #[serde(default = "default_font_name")]
     pub font_name: String,
-    #[serde(default)]
     pub logo_path: Option<String>,
-    #[serde(default)]
     pub logo_source_name: Option<String>,
-    #[serde(default)]
     pub docx_template_path: Option<String>,
-    #[serde(default)]
     pub docx_source_name: Option<String>,
-    #[serde(default)]
     pub pptx_template_path: Option<String>,
-    #[serde(default)]
     pub pptx_source_name: Option<String>,
-    #[serde(default)]
     pub template_source_name: Option<String>,
-}
-
-fn default_show_step_numbers() -> bool {
-    true
-}
-
-fn default_font_name() -> String {
-    "Segoe UI".to_string()
 }
 
 impl Default for BrandingConfig {
@@ -633,14 +650,6 @@ impl VideoPace {
     }
 }
 
-fn default_mp4_quality() -> Mp4Quality {
-    Mp4Quality::FullHd1080p
-}
-
-fn default_video_pace() -> VideoPace {
-    VideoPace::Normal
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StyleProfile {
     pub id: String,
@@ -649,46 +658,25 @@ pub struct StyleProfile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub branding: BrandingConfig,
-    #[serde(default)]
     pub profiles: Vec<StyleProfile>,
-    #[serde(default)]
     pub active_profile_id: String,
     pub ai: AiConfig,
     pub default_crop_mode: CropMode,
-    #[serde(default = "default_capture_shortcuts")]
     pub capture_shortcuts: bool,
     /// Explicit user permission for screen/click recording (required before installing Windows hooks).
-    #[serde(default)]
     pub recording_consent_given: bool,
     /// Optional keyboard/typing recognition during recording (when false, zero keyboard hook is registered).
-    #[serde(default = "default_capture_typing")]
     pub capture_typing: bool,
     pub dark_mode: bool,
-    #[serde(default)]
     pub ui_theme_v3: bool,
-    #[serde(default = "default_mp4_quality")]
     pub mp4_quality: Mp4Quality,
-    #[serde(default = "default_video_pace")]
     pub video_pace: VideoPace,
-    #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     /// UI & AI language preference: `"auto"` (detect Windows OS language) or one of the 20 ISO codes.
-    #[serde(default = "default_language")]
     pub language: String,
-}
-
-fn default_capture_shortcuts() -> bool {
-    true
-}
-
-fn default_capture_typing() -> bool {
-    true
-}
-
-fn default_auto_check_updates() -> bool {
-    true
 }
 
 fn default_language() -> String {
@@ -755,10 +743,20 @@ impl AppSettings {
     }
 
     pub fn load() -> Self {
-        let mut settings: Self = Self::config_path()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut settings: Self = match Self::config_path() {
+            Some(p) if p.is_file() => match fs::read_to_string(&p) {
+                Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        // Back up corrupt settings.json so user data/templates are never silently destroyed
+                        let _ = fs::copy(&p, p.with_extension("json.bak"));
+                        Self::default()
+                    }
+                },
+                Err(_) => Self::default(),
+            },
+            _ => Self::default(),
+        };
         let needed_profile_migration = settings.profiles.is_empty();
         settings.ensure_profiles_consistent();
         // One-time migration from v0.1/v0.2 dark-first default into Craft warm light-mode first
@@ -776,27 +774,36 @@ impl AppSettings {
         let Some(path) = Self::config_path() else {
             return Err("Kan configuratiemap niet bepalen.".to_string());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, json).map_err(|e| e.to_string())
+        crate::export::atomic_write_bytes(&path, json.as_bytes())
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
+    #[serde(default = "default_project_id")]
     pub id: String,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub subtitle: String,
+    #[serde(default)]
     pub introduction: String,
     /// Optional per-manual context/goal/audience to steer the local AI writing assistant.
     #[serde(default)]
     pub ai_context: String,
+    #[serde(default = "default_timestamp")]
     pub created_at: DateTime<Local>,
+    #[serde(default = "default_timestamp")]
     pub updated_at: DateTime<Local>,
+    #[serde(default)]
     pub steps: Vec<Step>,
+    #[serde(default)]
     pub branding: BrandingConfig,
+}
+
+fn default_project_id() -> String {
+    Uuid::new_v4().to_string()
 }
 
 impl Project {
@@ -816,6 +823,7 @@ impl Project {
     }
 
     /// Resolve screenshot path against a project base directory (cross-platform `/` & `\` safe).
+    /// Strictly confines resolution inside `project_dir` (blocks `..` traversal & external paths).
     pub fn resolve_screenshot_path(project_dir: &Path, step: &Step) -> Option<PathBuf> {
         let rel = step.screenshot_file.as_ref()?.trim();
         if rel.is_empty() {
@@ -823,12 +831,22 @@ impl Project {
         }
         let normalized = rel.replace('\\', "/");
         let p = PathBuf::from(&normalized);
-        if p.is_absolute() {
-            p.exists().then_some(p)
+        let candidate = if p.is_absolute() {
+            p
         } else {
-            let joined = project_dir.join(&normalized);
-            joined.exists().then_some(joined)
+            if p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+            {
+                return None;
+            }
+            project_dir.join(&normalized)
+        };
+        let canon_root = fs::canonicalize(project_dir).ok()?;
+        let canon_cand = fs::canonicalize(&candidate).ok()?;
+        if !canon_cand.starts_with(&canon_root) || !canon_cand.is_file() {
+            return None;
         }
+        Some(canon_cand)
     }
 
     pub fn save_to_dir(&mut self, dir: &Path) -> Result<PathBuf, String> {
@@ -836,7 +854,7 @@ impl Project {
         self.updated_at = Local::now();
         let path = dir.join("project.json");
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, json).map_err(|e| e.to_string())?;
+        crate::export::atomic_write_bytes(&path, json.as_bytes())?;
         Ok(path)
     }
 

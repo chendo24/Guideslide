@@ -67,7 +67,36 @@ fn safe_image_ext<'a>(path: &Path) -> &'a str {
     }
 }
 
-fn validate_screenshot_entry_path(rel: &str) -> Result<String, String> {
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn validate_screenshot_entry_path(rel: &str, fallback_idx: usize) -> Result<String, String> {
     // Normalize path separators for clean portable ZIP archive keys
     let normalized = rel.trim().replace('\\', "/");
     let trimmed = normalized.as_str();
@@ -83,7 +112,8 @@ fn validate_screenshot_entry_path(rel: &str) -> Result<String, String> {
         return Err("Het handleidingbestand heeft een ongeldige mapstructuur.".to_string());
     }
     let fname = parts[1];
-    let ext = Path::new(fname)
+    let p = Path::new(fname);
+    let ext = p
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
@@ -91,15 +121,18 @@ fn validate_screenshot_entry_path(rel: &str) -> Result<String, String> {
     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
         return Err("Het handleidingbestand bevat een niet-ondersteund afbeeldingstype.".to_string());
     }
-    let safe_fname: String = fname
+    let raw_stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let safe_stem: String = raw_stem
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .take(96)
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
         .collect();
-    if safe_fname.is_empty() || safe_fname.starts_with('.') {
-        return Err("Ongeldige bestandsnaam in handleidingpakket.".to_string());
-    }
-    Ok(safe_fname)
+    let final_stem = if safe_stem.is_empty() || is_windows_reserved_stem(&safe_stem) {
+        format!("dia_{:03}", fallback_idx + 1)
+    } else {
+        safe_stem
+    };
+    Ok(format!("{final_stem}.{ext}"))
 }
 
 fn read_zip_entry_bounded(
@@ -149,7 +182,7 @@ pub fn export_manual_bundle(
         }
     }
 
-    let tmp_path = dest_path.with_extension("guideslide.tmp");
+    let tmp_path = crate::export::sibling_temp_path(dest_path);
     let write_res = (|| -> Result<ManualBundleSummary, String> {
         let file = File::create(&tmp_path)
             .map_err(|e| format!("Kan handleidingbestand niet aanmaken: {e}"))?;
@@ -163,7 +196,8 @@ pub fn export_manual_bundle(
             steps_count: portable.steps.len(),
             screenshots_count: 0,
         };
-        let mut used_names: HashSet<String> = HashSet::new();
+        let mut used_names_lower: HashSet<String> = HashSet::new();
+        let mut total_written = 0u64;
 
         for (idx, step) in portable.steps.iter_mut().enumerate() {
             let resolved = Project::resolve_screenshot_path(project_dir, step)
@@ -173,6 +207,10 @@ pub fn export_manual_bundle(
                     .map_err(|e| format!("Kan afbeelding niet lezen: {e}"))?;
                 if meta.len() > MAX_SINGLE_SHOT_BYTES {
                     return Err("Een afbeelding in deze handleiding is groter dan 30 MB.".to_string());
+                }
+                total_written = total_written.saturating_add(meta.len());
+                if total_written > MAX_TOTAL_ARCHIVE_BYTES {
+                    return Err("De totale handleiding overschrijdt de limiet van 250 MB.".to_string());
                 }
                 let bytes = fs::read(&src)
                     .map_err(|e| format!("Kan afbeelding niet lezen: {e}"))?;
@@ -184,10 +222,12 @@ pub fn export_manual_bundle(
                     .take(8)
                     .collect();
                 let mut fname = format!("dia_{:03}_{}.{}", idx + 1, id_frag, ext);
-                if used_names.contains(&fname) {
-                    fname = format!("dia_{:03}_{}_{}.{}", idx + 1, id_frag, summary.screenshots_count, ext);
+                let mut bump = 1u32;
+                while used_names_lower.contains(&fname.to_ascii_lowercase()) {
+                    fname = format!("dia_{:03}_{}_{}.{}", idx + 1, id_frag, bump, ext);
+                    bump += 1;
                 }
-                used_names.insert(fname.clone());
+                used_names_lower.insert(fname.to_ascii_lowercase());
 
                 let arch_key = format!("screenshots/{fname}");
                 zip.start_file(&arch_key, opts_img)
@@ -229,11 +269,7 @@ pub fn export_manual_bundle(
 
     match write_res {
         Ok(summary) => {
-            if dest_path.exists() {
-                let _ = fs::remove_file(dest_path);
-            }
-            fs::rename(&tmp_path, dest_path)
-                .map_err(|e| format!("Kon handleidingbestand niet opslaan op doellocatie: {e}"))?;
+            crate::export::atomic_replace_file(&tmp_path, dest_path)?;
             Ok(summary)
         }
         Err(e) => {
@@ -302,11 +338,11 @@ pub fn import_manual_bundle_into(
         bytes: Vec<u8>,
     }
     let mut staged_shots: Vec<StagedShot> = Vec::new();
-    let mut used_fnames: HashSet<String> = HashSet::new();
+    let mut used_fnames_lower: HashSet<String> = HashSet::new();
 
     for (idx, step) in project.steps.iter_mut().enumerate() {
         if let Some(arch_key) = step.screenshot_file.clone() {
-            let mut safe_fname = validate_screenshot_entry_path(&arch_key)?;
+            let mut safe_fname = validate_screenshot_entry_path(&arch_key, idx)?;
             let normalized_key = arch_key.trim().replace('\\', "/");
             let bytes = read_zip_entry_bounded(
                 &mut archive,
@@ -322,11 +358,13 @@ pub fn import_manual_bundle_into(
                     &mut total_read,
                 )
             })?;
-            if used_fnames.contains(&safe_fname) {
-                let ext = safe_image_ext(Path::new(&safe_fname));
-                safe_fname = format!("dia_{:03}_{}.{}", idx + 1, staged_shots.len(), ext);
+            let ext = safe_image_ext(Path::new(&safe_fname));
+            let mut bump = 1u32;
+            while used_fnames_lower.contains(&safe_fname.to_ascii_lowercase()) {
+                safe_fname = format!("dia_{:03}_{}.{}", idx + 1, bump, ext);
+                bump += 1;
             }
-            used_fnames.insert(safe_fname.clone());
+            used_fnames_lower.insert(safe_fname.to_ascii_lowercase());
             step.screenshot_file = Some(format!("screenshots/{safe_fname}"));
             staged_shots.push(StagedShot {
                 rel_fname: safe_fname,

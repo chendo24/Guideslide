@@ -18,9 +18,12 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.7.0',
+  appVersion: '0.7.1',
   installModeLabel: '',
   isMsix: false,
+  isElevated: false,
+  usingFallbackLibrary: false,
+  elevatedWindowApp: null,
   latestUpdate: null,
   updateChecking: false,
   updateError: null,
@@ -90,7 +93,7 @@ function stepShotKey(step) {
 
 function stepShotUrl(step, thumb = false) {
   const k = encodeURIComponent(stepShotKey(step));
-  return `/api/shot/${step.id}?${thumb ? 'thumb=1&' : ''}k=${k}`;
+  return `/api/shot/${encodeURIComponent(step.id)}?${thumb ? 'thumb=1&' : ''}k=${k}`;
 }
 
 function preloadShot(url) {
@@ -230,9 +233,10 @@ function wireDialogs() {
     dlg.addEventListener('close', () => {
       dlg.returnValue = '';
       if (dlg.id === 'settingsDialog' && state.settingsDraft) {
-        // Revert any live accent preview if the user cancelled/dismissed without saving
+        // Revert any live accent or language preview if the user cancelled/dismissed without saving
         state.settingsDraft = null;
         applyBrandingAndTheme();
+        renderAll();
       }
       flushQueuedToastsIfNoModal();
     });
@@ -321,6 +325,7 @@ window.__gs_receive = function (msg) {
       const prevSettings = state.settings;
       const incomingProjectId = data.project?.id || null;
       const switchedProject = incomingProjectId !== state.projectId;
+      const backendForceSync = Boolean(data.force_sync_inputs);
 
       state.project = data.project;
       state.projectId = incomingProjectId;
@@ -336,23 +341,39 @@ window.__gs_receive = function (msg) {
       if (data.app_version) state.appVersion = data.app_version;
       if (data.install_mode_label) state.installModeLabel = data.install_mode_label;
       state.isMsix = Boolean(data.is_msix);
+      state.isElevated = Boolean(data.is_elevated);
+      state.usingFallbackLibrary = Boolean(data.using_fallback_library);
       if (data.latest_update !== undefined) state.latestUpdate = data.latest_update;
       if (data.effective_language) state.effectiveLanguage = data.effective_language;
       if (data.detected_system_language) state.detectedSystemLanguage = data.detected_system_language;
       state.imgRev++;
 
       if (switchedProject) {
+        cancelAllPendingSaves();
+        state.forceSyncInputs = true;
         state.editingOverview = false;
         state.selectedStepId = null;
         state.lastSelectedStepIdx = 0;
         state.outlineSignature = '';
         preloadedShots.clear();
+      } else if (backendForceSync) {
+        cancelAllPendingSaves();
+        state.forceSyncInputs = true;
+      } else {
+        // Re-apply in-flight unsaved edits so background state pushes (update check, AI install) never revert typing!
+        reapplyPendingEditsToProject();
       }
       if (!prevRecording && state.recording) {
         dismissOverlaysForRecording();
         state.lastRecordedLabel = '';
+        state.elevatedWindowApp = null;
         const recLastEl = document.getElementById('recLast');
-        if (recLastEl) recLastEl.textContent = t('rec_hint', "Klik op het scherm om dia's vast te leggen");
+        if (recLastEl) {
+          recLastEl.classList.remove('is-elevated');
+          recLastEl.textContent = t('rec_hint', "Klik op het scherm om dia's vast te leggen");
+        }
+      } else if (prevRecording && !state.recording) {
+        state.elevatedWindowApp = null;
       }
 
       // If Settings modal is currently open, preserve user's unsaved draft fields while
@@ -366,7 +387,7 @@ window.__gs_receive = function (msg) {
       applyBrandingAndTheme();
       renderAll();
       state.forceSyncInputs = false;
-      setSaveChipState(true);
+      setSaveChipState(!pendingMetaDirty && pendingStepSaves.size === 0);
       if (prevRecording && !state.recording) {
         flushQueuedToastsIfNoModal();
       }
@@ -388,6 +409,12 @@ window.__gs_receive = function (msg) {
       state.view = 'editor';
       renderViewVisibility();
       renderEditor();
+      if (state.editorMode === 'document') {
+        requestAnimationFrame(() => {
+          const target = document.getElementById(`doc-step-${data.id}`);
+          if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      }
       break;
     case 'switch_view':
       state.view = data.view || 'editor';
@@ -433,8 +460,34 @@ window.__gs_receive = function (msg) {
       break;
     case 'recorded_step':
       state.lastRecordedLabel = data.label || '';
-      document.getElementById('recLast').textContent = state.lastRecordedLabel;
+      state.elevatedWindowApp = null;
+      renderRecorderPill();
       break;
+    case 'elevated_window':
+      state.elevatedWindowApp = data?.app || null;
+      renderRecorderPill();
+      break;
+    case 'recording_elevated_notice': {
+      const count = Number(data?.count || 0);
+      const appName = data?.app || 'Windows-beheerprogramma';
+      const baseSummary = `${count} ${diaWord(count)} opgeslagen.`;
+      const actions = !state.isMsix && !state.isElevated
+        ? [
+            {
+              label: t('relaunch_admin_btn', 'Opnieuw starten als administrator…'),
+              onClick: () => {
+                flushAllPendingSaves();
+                sendIpc('relaunch_as_admin');
+              },
+            },
+          ]
+        : [];
+      const extraMsg = state.isMsix
+        ? `${baseSummary} '${appName}' draait met beheerdersrechten, waardoor Windows klikken daarop blokkeert. Gebruik de cameraknop (📷) in de opnamebalk of open GuideSlide via Start → rechtermuisknop → 'Als administrator uitvoeren'.`
+        : `${baseSummary} '${appName}' draait met beheerdersrechten, waardoor Windows automatische klikken blokkeert. Wil je ook klikken in dit venster opnemen?`;
+      showToast('info', 'Beheervenster herkend tijdens opname', extraMsg, actions, { duration: 13000 });
+      break;
+    }
     case 'progress':
       showProgress(data.progress, data.text, Boolean(data.cancellable));
       break;
@@ -442,12 +495,12 @@ window.__gs_receive = function (msg) {
       hideProgress();
       const isGuideSlideBundle = String(data.path || '').toLowerCase().endsWith('.guideslide');
       const actions = isGuideSlideBundle
-        ? [{ label: 'Open map', onClick: () => sendIpc('open_path', { path: data.folder }) }]
+        ? [{ label: t('open_folder', 'Open map'), onClick: () => sendIpc('open_path', { path: data.folder }) }]
         : [
-            { label: 'Open bestand', onClick: () => sendIpc('open_path', { path: data.path }) },
-            { label: 'Open map', onClick: () => sendIpc('open_path', { path: data.folder }) },
+            { label: t('open_file', 'Open bestand'), onClick: () => sendIpc('open_path', { path: data.path }) },
+            { label: t('open_folder', 'Open map'), onClick: () => sendIpc('open_path', { path: data.folder }) },
           ];
-      showToast('success', `${data.label} opgeslagen`, data.path, actions);
+      showToast('success', `${data.label} ${t('saved_suffix', 'opgeslagen')}`, data.path, actions);
       break;
     }
     case 'ai_install_done':
@@ -469,7 +522,7 @@ window.__gs_receive = function (msg) {
       if (data.info) state.latestUpdate = data.info;
       renderUpdateIndicators();
       syncUpdatesTab();
-      if (!state.recording && state.latestUpdate?.update_available) {
+      if (!state.isMsix && !state.recording && state.latestUpdate?.update_available) {
         const ver = state.latestUpdate.latest_version;
         showToast(
           'info',
@@ -515,7 +568,7 @@ function openRecordingConsentDialog(newGuide) {
   if (cbScreen) cbScreen.checked = false;
   if (cbTyping) cbTyping.checked = state.settings?.capture_typing !== false;
   if (btnAllow) btnAllow.disabled = true;
-  if (!dlg.open) dlg.showModal();
+  openDialogSafe(dlg);
 }
 
 function getProfilesList(s) {
@@ -680,6 +733,8 @@ function renderAll() {
   syncAiMenuState();
   syncHistoryButtons();
   renderUpdateIndicators();
+  const adminPill = document.getElementById('adminModePill');
+  if (adminPill) adminPill.hidden = !state.isElevated;
   syncRailClasses();
   renderViewVisibility();
   renderLibrary();
@@ -691,14 +746,14 @@ function renderAll() {
 }
 
 function renderUpdateIndicators() {
-  const avail = Boolean(state.latestUpdate?.update_available);
+  const avail = !state.isMsix && Boolean(state.latestUpdate?.update_available);
   const ver = state.latestUpdate?.latest_version || '';
   const railBtn = document.getElementById('btnRailUpdate');
   const railLbl = document.getElementById('railUpdateLabel');
   const toggleDot = document.getElementById('railToggleUpdateDot');
   const tabDot = document.getElementById('tabUpdateDot');
   if (railBtn) railBtn.hidden = !avail;
-  if (railLbl && avail) railLbl.textContent = `Update v${ver} beschikbaar`;
+  if (railLbl && avail) railLbl.textContent = `Update v${ver} ${t('update_avail_short', 'Update beschikbaar').split(' ').slice(-1)[0] || ''}`.trim();
   if (toggleDot) toggleDot.hidden = !avail;
   if (tabDot) tabDot.hidden = !avail;
 }
@@ -752,8 +807,23 @@ function renderRecorderPill() {
     : t('rec_label', 'Opname');
   document.getElementById('iconPause').toggleAttribute('hidden', Boolean(state.paused));
   document.getElementById('iconResume').toggleAttribute('hidden', !state.paused);
-  if (state.lastRecordedLabel) {
-    document.getElementById('recLast').textContent = state.lastRecordedLabel;
+  const recLastEl = document.getElementById('recLast');
+  const shotBtn = document.getElementById('btnRecShot');
+  const showElevatedHint = Boolean(state.elevatedWindowApp && !state.paused);
+  if (recLastEl) {
+    recLastEl.classList.toggle('is-elevated', showElevatedHint);
+    if (showElevatedHint) {
+      const msg = `${state.elevatedWindowApp}: ${t('rec_elevated_pill', 'Beheervenster actief — klik op de camera voor een dia')}`;
+      recLastEl.textContent = msg;
+      recLastEl.title = msg;
+    } else {
+      const normalText = state.lastRecordedLabel || t('rec_hint', "Klik op het scherm om dia's vast te leggen");
+      recLastEl.textContent = normalText;
+      recLastEl.title = normalText;
+    }
+  }
+  if (shotBtn) {
+    shotBtn.classList.toggle('attention', showElevatedHint);
   }
 }
 
@@ -862,9 +932,9 @@ function renderLibrary() {
     card.querySelector('[data-del]').addEventListener('click', (e) => {
       e.stopPropagation();
       openConfirm(
-        'Handleiding verwijderen?',
+        t('confirm_del_guide_title', 'Handleiding verwijderen?'),
         `Weet je zeker dat je "${item.title}" definitief uit je bibliotheek wilt verwijderen?`,
-        'Definitief verwijderen',
+        t('confirm_del_guide_ok', 'Definitief verwijderen'),
         () => sendIpc('delete_library_guide', { dir_name: item.dir_name })
       );
     });
@@ -940,11 +1010,12 @@ function renderOutlineList(steps) {
 
   if (steps.length === 0) {
     state.outlineSignature = '';
-    listEl.innerHTML = `<div class="muted-text" style="padding:18px 8px;text-align:center;font-size:12px">Nog geen dia's.<br>Start een <strong>Nieuwe opname</strong> of voeg een notitie toe.</div>`;
+    listEl.innerHTML = `<div class="muted-text" style="padding:18px 8px;text-align:center;font-size:12px">${escapeHtml(t('no_slides_yet', "Nog geen dia's."))}</div>`;
     return;
   }
 
-  const sig = steps
+  const activeLang = resolveActiveLangForUi();
+  const sig = `${activeLang}\n` + steps
     .map((s) => `${s.id}|${s.title}|${s.kind}|${s.flagged_misclick ? 1 : 0}|${s.check_note ? 1 : 0}|${stepShotKey(s)}|${s.show_click_indicator ? 1 : 0}|${s.click_pos ? `${s.click_pos[0].toFixed(2)},${s.click_pos[1].toFixed(2)}` : ''}`)
     .join('\n');
 
@@ -966,18 +1037,20 @@ function renderOutlineList(steps) {
     const item = document.createElement('div');
     item.className = 'outline-step' + (isActive ? ' active' : '');
     item.draggable = true;
+    item.tabIndex = 0;
+    item.setAttribute('role', 'button');
     item.dataset.id = step.id;
 
     const hasShot = Boolean(step.screenshot_file);
     const thumbInner = hasShot
-      ? `<img src="${stepShotUrl(step, true)}" alt="" loading="lazy">` +
+      ? `<img src="${escapeHtml(stepShotUrl(step, true))}" alt="" loading="lazy">` +
         (step.show_click_indicator && step.click_pos
           ? `<span class="outline-thumb-dot" style="left:${step.click_pos[0] * 100}%;top:${step.click_pos[1] * 100}%"></span>`
           : '')
       : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--ink-muted)"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
 
     const metaParts = [kindLabel(step.kind)];
-    if (step.blur_rects?.length) metaParts.push(`${step.blur_rects.length} vervaagd`);
+    if (step.blur_rects?.length) metaParts.push(`${step.blur_rects.length} ${t('outline_blurred_suffix', 'vervaagd')}`);
 
     item.innerHTML = `
       <div class="outline-thumb">
@@ -988,14 +1061,14 @@ function renderOutlineList(steps) {
         <div class="outline-title"></div>
         <div class="outline-meta">
           <span>${escapeHtml(metaParts.join(' · '))}</span>
-          ${step.flagged_misclick || (step.check_note && step.check_note.trim()) ? `<span class="outline-dot-warn">· Controleer</span>` : ''}
+          ${step.flagged_misclick || (step.check_note && step.check_note.trim()) ? `<span class="outline-dot-warn">· ${escapeHtml(t('outline_check_label', 'Controleer'))}</span>` : ''}
         </div>
       </div>
     `;
 
-    item.querySelector('.outline-title').textContent = step.title || `Dia ${idx + 1}`;
+    item.querySelector('.outline-title').textContent = step.title || `${t('dia_badge', 'Dia')} ${idx + 1}`;
 
-    item.addEventListener('click', () => {
+    const selectThisStep = () => {
       flushAllPendingSaves();
       state.view = 'editor';
       state.selectedStepId = step.id;
@@ -1003,11 +1076,20 @@ function renderOutlineList(steps) {
       closeRailOverlayIfNarrow();
       renderViewVisibility();
       if (state.editorMode === 'document') {
+        syncActiveStepIdToBackend();
+        syncAiMenuState();
         syncOutlineSelection();
         const target = document.getElementById(`doc-step-${step.id}`);
         if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
       } else {
         renderEditor();
+      }
+    };
+    item.addEventListener('click', selectThisStep);
+    item.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        selectThisStep();
       }
     });
 
@@ -1018,18 +1100,26 @@ function renderOutlineList(steps) {
     });
     item.addEventListener('dragend', () => {
       state.draggingStepId = null;
-      listEl.querySelectorAll('.outline-step').forEach((c) => c.classList.remove('dragging', 'drag-over'));
+      listEl
+        .querySelectorAll('.outline-step')
+        .forEach((c) => c.classList.remove('dragging', 'drag-over-before', 'drag-over-after'));
     });
     item.addEventListener('dragover', (e) => {
       e.preventDefault();
       if (state.draggingStepId && state.draggingStepId !== step.id) {
-        item.classList.add('drag-over');
+        const fromIdx = steps.findIndex((s) => s.id === state.draggingStepId);
+        const dropAfter = fromIdx >= 0 && fromIdx < idx;
+        item.classList.toggle('drag-over-after', dropAfter);
+        item.classList.toggle('drag-over-before', !dropAfter);
       }
     });
-    item.addEventListener('dragleave', () => item.classList.remove('drag-over'));
+    item.addEventListener('dragleave', (e) => {
+      if (item.contains(e.relatedTarget)) return;
+      item.classList.remove('drag-over-before', 'drag-over-after');
+    });
     item.addEventListener('drop', (e) => {
       e.preventDefault();
-      item.classList.remove('drag-over');
+      item.classList.remove('drag-over-before', 'drag-over-after');
       if (!state.draggingStepId || state.draggingStepId === step.id) return;
       const fromIdx = steps.findIndex((s) => s.id === state.draggingStepId);
       const toIdx = steps.findIndex((s) => s.id === step.id);
@@ -1150,7 +1240,7 @@ function renderFocusStage(steps) {
     setValSafe('ovSubInput', state.project.subtitle || '');
     setValSafe('ovIntroInput', state.project.introduction || '');
     document.getElementById('ovPreviewFooter').textContent =
-      `${steps.length} ${steps.length === 1 ? 'dia' : "dia's"} · Klaar voor Word, PDF, PowerPoint, Video & Web`;
+      `${steps.length} ${diaWord(steps.length)} · ${t('ready_for_exports', 'Klaar voor Word, PDF, PowerPoint, Video & Web')}`;
     document.getElementById('btnJumpFirstStep').hidden = steps.length === 0;
     refreshFallbackTextareas(ovSheet);
     return;
@@ -1420,6 +1510,7 @@ function applyStageOverlays(step, stepNum) {
       }
       if (fieldDel) {
         fieldDel.hidden = state.tool !== 'box';
+        fieldDel.classList.toggle('flip-inside', by < 0.06 || bx < 0.06);
       }
     } else {
       fieldBox.hidden = true;
@@ -1460,10 +1551,12 @@ function applyStageOverlays(step, stepNum) {
       const del = document.createElement('button');
       del.type = 'button';
       del.className = 'blur-box-del';
+      if (m.y < 0.06 || m.x + m.w > 0.94) del.classList.add('flip-inside');
       del.textContent = '×';
       del.title = 'Verwijder deze vervaging';
       del.addEventListener('click', (ev) => {
         ev.stopPropagation();
+        flushAllPendingSaves();
         const next = step.blur_rects.filter((_, idx) => idx !== bi);
         step.blur_rects = next;
         sendIpc('update_step', { id: step.id, blur_rects: next });
@@ -1479,6 +1572,25 @@ function applyStageOverlays(step, stepNum) {
    ============================================================================ */
 function renderDocumentView(steps) {
   const container = document.getElementById('documentStage');
+  const editorView = document.getElementById('editorView');
+  const prevScrollTop = editorView ? editorView.scrollTop : 0;
+
+  // Preserve active textarea focus & caret position across background state pushes (e.g. update check)!
+  let restoreFocus = null;
+  if (!state.forceSyncInputs && document.activeElement && container.contains(document.activeElement)) {
+    const el = document.activeElement;
+    if (el.tagName === 'TEXTAREA') {
+      const cardEl = el.closest('.doc-step-card');
+      restoreFocus = {
+        metaKey: el.dataset.docMeta || null,
+        stepId: cardEl ? cardEl.dataset.stepId : null,
+        fieldType: el.hasAttribute('data-doc-title') ? 'title' : el.hasAttribute('data-doc-desc') ? 'desc' : null,
+        start: el.selectionStart,
+        end: el.selectionEnd,
+      };
+    }
+  }
+
   container.innerHTML = '';
 
   const company = (state.settings?.branding?.company_name || 'HANDLEIDING').toUpperCase();
@@ -1492,12 +1604,12 @@ function renderDocumentView(steps) {
       <span class="sheet-kicker">${escapeHtml(company)}</span>
       ${hasLogo ? `<img class="cover-logo" src="/api/brand/logo?v=${state.imgRev}" alt="">` : ''}
     </div>
-    <textarea class="inline-field cover-title-field" rows="1" placeholder="Titel van je handleiding…" data-doc-meta="title"></textarea>
-    <textarea class="inline-field cover-sub-field" rows="1" placeholder="Korte ondertitel…" data-doc-meta="subtitle"></textarea>
+    <textarea class="inline-field cover-title-field" rows="1" placeholder="${escapeHtml(t('cover_title_ph', 'Titel van je handleiding…'))}" data-doc-meta="title"></textarea>
+    <textarea class="inline-field cover-sub-field" rows="1" placeholder="${escapeHtml(t('cover_sub_ph', 'Korte ondertitel…'))}" data-doc-meta="subtitle"></textarea>
     <div class="sheet-hairline"></div>
-    <textarea class="inline-field cover-intro-field" rows="2" placeholder="Schrijf een korte inleiding voor de lezer…" data-doc-meta="introduction"></textarea>
+    <textarea class="inline-field cover-intro-field" rows="2" placeholder="${escapeHtml(t('cover_intro_ph', 'Schrijf een korte inleiding voor de lezer…'))}" data-doc-meta="introduction"></textarea>
     <div class="cover-meta-foot">
-      <span>${steps.length} ${steps.length === 1 ? 'dia' : "dia's"} · Klik op een afbeelding om het klikpunt of vervaging aan te passen</span>
+      <span>${steps.length} ${escapeHtml(diaWord(steps.length))} · ${escapeHtml(t('doc_click_edit', 'Klik op een afbeelding om het klikpunt of vervaging aan te passen'))}</span>
     </div>
   `;
   const docTitleEl = cover.querySelector('[data-doc-meta="title"]');
@@ -1512,7 +1624,7 @@ function renderDocumentView(steps) {
     state.project.subtitle = docSubEl.value;
     state.project.introduction = docIntroEl.value;
     document.getElementById('headerTitleInput').value = state.project.title;
-    document.getElementById('sidebarGuideTitle').textContent = state.project.title || 'Naamloze handleiding';
+    document.getElementById('sidebarGuideTitle').textContent = state.project.title || t('untitled_manual', 'Naamloze handleiding');
     setSaveChipState(false);
     scheduleMetaSave();
   };
@@ -1529,9 +1641,10 @@ function renderDocumentView(steps) {
     const card = document.createElement('article');
     card.className = 'doc-step-card';
     card.id = `doc-step-${step.id}`;
+    card.dataset.stepId = step.id;
 
     const appName = step.ui_info?.app_name ? `in ${escapeHtml(step.ui_info.app_name)}` : '';
-    const kindLabel = KIND_LABELS[step.kind] || step.kind;
+    const localizedKind = kindLabel(step.kind);
 
     let shotHtml = '';
     if (step.screenshot_file) {
@@ -1578,11 +1691,11 @@ function renderDocumentView(steps) {
       }
 
       shotHtml = `
-        <div class="doc-step-shot" data-edit-step="${step.id}" style="aspect-ratio:${cropAspect}" title="Klik om in Dia-modus te bewerken">
-          <img src="${stepShotUrl(step, false)}" alt="" loading="lazy" style="${imgStyle}">
+        <div class="doc-step-shot" data-edit-step="${escapeHtml(step.id)}" style="aspect-ratio:${cropAspect}" title="${escapeHtml(t('doc_hover_edit', 'Klik om afbeelding te bewerken'))}">
+          <img src="${escapeHtml(stepShotUrl(step, false))}" alt="" loading="lazy" style="${imgStyle}">
           ${fieldBoxHtml}
           ${markerHtml}
-          <span class="doc-step-shot-hover">Klik om afbeelding te bewerken</span>
+          <span class="doc-step-shot-hover">${escapeHtml(t('doc_hover_edit', 'Klik om afbeelding te bewerken'))}</span>
         </div>
       `;
     }
@@ -1597,15 +1710,15 @@ function renderDocumentView(steps) {
     card.innerHTML = `
       <div class="doc-step-head">
         <div class="doc-step-meta">
-          <span class="step-pill-num">Dia ${idx + 1}</span>
-          <span class="doc-kind-pill">${escapeHtml(kindLabel)}</span>
+          <span class="step-pill-num">${escapeHtml(t('dia_badge', 'Dia'))} ${idx + 1}</span>
+          <span class="doc-kind-pill">${escapeHtml(localizedKind)}</span>
           ${appName ? `<span class="step-app-crumb">${appName}</span>` : ''}
         </div>
-        <button type="button" class="text-link" data-focus-step="${step.id}">Bewerk dia →</button>
+        <button type="button" class="text-link" data-focus-step="${escapeHtml(step.id)}">${escapeHtml(t('doc_edit_slide', 'Bewerk dia →'))}</button>
       </div>
       <div class="sheet-prose">
-        <textarea class="inline-field step-title-field" rows="1" placeholder="Titel van deze dia…" data-doc-title></textarea>
-        <textarea class="inline-field step-desc-field" rows="1" placeholder="Uitleg toevoegen…" data-doc-desc></textarea>
+        <textarea class="inline-field step-title-field" rows="1" placeholder="${escapeHtml(t('slide_title_ph', 'Titel van deze dia…'))}" data-doc-title></textarea>
+        <textarea class="inline-field step-desc-field" rows="1" placeholder="${escapeHtml(t('slide_desc_ph', 'Voeg een korte uitleg toe voor de lezer…'))}" data-doc-desc></textarea>
       </div>
       ${shotHtml}
       ${tipHtml}
@@ -1619,6 +1732,8 @@ function renderDocumentView(steps) {
     const selectOnFocus = () => {
       if (state.selectedStepId !== step.id) {
         state.selectedStepId = step.id;
+        syncActiveStepIdToBackend();
+        syncAiMenuState();
         syncOutlineSelection();
       }
     };
@@ -1628,8 +1743,8 @@ function renderDocumentView(steps) {
     titleField.addEventListener('input', () => {
       autoResizeFallback(titleField);
       step.title = titleField.value;
-      const outlineTitle = document.querySelector(`.outline-step[data-id="${step.id}"] .outline-title`);
-      if (outlineTitle) outlineTitle.textContent = step.title || `Dia ${idx + 1}`;
+      const outlineTitle = document.querySelector(`.outline-step[data-id="${CSS.escape(step.id)}"] .outline-title`);
+      if (outlineTitle) outlineTitle.textContent = step.title || `${t('dia_badge', 'Dia')} ${idx + 1}`;
       setSaveChipState(false);
       saveStepTextDebounced(step);
     });
@@ -1660,10 +1775,10 @@ function renderDocumentView(steps) {
   const foot = document.createElement('div');
   foot.className = 'doc-footer-bar';
   foot.innerHTML = `
-    <button type="button" class="btn btn-surface" data-doc-add-note>+ Notitie-dia</button>
+    <button type="button" class="btn btn-surface" data-doc-add-note>${escapeHtml(t('doc_add_note', '+ Notitie-dia'))}</button>
     <button type="button" class="btn btn-surface" data-doc-continue-rec>
       <span class="rec-mini-dot"></span>
-      <span>Verder opnemen</span>
+      <span>${escapeHtml(t('continue_recording', 'Verder opnemen'))}</span>
     </button>
   `;
   foot.querySelector('[data-doc-add-note]').addEventListener('click', () => {
@@ -1677,6 +1792,23 @@ function renderDocumentView(steps) {
   container.appendChild(foot);
 
   refreshFallbackTextareas(container);
+
+  if (restoreFocus) {
+    let targetEl = null;
+    if (restoreFocus.metaKey) {
+      targetEl = container.querySelector(`[data-doc-meta="${CSS.escape(restoreFocus.metaKey)}"]`);
+    } else if (restoreFocus.stepId && restoreFocus.fieldType) {
+      const cardEl = container.querySelector(`.doc-step-card[data-step-id="${CSS.escape(restoreFocus.stepId)}"]`);
+      if (cardEl) {
+        targetEl = cardEl.querySelector(restoreFocus.fieldType === 'title' ? '[data-doc-title]' : '[data-doc-desc]');
+      }
+    }
+    if (targetEl) {
+      targetEl.focus({ preventScroll: true });
+      try { targetEl.setSelectionRange(restoreFocus.start, restoreFocus.end); } catch (_) {}
+    }
+    if (editorView) editorView.scrollTop = prevScrollTop;
+  }
 }
 
 function setValSafe(id, value) {
@@ -1893,9 +2025,9 @@ function syncSettingsDialogValues() {
     }
     if (clearBtn) clearBtn.hidden = !activeName;
   };
-  setSlot('setLogoFile', 'setLogoClear', logoName, 'Geen logo ingesteld');
-  setSlot('setWordFile', 'setWordClear', wordName, 'Standaard opmaak');
-  setSlot('setPptxFile', 'setPptxClear', pptxName, 'Standaard thema');
+  setSlot('setLogoFile', 'setLogoClear', logoName, t('no_logo', 'Geen logo ingesteld'));
+  setSlot('setWordFile', 'setWordClear', wordName, t('default_layout', 'Standaard opmaak'));
+  setSlot('setPptxFile', 'setPptxClear', pptxName, t('default_theme', 'Standaard thema'));
 
   const resetRow = document.getElementById('brandResetRow');
   if (resetRow) resetRow.hidden = !(logoName || wordName || pptxName);
@@ -1909,13 +2041,15 @@ function syncSettingsDialogValues() {
   document.querySelectorAll('[data-preset-badge]').forEach((el) => {
     const installed = state.aiInstalledPresets.includes(el.dataset.presetBadge);
     el.classList.toggle('installed', installed);
-    el.textContent = installed ? 'Geïnstalleerd ✓' : 'Niet gedownload';
+    el.textContent = installed ? t('installed_check', 'Geïnstalleerd ✓') : t('not_downloaded', 'Niet gedownload');
   });
 
   const installedCur = state.aiInstalledPresets.includes(curPreset);
   const badge = document.getElementById('settingsAiBadge');
   badge.classList.toggle('ready', installedCur);
-  badge.textContent = installedCur ? 'Geïnstalleerd & klaar voor gebruik' : 'Nog niet gedownload';
+  badge.textContent = installedCur
+    ? t('ai_installed_ready', 'Geïnstalleerd & klaar voor gebruik')
+    : t('ai_not_downloaded', 'Nog niet gedownload');
 
   const installBtn = document.getElementById('btnSettingsInstallAi');
   const deleteBtn = document.getElementById('btnSettingsDeleteAi');
@@ -1947,6 +2081,30 @@ function syncSettingsDialogValues() {
   }
   if (consentEl) consentEl.checked = Boolean(s.recording_consent_given);
 
+  const adminBadge = document.getElementById('adminActiveBadge');
+  const relaunchBtn = document.getElementById('btnRelaunchAdmin');
+  const adminHint = document.getElementById('adminModeHint');
+  if (adminBadge) adminBadge.hidden = !state.isElevated;
+  if (relaunchBtn) relaunchBtn.hidden = state.isElevated || state.isMsix;
+  if (adminHint) {
+    if (state.isElevated) {
+      adminHint.hidden = false;
+      adminHint.textContent = t(
+        'admin_elevated_dnd_hint',
+        "In beheerdersmodus blokkeert Windows het slepen van bestanden vanuit Verkenner. Gebruik in plaats daarvan 'Handleiding importeren…' of 'Andere foto'."
+      );
+    } else if (state.isMsix) {
+      adminHint.hidden = false;
+      adminHint.textContent = t(
+        'admin_msix_hint',
+        "Gebruik tijdens het opnemen de cameraknop voor een losse foto, of klik in het Startmenu met rechts op GuideSlide → 'Als administrator uitvoeren'."
+      );
+    } else {
+      adminHint.hidden = true;
+      adminHint.textContent = '';
+    }
+  }
+
   // Tab 4: Updates
   const autoUpd = document.getElementById('setAutoCheckUpdates');
   if (autoUpd) autoUpd.checked = s.auto_check_updates !== false;
@@ -1968,25 +2126,37 @@ function syncUpdatesTab() {
   if (modeEl) modeEl.textContent = state.installModeLabel || 'Windows-app';
 
   const autoCheckRow = document.getElementById('setAutoCheckUpdates')?.closest('.toggle-row');
+  const actionsRow = document.getElementById('updateActionsRow');
+  const releasesBtn = document.getElementById('btnOpenReleasesPage');
+  const shaNote = document.getElementById('updateShaNote');
   if (state.isMsix) {
     badgeEl.classList.add('ready');
-    badgeEl.textContent = 'Automatisch via Microsoft Store ✓';
+    badgeEl.textContent = t('updates_msix_badge', 'Automatisch via Microsoft Store ✓');
     if (textEl) {
-      textEl.textContent = 'GuideSlide is geïnstalleerd via de Microsoft Store. Nieuwe versies worden automatisch en veilig door Microsoft bijgewerkt.';
+      textEl.textContent = t(
+        'updates_msix_desc',
+        'GuideSlide is geïnstalleerd via de Microsoft Store. Nieuwe versies worden automatisch en veilig door Microsoft bijgewerkt.'
+      );
     }
     if (installBtn) installBtn.hidden = true;
     if (checkBtn) checkBtn.hidden = true;
+    if (releasesBtn) releasesBtn.hidden = true;
+    if (actionsRow) actionsRow.hidden = true;
     if (notesDet) notesDet.hidden = true;
     if (autoCheckRow) autoCheckRow.hidden = true;
+    if (shaNote) shaNote.hidden = true;
     return;
   }
   if (checkBtn) checkBtn.hidden = false;
+  if (releasesBtn) releasesBtn.hidden = false;
+  if (actionsRow) actionsRow.hidden = false;
   if (autoCheckRow) autoCheckRow.hidden = false;
+  if (shaNote) shaNote.hidden = false;
 
   if (state.updateChecking) {
     badgeEl.classList.remove('ready');
-    badgeEl.textContent = 'Controleren…';
-    if (textEl) textEl.textContent = 'Verbinding maken met het officiële GuideSlide-updatekanaal…';
+    badgeEl.textContent = t('updates_checking', 'Controleren…');
+    if (textEl) textEl.textContent = t('updates_checking_desc', 'Verbinding maken met het officiële GuideSlide-updatekanaal…');
     if (installBtn) installBtn.hidden = true;
     if (checkBtn) checkBtn.disabled = true;
     if (notesDet) notesDet.hidden = true;
@@ -1997,7 +2167,7 @@ function syncUpdatesTab() {
 
   if (state.updateError) {
     badgeEl.classList.remove('ready');
-    badgeEl.textContent = 'Geen verbinding';
+    badgeEl.textContent = t('updates_offline', 'Geen verbinding');
     if (textEl) textEl.textContent = state.updateError;
     if (installBtn) installBtn.hidden = true;
     if (notesDet) notesDet.hidden = true;
@@ -2007,7 +2177,7 @@ function syncUpdatesTab() {
   const info = state.latestUpdate;
   if (info?.update_available) {
     badgeEl.classList.add('ready');
-    badgeEl.textContent = `Update v${info.latest_version} beschikbaar`;
+    badgeEl.textContent = `Update v${info.latest_version}`;
     if (textEl) {
       textEl.textContent = info.uses_installer
         ? `Versie v${info.latest_version} staat klaar. GuideSlide downloadt de update, controleert het bestand op veiligheid en start daarna automatisch opnieuw op.`
@@ -2024,17 +2194,20 @@ function syncUpdatesTab() {
     }
   } else if (info) {
     badgeEl.classList.add('ready');
-    badgeEl.textContent = 'Up-to-date ✓';
+    badgeEl.textContent = t('updates_uptodate', 'Up-to-date ✓');
     if (textEl) {
-      textEl.textContent = `Je gebruikt de nieuwste versie van GuideSlide (v${info.current_version}).`;
+      textEl.textContent = `GuideSlide v${info.current_version}`;
     }
     if (installBtn) installBtn.hidden = true;
     if (notesDet) notesDet.hidden = true;
   } else {
     badgeEl.classList.remove('ready');
-    badgeEl.textContent = 'Gereed';
+    badgeEl.textContent = t('updates_ready', 'Gereed');
     if (textEl) {
-      textEl.textContent = 'Klik op Controleren op updates om direct te kijken of er een nieuwere versie beschikbaar is.';
+      textEl.textContent = t(
+        'updates_ready_desc',
+        'Klik op Controleren op updates om direct te kijken of er een nieuwere versie beschikbaar is.'
+      );
     }
     if (installBtn) installBtn.hidden = true;
     if (notesDet) notesDet.hidden = true;
@@ -2273,34 +2446,70 @@ function hexToRgb(hex) {
 }
 
 function escapeHtml(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 let pendingMetaTimer = null;
 let pendingMetaDirty = false;
+let pendingMetaPayload = null;
 
 function scheduleMetaSave() {
+  if (!state.project) return;
   pendingMetaDirty = true;
+  pendingMetaPayload = {
+    projectId: state.projectId,
+    title: state.project.title,
+    subtitle: state.project.subtitle,
+    introduction: state.project.introduction,
+    ai_context: state.project.ai_context || '',
+  };
   clearTimeout(pendingMetaTimer);
   pendingMetaTimer = setTimeout(flushPendingMetaSave, 300);
 }
 
 function flushPendingMetaSave() {
-  if (!pendingMetaDirty || !state.project) return;
+  if (!pendingMetaDirty || !pendingMetaPayload) return;
   clearTimeout(pendingMetaTimer);
   pendingMetaTimer = null;
   pendingMetaDirty = false;
+  const p = pendingMetaPayload;
+  pendingMetaPayload = null;
   sendIpc('update_project_meta', {
-    title: state.project.title,
-    subtitle: state.project.subtitle,
-    introduction: state.project.introduction,
-    ai_context: state.project.ai_context || '',
+    title: p.title,
+    subtitle: p.subtitle,
+    introduction: p.introduction,
+    ai_context: p.ai_context,
   });
   setSaveChipState(true);
 }
 
 const pendingStepSaves = new Map();
 let pendingStepSaveTimer = null;
+
+function reapplyPendingEditsToProject() {
+  if (!state.project) return;
+  if (pendingMetaDirty && pendingMetaPayload && pendingMetaPayload.projectId === state.projectId) {
+    state.project.title = pendingMetaPayload.title;
+    state.project.subtitle = pendingMetaPayload.subtitle;
+    state.project.introduction = pendingMetaPayload.introduction;
+    state.project.ai_context = pendingMetaPayload.ai_context;
+  }
+  if (pendingStepSaves.size > 0 && Array.isArray(state.project.steps)) {
+    for (const [id, saved] of pendingStepSaves.entries()) {
+      const target = state.project.steps.find((s) => s.id === id);
+      if (target) {
+        target.title = saved.title;
+        target.description = saved.description;
+        target.tip = saved.tip;
+      }
+    }
+  }
+}
 
 function flushPendingStepTextSave() {
   if (pendingStepSaveTimer) {
@@ -2329,6 +2538,7 @@ function cancelAllPendingSaves() {
   clearTimeout(pendingMetaTimer);
   pendingMetaTimer = null;
   pendingMetaDirty = false;
+  pendingMetaPayload = null;
   clearTimeout(pendingStepSaveTimer);
   pendingStepSaveTimer = null;
   pendingStepSaves.clear();
@@ -2428,21 +2638,20 @@ function wireEvents() {
 
   // Recording CTAs:
   // 'Nieuwe opname' ALWAYS starts a fresh manual; 'Verder opnemen' appends to current manual!
+  // Note: dismissOverlaysForRecording() runs when recording actually begins (in case='state'),
+  // so opening the consent dialog never flashes or drops pending toasts prematurely.
   document.getElementById('btnRecord').addEventListener('click', () => {
     flushAllPendingSaves();
-    dismissOverlaysForRecording();
     closeRailOverlayIfNarrow();
     sendIpc('start_recording', { new_guide: true });
   });
   document.getElementById('btnContinueRecord').addEventListener('click', () => {
     flushAllPendingSaves();
-    dismissOverlaysForRecording();
     closeRailOverlayIfNarrow();
     sendIpc('start_recording', { new_guide: false });
   });
   document.getElementById('btnEmptyRecord').addEventListener('click', () => {
     flushAllPendingSaves();
-    dismissOverlaysForRecording();
     sendIpc('start_recording', { new_guide: false });
   });
   document.getElementById('btnEmptyDemo').addEventListener('click', () => sendIpc('load_demo_guide'));
@@ -2465,6 +2674,7 @@ function wireEvents() {
   // Theme 2-Segment Toggle (Licht | Donker)
   const setTheme = (dark) => {
     if (!state.settings || Boolean(state.settings.dark_mode) === dark) return;
+    flushAllPendingSaves();
     state.settings.dark_mode = dark;
     applyBrandingAndTheme();
     sendIpc('update_settings', state.settings);
@@ -2620,8 +2830,8 @@ function wireEvents() {
     const sel = getSelectedStep();
     if (!sel) return;
     sel.step.title = e.target.value;
-    const outlineTitle = document.querySelector(`.outline-step[data-id="${sel.step.id}"] .outline-title`);
-    if (outlineTitle) outlineTitle.textContent = sel.step.title || `Dia ${sel.idx + 1}`;
+    const outlineTitle = document.querySelector(`.outline-step[data-id="${CSS.escape(sel.step.id)}"] .outline-title`);
+    if (outlineTitle) outlineTitle.textContent = sel.step.title || `${t('dia_badge', 'Dia')} ${sel.idx + 1}`;
     setSaveChipState(false);
     saveStepTextDebounced(sel.step);
   });
@@ -2704,12 +2914,18 @@ function wireEvents() {
       });
     } else {
       sel.step.show_click_indicator = !sel.step.show_click_indicator;
-      renderFocusStage(state.project.steps);
-      syncOutlineClickDot(sel.step);
-      sendIpc('update_step', {
+      const payload = {
         id: sel.step.id,
         show_click_indicator: sel.step.show_click_indicator,
-      });
+      };
+      // If enabling click circle on a step without click_pos (e.g. shortcut/manual shot), center it!
+      if (sel.step.show_click_indicator && !sel.step.click_pos) {
+        sel.step.click_pos = [0.5, 0.5];
+        payload.click_pos = [0.5, 0.5];
+      }
+      renderFocusStage(state.project.steps);
+      syncOutlineClickDot(sel.step);
+      sendIpc('update_step', payload);
     }
   });
 
@@ -2760,9 +2976,17 @@ function wireEvents() {
     sel.step.zoom_level = parseFloat(e.target.value);
     document.getElementById('zoomVal').textContent = `${sel.step.zoom_level.toFixed(2)}×`;
     const maskEl = document.getElementById('shotCropMask');
+    const canPan = state.tool === 'move' && !sel.step.show_click_indicator && sel.step.crop_mode === 'SmartZoom' && sel.step.zoom_level > 1.05;
     if (maskEl) {
-      const canPan = state.tool === 'move' && !sel.step.show_click_indicator && sel.step.crop_mode === 'SmartZoom' && sel.step.zoom_level > 1.05;
       maskEl.classList.toggle('pan-cursor', canPan);
+    }
+    if (state.tool === 'move' && !sel.step.show_click_indicator) {
+      const hintEl = document.getElementById('stageHint');
+      if (hintEl) {
+        hintEl.textContent = canPan
+          ? t('hint_pan', 'Klik om te centreren of sleep over de afbeelding om het zoomgebied te verschuiven (zonder cirkel).')
+          : t('hint_focus', 'Klik op de afbeelding om het focuspunt te verplaatsen (zonder cirkel).');
+      }
     }
     applyStageOverlays(sel.step, sel.idx + 1);
   });
@@ -2773,6 +2997,7 @@ function wireEvents() {
   });
 
   document.getElementById('btnClearBlurs').addEventListener('click', () => {
+    flushAllPendingSaves();
     const sel = getSelectedStep();
     if (!sel) return;
     sel.step.blur_rects = [];
@@ -2904,8 +3129,8 @@ function wireEvents() {
       if (!sel || sel.step.id !== pan.stepId) return;
       if (!pan.moved) {
         sel.step.click_pos = pan.clickOrig;
-        applyStageOverlays(sel.step, sel.idx + 1);
       }
+      applyStageOverlays(sel.step, sel.idx + 1);
       if (sel.step.click_pos) {
         sendIpc('update_step', {
           id: sel.step.id,
@@ -2965,6 +3190,7 @@ function wireEvents() {
       const w = Math.abs(cur.ox - start.ox);
       const h = Math.abs(cur.oy - start.oy);
       if (w > 0.008 && h > 0.008) {
+        flushAllPendingSaves();
         const next = [...(sel.step.blur_rects || []), { x, y, w, h }];
         sel.step.blur_rects = next;
         sendIpc('update_step', { id: sel.step.id, blur_rects: next });
@@ -3091,9 +3317,9 @@ function wireEvents() {
     const prof = activeDraftProfile();
     if (!prof || getProfilesList(state.settingsDraft).length <= 1) return;
     openConfirm(
-      'Sjabloon verwijderen?',
+      t('confirm_del_tpl_title', 'Sjabloon verwijderen?'),
       `Weet je zeker dat je het sjabloon '${prof.name}' en de gekoppelde bestanden wilt verwijderen?`,
-      'Verwijderen',
+      t('delete', 'Verwijderen'),
       () => sendIpc('delete_profile', { id: prof.id })
     );
   });
@@ -3215,6 +3441,12 @@ function wireEvents() {
     if (state.settingsDraft) state.settingsDraft.recording_consent_given = e.target.checked;
   });
 
+  document.getElementById('btnRelaunchAdmin')?.addEventListener('click', () => {
+    flushAllPendingSaves();
+    closeDialogAnimated(document.getElementById('settingsDialog'));
+    sendIpc('relaunch_as_admin');
+  });
+
   // Explicit Windows Recording Consent Dialog wiring
   const consentScreenCb = document.getElementById('consentScreenClicks');
   const consentTypingCb = document.getElementById('consentTyping');
@@ -3277,6 +3509,7 @@ function wireEvents() {
   });
 
   document.getElementById('btnSaveSettings').addEventListener('click', () => {
+    flushAllPendingSaves();
     const s = collectSettingsDraftFromDom();
     if (!s) return;
     state.settings = cloneJson(s);
@@ -3361,8 +3594,9 @@ function stepBy(delta) {
   const steps = state.project?.steps || [];
   if (!steps.length) return;
 
-  // Pressing Alt+Right from the Cover page jumps cleanly to Step 1
-  if (state.editingOverview && delta > 0) {
+  if (state.editingOverview) {
+    // Pressing Alt+Left on the Cover page stays cleanly on the Cover page; Alt+Right jumps to Step 1
+    if (delta < 0) return;
     flushAllPendingSaves();
     state.selectedStepId = steps[0].id;
     state.editingOverview = false;

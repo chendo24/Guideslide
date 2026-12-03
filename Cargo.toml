@@ -1,8 +1,14 @@
 [package]
 name = "guideslide"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 description = "Open-source, 100% lokale Windows desktop-app (Microsoft Store MSIX & Standalone) om snel stap-voor-stap handleidingen te maken en te exporteren naar Word, PDF, PowerPoint, video, webpagina en .guideslide."
+
+[features]
+default = []
+# Dedicated Microsoft Store (MSIX) build profile: strips GitHub OTA updater URLs/code
+# and UAC `runas` elevation at compile time for strict Store Policy 10.2.5 & static compliance.
+store-msix = []
 
 [lib]
 name = "guideslide_core"
@@ -48,6 +54,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_DataExchange",
@@ -59,6 +66,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

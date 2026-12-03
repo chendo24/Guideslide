@@ -1,23 +1,29 @@
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+#[cfg(not(feature = "store-msix"))]
 use sha2::{Digest, Sha256};
+#[cfg(not(feature = "store-msix"))]
 use std::fs::{self, File};
+#[cfg(not(feature = "store-msix"))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(feature = "store-msix"))]
 use std::time::{Duration, Instant};
 
 /// Currently running GuideSlide version from Cargo.toml.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Public open-source GitHub repository hosting GuideSlide source & official OTA releases.
+#[cfg(not(feature = "store-msix"))]
 pub const RELEASES_REPO: &str = "chendo24/Guideslide";
 
 /// Direct CDN manifest URL (no GitHub API 60 req/hr rate limit!).
+#[cfg(not(feature = "store-msix"))]
 pub const LATEST_MANIFEST_URL: &str =
     "https://github.com/chendo24/Guideslide/releases/latest/download/latest.json";
 
 /// Strict HTTPS origin prefix enforced on every update download URL.
+#[cfg(not(feature = "store-msix"))]
 pub const ALLOWED_DOWNLOAD_PREFIX: &str =
     "https://github.com/chendo24/Guideslide/releases/download/";
 
@@ -56,8 +62,14 @@ impl InstallMode {
 }
 
 /// Returns `true` when GuideSlide is running inside a Windows MSIX / Microsoft Store package.
-/// Uses the official Win32 `GetCurrentPackageFullName` API.
-#[cfg(windows)]
+/// Compiled unconditionally to `true` when `--features store-msix` is enabled; otherwise uses
+/// the official Win32 `GetCurrentPackageFullName` API.
+#[cfg(feature = "store-msix")]
+pub fn is_running_as_msix() -> bool {
+    true
+}
+
+#[cfg(all(windows, not(feature = "store-msix")))]
 pub fn is_running_as_msix() -> bool {
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
@@ -66,7 +78,7 @@ pub fn is_running_as_msix() -> bool {
     err == ERROR_INSUFFICIENT_BUFFER && len > 0
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(feature = "store-msix")))]
 pub fn is_running_as_msix() -> bool {
     false
 }
@@ -119,6 +131,12 @@ pub struct PreparedUpdate {
 
 /// Detects whether GuideSlide is running from the Microsoft Store (MSIX),
 /// via Inno Setup (`unins000.exe`), or as a standalone portable `.exe`.
+#[cfg(feature = "store-msix")]
+pub fn detect_install_mode() -> InstallMode {
+    InstallMode::MsixStore
+}
+
+#[cfg(not(feature = "store-msix"))]
 pub fn detect_install_mode() -> InstallMode {
     if is_running_as_msix() {
         return InstallMode::MsixStore;
@@ -132,6 +150,47 @@ pub fn detect_install_mode() -> InstallMode {
     }
     InstallMode::Portable
 }
+
+#[cfg(feature = "store-msix")]
+pub fn cleanup_old_update_files() {}
+
+#[cfg(feature = "store-msix")]
+pub fn check_for_update() -> Result<UpdateCheckResult, String> {
+    Ok(UpdateCheckResult {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: CURRENT_VERSION.to_string(),
+        update_available: false,
+        install_mode: InstallMode::MsixStore,
+        install_mode_label: InstallMode::MsixStore.label_nl().to_string(),
+        notes: String::new(),
+        published_at: String::new(),
+        release_url: String::new(),
+        download_asset: None,
+        uses_installer: false,
+    })
+}
+
+#[cfg(feature = "store-msix")]
+pub fn download_and_verify_update(
+    _info: &UpdateCheckResult,
+    _on_progress: impl FnMut(f32, String),
+) -> Result<PreparedUpdate, String> {
+    Err("Updates worden automatisch beheerd via de Microsoft Store.".to_string())
+}
+
+#[cfg(feature = "store-msix")]
+pub fn launch_prepared_update(_prepared: &PreparedUpdate) -> Result<(), String> {
+    Err("Updates worden automatisch beheerd via de Microsoft Store.".to_string())
+}
+
+#[cfg(feature = "store-msix")]
+pub fn run_portable_update_helper(_parent_pid: u32, _target_exe: &Path) -> Result<(), String> {
+    Err("Updates worden automatisch beheerd via de Microsoft Store.".to_string())
+}
+
+#[cfg(not(feature = "store-msix"))]
+mod standalone_ota {
+    use super::*;
 
 /// Staging folder inside `%LOCALAPPDATA%\Guideslide\Guideslide\data\updates`
 /// (automatically removed when uninstalling GuideSlide).
@@ -346,12 +405,33 @@ pub fn evaluate_manifest(
 }
 
 /// Checks the public GuideSlide release channel for a newer version.
+/// In Microsoft Store (MSIX) mode this returns immediately with zero filesystem probes and zero network traffic!
 pub fn check_for_update() -> Result<UpdateCheckResult, String> {
+    let mode = detect_install_mode();
+    if mode == InstallMode::MsixStore {
+        return Ok(UpdateCheckResult {
+            current_version: CURRENT_VERSION.to_string(),
+            latest_version: CURRENT_VERSION.to_string(),
+            update_available: false,
+            install_mode: InstallMode::MsixStore,
+            install_mode_label: InstallMode::MsixStore.label_nl().to_string(),
+            notes: String::new(),
+            published_at: String::new(),
+            release_url: String::new(),
+            download_asset: None,
+            uses_installer: false,
+        });
+    }
+    let writable = if mode == InstallMode::Portable {
+        is_exe_dir_writable()
+    } else {
+        false
+    };
     check_for_update_from_url(
         LATEST_MANIFEST_URL,
         CURRENT_VERSION,
-        detect_install_mode(),
-        is_exe_dir_writable(),
+        mode,
+        writable,
         ALLOWED_DOWNLOAD_PREFIX,
     )
 }
@@ -363,6 +443,20 @@ pub fn check_for_update_from_url(
     portable_dir_writable: bool,
     allowed_prefix: &str,
 ) -> Result<UpdateCheckResult, String> {
+    if install_mode == InstallMode::MsixStore {
+        return Ok(UpdateCheckResult {
+            current_version: current_version.to_string(),
+            latest_version: current_version.to_string(),
+            update_available: false,
+            install_mode: InstallMode::MsixStore,
+            install_mode_label: InstallMode::MsixStore.label_nl().to_string(),
+            notes: String::new(),
+            published_at: String::new(),
+            release_url: String::new(),
+            download_asset: None,
+            uses_installer: false,
+        });
+    }
     let agent = build_http_agent();
     let resp = match agent.get(manifest_url).call() {
         Ok(r) => r,
@@ -605,6 +699,42 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         if prepared.uses_installer {
+            if !is_exe_dir_writable() {
+                // Machine-wide installation (e.g. C:\Program Files\GuideSlide):
+                // launch the verified installer with official Windows UAC elevation + /ALLUSERS
+                // so it upgrades Program Files cleanly in-place instead of failing or duplicating!
+                use std::os::windows::ffi::OsStrExt;
+                use windows::core::{w, PCWSTR};
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::Shell::ShellExecuteW;
+                use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+                let exe_w: Vec<u16> = prepared
+                    .file_path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect();
+                let params = w!("/ALLUSERS /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /OTAUPDATE");
+                let hinst = unsafe {
+                    ShellExecuteW(
+                        HWND::default(),
+                        w!("runas"),
+                        PCWSTR(exe_w.as_ptr()),
+                        params,
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    )
+                };
+                if (hinst.0 as isize) <= 32 {
+                    return Err(format!(
+                        "Kon het installatieprogramma voor v{} niet met beheerdersrechten starten.",
+                        prepared.version
+                    ));
+                }
+                return Ok(());
+            }
+
             Command::new(&prepared.file_path)
                 .args([
                     "/SILENT",
@@ -624,28 +754,23 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), String> {
         } else {
             let cur_exe = std::env::current_exe()
                 .map_err(|_| "Kon het huidige programmapad niet bepalen.".to_string())?;
-            let script = build_portable_swap_ps_script(
-                &cur_exe,
+            // 100% pure-Rust in-place NTFS executable replacement:
+            // Zero PowerShell, zero cmd.exe, zero executing from %LOCALAPPDATA%\updates\.
+            // Works cleanly across drive letters (e.g. C: -> D:\GuideSlide\Guideslide.exe)!
+            apply_portable_binary_swap(
                 &prepared.file_path,
-                std::process::id(),
-            );
-            let encoded = encode_powershell_utf16le(&script);
-            Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-EncodedCommand",
-                    &encoded,
-                ])
+                &cur_exe,
+                8,
+                Duration::from_millis(120),
+            )?;
+            let wait_arg = format!("--wait-exit={}", std::process::id());
+            Command::new(&cur_exe)
+                .arg(&wait_arg)
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|_| {
                     format!(
-                        "Kon het bijwerkproces voor v{} niet starten.",
+                        "Update v{} is klaargezet, maar GuideSlide kon niet automatisch herstarten.",
                         prepared.version
                     )
                 })?;
@@ -659,50 +784,124 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), String> {
     }
 }
 
-fn ps_single_quote(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\'', "''");
-    format!("'{s}'")
+/// Native pure-Rust portable self-update helper invoked via:
+/// `Guideslide-<ver>.exe --apply-portable-update <parent_pid> <target_exe>`
+/// Waits for the previous process to exit, atomically swaps the executable, and relaunches it.
+#[cfg(windows)]
+pub fn run_portable_update_helper(parent_pid: u32, target_exe: &Path) -> Result<(), String> {
+    use std::process::Command;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    let cur_exe = std::env::current_exe()
+        .map_err(|e| format!("Kon eigen programmapad niet bepalen: {e}"))?;
+    let target_ext_ok = target_exe
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !target_ext_ok {
+        return Err("Ongeldig doelbestand voor portable update.".to_string());
+    }
+    if cur_exe == target_exe {
+        return Err("Bron- en doelbestand zijn identiek.".to_string());
+    }
+
+    // Wait cleanly for the parent GuideSlide process to exit and release its file mapping
+    if parent_pid != 0 && parent_pid != std::process::id() {
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) {
+                let _ = WaitForSingleObject(handle, 15_000);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+    std::thread::sleep(Duration::from_millis(250));
+
+    let swap_res = apply_portable_binary_swap(&cur_exe, target_exe, 30, Duration::from_millis(250));
+    // Always relaunch target_exe (even if swap failed, restore rolled back cleanly)
+    let _ = Command::new(target_exe).spawn();
+    swap_res
 }
 
-fn build_portable_swap_ps_script(cur_exe: &Path, new_exe: &Path, parent_pid: u32) -> String {
-    let cur_q = ps_single_quote(cur_exe);
-    let new_q = ps_single_quote(new_exe);
-    format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         $cur = {cur_q}\n\
-         $new = {new_q}\n\
-         $bak = \"$cur.old\"\n\
-         try {{ Wait-Process -Id {parent_pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}\n\
-         Start-Sleep -Milliseconds 300\n\
-         $swapped = $false\n\
-         for ($i = 0; $i -lt 30; $i++) {{\n\
-           try {{\n\
-             if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}\n\
-             Move-Item -LiteralPath $cur -Destination $bak -Force\n\
-             Move-Item -LiteralPath $new -Destination $cur -Force\n\
-             $swapped = $true\n\
-             break\n\
-           }} catch {{\n\
-             if ((Test-Path -LiteralPath $bak) -and (-not (Test-Path -LiteralPath $cur))) {{\n\
-               try {{ Move-Item -LiteralPath $bak -Destination $cur -Force }} catch {{}}\n\
-             }}\n\
-             Start-Sleep -Milliseconds 250\n\
-           }}\n\
-         }}\n\
-         Start-Process -FilePath $cur\n\
-         if ($swapped) {{\n\
-           Start-Sleep -Seconds 2\n\
-           Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\n\
-         }}\n"
-    )
+#[cfg(not(windows))]
+pub fn run_portable_update_helper(_parent_pid: u32, _target_exe: &Path) -> Result<(), String> {
+    Err("Portable self-update wordt alleen op Windows ondersteund.".to_string())
 }
 
-fn encode_powershell_utf16le(script: &str) -> String {
-    let bytes: Vec<u8> = script
-        .encode_utf16()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+fn backup_exe_path(target_exe: &Path) -> PathBuf {
+    let mut bak_os = target_exe.as_os_str().to_os_string();
+    bak_os.push(".old");
+    PathBuf::from(bak_os)
+}
+
+fn apply_portable_binary_swap(
+    source_exe: &Path,
+    target_exe: &Path,
+    max_attempts: usize,
+    retry_delay: Duration,
+) -> Result<(), String> {
+    let expected_len = fs::metadata(source_exe)
+        .map_err(|e| format!("Bronbestand niet leesbaar: {e}"))?
+        .len();
+    if expected_len == 0 {
+        return Err("Bronbestand is leeg.".to_string());
+    }
+    let bak = backup_exe_path(target_exe);
+    let mut tmp_os = target_exe.as_os_str().to_os_string();
+    tmp_os.push(".new.tmp");
+    let staged_new = PathBuf::from(tmp_os);
+
+    // Stage the full copy onto the target volume FIRST so the swap is an instant same-volume rename!
+    let _ = fs::remove_file(&staged_new);
+    let copied = fs::copy(source_exe, &staged_new)
+        .map_err(|e| format!("Kon updatebestand niet klaarzetten naast GuideSlide: {e}"))?;
+    if copied != expected_len {
+        let _ = fs::remove_file(&staged_new);
+        return Err("Onvolledige kopie tijdens portable update.".to_string());
+    }
+
+    let mut last_err = String::from("Onbekende fout bij vervangen van uitvoerbaar bestand.");
+
+    for attempt in 0..max_attempts.max(1) {
+        if bak.exists() {
+            let _ = fs::remove_file(&bak);
+        }
+        let moved_old = if target_exe.exists() {
+            match fs::rename(target_exe, &bak) {
+                Ok(()) => true,
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(retry_delay);
+                    }
+                    continue;
+                }
+            }
+        } else {
+            false
+        };
+
+        match fs::rename(&staged_new, target_exe) {
+            Ok(()) => {
+                // Best-effort cleanup of `.old` backup (startup cleanup removes it on next boot when running exe is renamed)
+                let _ = fs::remove_file(&bak);
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if moved_old && bak.exists() && !target_exe.exists() {
+                    let _ = fs::rename(&bak, target_exe);
+                }
+            }
+        }
+        if attempt + 1 < max_attempts {
+            std::thread::sleep(retry_delay);
+        }
+    }
+    let _ = fs::remove_file(&staged_new);
+    Err(format!("Kon GuideSlide niet bijwerken: {last_err}"))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -830,13 +1029,28 @@ mod tests {
     }
 
     #[test]
-    fn portable_swap_script_escapes_single_quotes_safely() {
-        let cur = Path::new(r"C:\Users\O'Connor\Guideslide.exe");
-        let new = Path::new(r"C:\Users\O'Connor\AppData\Local\Guideslide\updates\Guideslide.exe");
-        let script = build_portable_swap_ps_script(cur, new, 4242);
-        assert!(script.contains("'C:\\Users\\O''Connor\\Guideslide.exe'"));
-        assert!(script.contains("Wait-Process -Id 4242"));
-        let enc = encode_powershell_utf16le(&script);
-        assert!(!enc.is_empty());
+    fn native_portable_binary_swap_replaces_target_cleanly() {
+        let dir = std::env::temp_dir().join(format!("gs_swap_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old_exe = dir.join("Guideslide.exe");
+        let new_exe = dir.join("Guideslide-0.7.1.exe");
+        fs::write(&old_exe, b"MZ-old-binary").unwrap();
+        fs::write(&new_exe, b"MZ-new-binary-v071").unwrap();
+
+        apply_portable_binary_swap(&new_exe, &old_exe, 3, Duration::from_millis(10)).unwrap();
+        assert_eq!(fs::read(&old_exe).unwrap(), b"MZ-new-binary-v071");
+        assert!(!backup_exe_path(&old_exe).exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
+} // mod standalone_ota
+
+#[cfg(not(feature = "store-msix"))]
+pub use standalone_ota::{
+    check_for_update, check_for_update_from_url, cleanup_old_update_files,
+    download_and_verify_update, download_and_verify_update_with_prefix, evaluate_manifest,
+    is_allowed_download_url, is_newer_version, is_valid_sha256_hex, launch_prepared_update,
+    parse_semver, run_portable_update_helper, updates_dir,
+};

@@ -55,6 +55,7 @@ struct OcrGroup {
     min_y: f32,
     max_x: f32,
     max_y: f32,
+    words: Vec<(String, f32, f32, f32, f32)>,
 }
 
 impl OcrGroup {
@@ -152,13 +153,14 @@ pub fn recognize_clicked_button_local(
     }
 
     let engine = create_ocr_engine()?;
+    let dpi_scale = (img_w as f32 / 1920.0).clamp(1.0, 2.5);
     let (cx_norm, cy_norm) = step.click_pos.unwrap_or((0.5, 0.5));
     let cx_px = (cx_norm * img_w as f32).round() as i32;
     let cy_px = (cy_norm * img_h as f32).round() as i32;
 
-    // Focus crop around the click point so Windows OCR is razor-fast and hyper-accurate
-    let crop_w = 520i32.min(img_w as i32);
-    let crop_h = 260i32.min(img_h as i32);
+    // Focus crop around the click point scaled for 1080p..4K DPI so Windows OCR stays fast & crisp
+    let crop_w = ((520.0 * dpi_scale).round() as i32).min(img_w as i32).max(16);
+    let crop_h = ((260.0 * dpi_scale).round() as i32).min(img_h as i32).max(16);
     let x0 = (cx_px - crop_w / 2).clamp(0, (img_w as i32 - crop_w).max(0)) as u32;
     let y0 = (cy_px - crop_h / 2).clamp(0, (img_h as i32 - crop_h).max(0)) as u32;
     let cw = crop_w as u32;
@@ -177,12 +179,13 @@ pub fn recognize_clicked_button_local(
     let click_in_up_x = (cx_px as f32 - x0 as f32) * scale as f32;
     let click_in_up_y = (cy_px as f32 - y0 as f32) * scale as f32;
 
+    let eff_scale = scale as f32 * dpi_scale;
     let Some((chosen, _exact)) = find_best_group_near_point(
         &groups,
         click_in_up_x,
         click_in_up_y,
-        scale as f32,
-        140.0 * scale as f32,
+        eff_scale,
+        140.0 * eff_scale,
         None,
     ) else {
         return Err(
@@ -192,8 +195,8 @@ pub fn recognize_clicked_button_local(
     };
 
     // Map detected OCR bounding box back to full screenshot normalized coordinates with light button padding
-    let pad_orig_x = 8.0;
-    let pad_orig_y = 6.0;
+    let pad_orig_x = 8.0 * dpi_scale;
+    let pad_orig_y = 6.0 * dpi_scale;
     let rx = x0 as f32 + (chosen.min_x / scale as f32) - pad_orig_x;
     let ry = y0 as f32 + (chosen.min_y / scale as f32) - pad_orig_y;
     let rw = ((chosen.max_x - chosen.min_x) / scale as f32) + pad_orig_x * 2.0;
@@ -237,6 +240,63 @@ pub fn recognize_clicked_button_local(
     Err("Windows OCR is alleen beschikbaar op Windows.".to_string())
 }
 
+/// Shared finalization so both full-project and single-step analysis synthesize consistent
+/// quality flags AND always preserve privacy warnings (IBAN/e-mail/wachtwoord) without hiding them!
+fn finalize_step_analysis(step: &Step, analysis: &mut ScreenshotAnalysis, rapid_dup_click: bool) {
+    if step.ui_info.is_password
+        && !step.mask_typed_text
+        && step
+            .typed_text
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+        && !analysis.sensitive_hits.iter().any(|h| h == "wachtwoord")
+    {
+        analysis.sensitive_hits.push("wachtwoord".to_string());
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    if analysis.looks_blank_screen {
+        analysis.should_flag = true;
+        warnings.push(
+            "Deze foto lijkt leeg of volledig donker — maak de dia eventueel opnieuw of verwijder hem."
+                .to_string(),
+        );
+    } else if analysis.same_as_previous_screen {
+        analysis.should_flag = true;
+        warnings.push(
+            "Het scherm op deze foto lijkt niet veranderd sinds de vorige dia — controleer of deze dia nodig is."
+                .to_string(),
+        );
+    } else if analysis.click_on_empty_space {
+        analysis.should_flag = true;
+        warnings.push(
+            "Het klikpunt lijkt op een leeg deel van het scherm te staan — verplaats het klikpunt naar de knop of verwijder deze dia."
+                .to_string(),
+        );
+    } else if analysis.typed_text_visible == Some(false) {
+        analysis.should_flag = true;
+        warnings.push(
+            "De ingevoerde tekst is niet zichtbaar op deze foto — controleer of de juiste schermafbeelding is vastgelegd."
+                .to_string(),
+        );
+    } else if rapid_dup_click {
+        analysis.should_flag = true;
+        warnings.push(
+            "Dit lijkt op een dubbele klik op vrijwel dezelfde plek vlak achter elkaar.".to_string(),
+        );
+    }
+
+    // Privacy notices ALWAYS append independently of quality warnings so unblurred IBAN/email is never masked!
+    if !analysis.sensitive_hits.is_empty() {
+        warnings.push(format!(
+            "Privacytip: op deze foto lijkt een {} zichtbaar. Gebruik 'Vervaag' als je dit wilt afschermen.",
+            analysis.sensitive_hits.join(" en ")
+        ));
+    }
+
+    analysis.check_warning = warnings.join(" ");
+}
+
 /// Fast single-step visual + OCR inspection (used by single-dia AI rewrite!).
 pub fn analyze_single_step_screenshot(
     project: &Project,
@@ -260,13 +320,35 @@ pub fn analyze_single_step_screenshot(
     let (img_w, img_h) = shot.dimensions();
     if img_w < 16 || img_h < 16 {
         analysis.looks_blank_screen = true;
+        finalize_step_analysis(step, &mut analysis, false);
         return analysis;
     }
     analysis.photo_checked = true;
+    let thumb = compute_thumbnail_rgb(&shot, 96, 54);
+    if compute_luma_stddev(&thumb) < 3.5 {
+        analysis.looks_blank_screen = true;
+    }
+    let dpi_scale = (img_w as f32 / 1920.0).clamp(1.0, 2.5);
+    let flat_click_patch = if matches!(step.kind, StepKind::LeftClick | StepKind::DoubleClick) {
+        step.click_pos
+            .map(|(cx, cy)| local_edge_energy(&shot, cx, cy, (26.0 * dpi_scale).round() as i32) < 2.2)
+            .unwrap_or(false)
+    } else {
+        false
+    };
     #[cfg(windows)]
     if let Ok(eng) = create_ocr_engine() {
         analyze_with_windows_ocr(&eng, &shot, step, &mut analysis);
     }
+    if flat_click_patch
+        && analysis.clicked_label.is_none()
+        && is_weak_or_noisy_ui_label(&step.ui_info.name)
+        && !analysis.looks_blank_screen
+    {
+        analysis.click_on_empty_space = true;
+    }
+    let rapid_dup = step_idx > 0 && is_rapid_duplicate_click(&project.steps[step_idx - 1], step);
+    finalize_step_analysis(step, &mut analysis, rapid_dup);
     analysis
 }
 
@@ -348,6 +430,7 @@ pub fn analyze_project_screenshots(
             analysis.looks_blank_screen = true;
         }
 
+        let dpi_scale = (img_w as f32 / 1920.0).clamp(1.0, 2.5);
         if let Some((ref p_thumb, pw, ph)) = prev_thumb {
             let prev_step = i.checked_sub(1).and_then(|pi| project.steps.get(pi));
             let prev_was_typing = prev_step.is_some_and(|ps| ps.kind == StepKind::TypeText);
@@ -358,7 +441,7 @@ pub fn analyze_project_screenshots(
                     .and_then(|pimg| {
                         prev_step
                             .and_then(|ps| ps.click_pos)
-                            .map(|(cx, cy)| local_patch_diff(pimg, &shot, cx, cy, 36) > 8.0)
+                            .map(|(cx, cy)| local_patch_diff(pimg, &shot, cx, cy, (36.0 * dpi_scale).round() as i32) > 8.0)
                     })
                     .unwrap_or(false);
 
@@ -366,7 +449,7 @@ pub fn analyze_project_screenshots(
                     .as_ref()
                     .and_then(|pimg| {
                         step.click_pos
-                            .map(|(cx, cy)| local_patch_diff(pimg, &shot, cx, cy, 42) > 7.5)
+                            .map(|(cx, cy)| local_patch_diff(pimg, &shot, cx, cy, (42.0 * dpi_scale).round() as i32) > 7.5)
                     })
                     .unwrap_or(false);
 
@@ -394,10 +477,10 @@ pub fn analyze_project_screenshots(
             }
         }
 
-        // 2. Local texture check around click point (catches clicks on blank background)
+        // 2. Local texture check around click point (scaled for high-DPI 4K monitors)
         let flat_click_patch = if matches!(step.kind, StepKind::LeftClick | StepKind::DoubleClick) {
             step.click_pos
-                .map(|(cx, cy)| local_edge_energy(&shot, cx, cy, 26) < 2.2)
+                .map(|(cx, cy)| local_edge_energy(&shot, cx, cy, (26.0 * dpi_scale).round() as i32) < 2.2)
                 .unwrap_or(false)
         } else {
             false
@@ -418,54 +501,9 @@ pub fn analyze_project_screenshots(
             analysis.click_on_empty_space = true;
         }
 
-        // 5. Password typed without masking warning
-        if step.ui_info.is_password
-            && !step.mask_typed_text
-            && step
-                .typed_text
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty())
-            && !analysis.sensitive_hits.iter().any(|h| h == "wachtwoord")
-        {
-            analysis.sensitive_hits.push("wachtwoord".to_string());
-        }
-
-        // 6. Synthesize concise, jargon-free Dutch visual check verdict
+        // 5. Synthesize concise, jargon-free Dutch visual check verdict (and always keep privacy tips!)
         let rapid_dup_click = i > 0 && is_rapid_duplicate_click(&project.steps[i - 1], step);
-
-        if analysis.looks_blank_screen {
-            analysis.should_flag = true;
-            analysis.check_warning =
-                "Deze foto lijkt leeg of volledig donker — maak de dia eventueel opnieuw of verwijder hem."
-                    .to_string();
-        } else if analysis.same_as_previous_screen {
-            analysis.should_flag = true;
-            analysis.check_warning =
-                "Het scherm op deze foto lijkt niet veranderd sinds de vorige dia — controleer of deze dia nodig is."
-                    .to_string();
-        } else if analysis.click_on_empty_space {
-            analysis.should_flag = true;
-            analysis.check_warning =
-                "Het klikpunt lijkt op een leeg deel van het scherm te staan — verplaats het klikpunt naar de knop of verwijder deze dia."
-                    .to_string();
-        } else if analysis.typed_text_visible == Some(false) {
-            analysis.should_flag = true;
-            analysis.check_warning =
-                "De ingevoerde tekst is niet zichtbaar op deze foto — controleer of de juiste schermafbeelding is vastgelegd."
-                    .to_string();
-        } else if rapid_dup_click {
-            analysis.should_flag = true;
-            analysis.check_warning =
-                "Dit lijkt op een dubbele klik op vrijwel dezelfde plek vlak achter elkaar."
-                    .to_string();
-        } else if !analysis.sensitive_hits.is_empty() {
-            // Helpful privacy notice without marking as a misclick
-            analysis.should_flag = false;
-            analysis.check_warning = format!(
-                "Privacytip: op deze foto lijkt een {} zichtbaar. Gebruik 'Vervaag' als je dit wilt afschermen.",
-                analysis.sensitive_hits.join(" en ")
-            );
-        }
+        finalize_step_analysis(step, &mut analysis, rapid_dup_click);
 
         prev_thumb = Some((thumb, img_w, img_h));
         prev_img = Some(shot);
@@ -483,8 +521,9 @@ fn analyze_with_windows_ocr(
     analysis: &mut ScreenshotAnalysis,
 ) {
     let (img_w, img_h) = shot.dimensions();
+    let dpi_scale = (img_w as f32 / 1920.0).clamp(1.0, 2.5);
 
-    // --- Pass A: 2x upscaled Focus OCR around click_pos / element_rect ---
+    // --- Pass A: 2x upscaled Focus OCR around click_pos / element_rect (scaled for 1080p..4K) ---
     let (focus_cx, focus_cy) = if step.kind == StepKind::TypeText {
         if let Some(er) = step.ui_info.element_rect {
             (er.x + (er.w * 0.25).min(0.18), er.y + er.h * 0.5)
@@ -499,18 +538,29 @@ fn analyze_with_windows_ocr(
     let cy_px = (focus_cy * img_h as f32).round() as i32;
 
     let crop_w = if step.kind == StepKind::TypeText {
-        760i32.min(img_w as i32)
+        ((760.0 * dpi_scale).round() as i32).min(img_w as i32).max(16)
     } else {
-        560i32.min(img_w as i32)
+        ((560.0 * dpi_scale).round() as i32).min(img_w as i32).max(16)
     };
-    let crop_h = 280i32.min(img_h as i32);
-    let x0 = (cx_px - crop_w / 2).clamp(0, (img_w as i32 - crop_w).max(0)) as u32;
+    let crop_h = ((280.0 * dpi_scale).round() as i32).min(img_h as i32).max(16);
+    // Anchor TypeText crop left edge relative to element_rect.x so wide 4K fields keep their left label in view!
+    let raw_x0 = if step.kind == StepKind::TypeText {
+        if let Some(er) = step.ui_info.element_rect {
+            (er.x * img_w as f32 - 180.0 * dpi_scale).round() as i32
+        } else {
+            cx_px - crop_w / 2
+        }
+    } else {
+        cx_px - crop_w / 2
+    };
+    let x0 = raw_x0.clamp(0, (img_w as i32 - crop_w).max(0)) as u32;
     let y0 = (cy_px - crop_h / 2).clamp(0, (img_h as i32 - crop_h).max(0)) as u32;
     let cw = crop_w as u32;
     let ch = crop_h as u32;
 
     let cropped = imageops::crop_imm(shot, x0, y0, cw, ch).to_image();
     let scale = 2u32;
+    let eff_scale = scale as f32 * dpi_scale;
     let up = imageops::resize(
         &cropped,
         cw * scale,
@@ -545,7 +595,7 @@ fn analyze_with_windows_ocr(
                 pt_x,
                 pt_y,
                 box_rect_up,
-                scale as f32,
+                eff_scale,
                 typed_exclude,
             );
         } else if matches!(
@@ -559,7 +609,7 @@ fn analyze_with_windows_ocr(
                 .filter(|g| {
                     let t = g.text.trim();
                     let low = t.to_lowercase();
-                    t.chars().count() >= 2
+                    (t.chars().count() >= 2 || t.chars().any(is_cjk_char))
                         && !low.starts_with("http://")
                         && !low.starts_with("https://")
                         && !low.starts_with("www.")
@@ -572,8 +622,8 @@ fn analyze_with_windows_ocr(
                 &readable_groups,
                 pt_x,
                 pt_y,
-                scale as f32,
-                135.0 * scale as f32,
+                eff_scale,
+                135.0 * eff_scale,
                 None,
             ) {
                 analysis.clicked_label = Some(best.text);
@@ -582,8 +632,8 @@ fn analyze_with_windows_ocr(
                 &focus_groups,
                 pt_x,
                 pt_y,
-                scale as f32,
-                110.0 * scale as f32,
+                eff_scale,
+                110.0 * eff_scale,
                 None,
             ) {
                 if let Some(domain) = extract_readable_domain(&best_url.text) {
@@ -623,8 +673,8 @@ fn analyze_with_windows_ocr(
         }
     }
 
-    // --- Pass B: Full-screen OCR (clamped <= 1600px wide for speed; zero clone when already <= 1600px!) ---
-    let max_dim = 1600u32;
+    // --- Pass B: Full-screen OCR (clamped <= 2400px so 4K & ultrawide small text stays crisp!) ---
+    let max_dim = 2400u32;
     let resized_storage: Option<RgbaImage>;
     let (full_img_ref, full_w, full_h): (&RgbaImage, f32, f32) = if img_w > max_dim || img_h > max_dim
     {
@@ -719,22 +769,37 @@ fn analyze_with_windows_ocr(
             }
         }
 
-        // Privacy scan on unblurred OCR groups (IBAN & e-mail)
+        // Privacy scan on unblurred OCR words/groups (IBAN & e-mail) using per-word bounding boxes!
         for g in &full_groups {
-            let nr = NormRect::new(
-                g.min_x / full_w,
-                g.min_y / full_h,
-                (g.max_x - g.min_x) / full_w,
-                (g.max_y - g.min_y) / full_h,
-            );
-            if is_covered_by_blur(&nr, &step.blur_rects) {
+            // Filter out words that are already covered by a user blur box so blurring an email or IBAN
+            // inside a longer line clears the privacy notice, and blurring unrelated text doesn't hide an email!
+            let visible_words: Vec<&(String, f32, f32, f32, f32)> = g
+                .words
+                .iter()
+                .filter(|(_, wx0, wy0, wx1, wy1)| {
+                    let wr = NormRect::new(
+                        *wx0 / full_w,
+                        *wy0 / full_h,
+                        (*wx1 - *wx0) / full_w,
+                        (*wy1 - *wy0) / full_h,
+                    );
+                    !is_covered_by_blur(&wr, &step.blur_rects)
+                })
+                .collect();
+            if visible_words.is_empty() {
                 continue;
             }
-            if contains_iban(&g.text) && !analysis.sensitive_hits.iter().any(|h| h == "IBAN-nummer")
+            let visible_text = visible_words
+                .iter()
+                .map(|w| w.0.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if contains_iban(&visible_text)
+                && !analysis.sensitive_hits.iter().any(|h| h == "IBAN-nummer")
             {
                 analysis.sensitive_hits.push("IBAN-nummer".to_string());
             }
-            if contains_personal_email(&g.text)
+            if contains_personal_email(&visible_text)
                 && !analysis.sensitive_hits.iter().any(|h| h == "e-mailadres")
             {
                 analysis.sensitive_hits.push("e-mailadres".to_string());
@@ -869,6 +934,7 @@ fn run_ocr_groups(
                     min_y,
                     max_x,
                     max_y,
+                    words: grp,
                 });
             }
         }
@@ -967,7 +1033,9 @@ fn find_input_field_label(
         }
         let gn = normalize_alnum(&g.text);
         if !typed_norm.is_empty()
-            && (gn == typed_norm || gn.contains(&typed_norm) || typed_norm.contains(&gn))
+            && (gn == typed_norm
+                || gn.contains(&typed_norm)
+                || (gn.chars().count() >= 4 && typed_norm.contains(&gn)))
         {
             continue;
         }
@@ -1197,7 +1265,50 @@ fn iban_expected_len(cc: [u8; 2]) -> Option<usize> {
         b"GB" => Some(22),
         b"AT" => Some(20),
         b"CH" => Some(21),
+        b"PT" => Some(25),
+        b"IE" => Some(22),
+        b"FI" => Some(18),
+        b"DK" => Some(18),
+        b"SE" => Some(24),
+        b"NO" => Some(15),
+        b"PL" => Some(28),
+        b"CZ" => Some(24),
+        b"SK" => Some(24),
+        b"HU" => Some(28),
+        b"RO" => Some(24),
+        b"BG" => Some(22),
+        b"GR" => Some(27),
+        b"HR" => Some(21),
+        b"SI" => Some(19),
+        b"EE" => Some(20),
+        b"LV" => Some(21),
+        b"LT" => Some(20),
+        b"CY" => Some(28),
+        b"MT" => Some(31),
+        b"IS" => Some(26),
+        b"LI" => Some(21),
         _ => None,
+    }
+}
+
+fn iban_bban_structure_ok(iban: &[u8]) -> bool {
+    match &iban[..2] {
+        // NL: 4 uppercase bank letters + 10 digits
+        b"NL" => iban[4..8].iter().all(u8::is_ascii_uppercase) && iban[8..18].iter().all(u8::is_ascii_digit),
+        // BE/DE/AT/ES/FI/DK/SE/NO/PL/CZ/SK/PT/HR/SI/EE/LT/HU: digits-only BBAN
+        b"BE" | b"DE" | b"AT" | b"ES" | b"FI" | b"DK" | b"SE" | b"NO" | b"PL" | b"CZ" | b"SK"
+        | b"PT" | b"HR" | b"SI" | b"EE" | b"LT" | b"HU" => {
+            iban[4..].iter().all(u8::is_ascii_digit)
+        }
+        // GB/IE: 4 letters + 14 digits
+        b"GB" | b"IE" => {
+            iban[4..8].iter().all(u8::is_ascii_uppercase) && iban[8..22].iter().all(u8::is_ascii_digit)
+        }
+        // Other EU/SEPA countries: require mostly digits in BBAN (>= 60%) to avoid matching English prose
+        _ => {
+            let digits = iban[4..].iter().filter(|b| b.is_ascii_digit()).count();
+            digits * 5 >= (iban.len() - 4) * 3
+        }
     }
 }
 
@@ -1218,31 +1329,45 @@ fn iban_mod97_valid(iban: &[u8]) -> bool {
 }
 
 fn contains_iban(text: &str) -> bool {
-    // Detect real ISO 13616 EU/NL IBAN numbers with mod-97 checksum validation
-    // (eliminates false positives on invoice numbers like 'NL2026001234567890'!)
-    let compact: String = text
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_uppercase();
-    let bytes = compact.as_bytes();
-    if bytes.len() < 16 {
-        return false;
-    }
-    for i in 0..bytes.len().saturating_sub(15) {
-        let cc = [bytes[i], bytes[i + 1]];
-        let Some(exp_len) = iban_expected_len(cc) else {
-            continue;
-        };
-        if i + exp_len > bytes.len() {
-            continue;
+    // Detect real ISO 13616 EU/SEPA IBAN numbers with word-boundary, BBAN format & mod-97 checks
+    // (eliminates false positives on invoice numbers or long hashes/UUIDs!)
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        let prev_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+        if !prev_alnum && i + 3 < n && chars[i].is_ascii_alphabetic() && chars[i + 1].is_ascii_alphabetic() {
+            let cc = [
+                chars[i].to_ascii_uppercase() as u8,
+                chars[i + 1].to_ascii_uppercase() as u8,
+            ];
+            if let Some(exp_len) = iban_expected_len(cc) {
+                let mut cand = Vec::with_capacity(exp_len);
+                let mut j = i;
+                while j < n && cand.len() < exp_len {
+                    let c = chars[j];
+                    if c.is_ascii_alphanumeric() {
+                        cand.push(c.to_ascii_uppercase() as u8);
+                        j += 1;
+                    } else if c == ' ' || c == '-' {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let next_alnum = j < n && chars[j].is_ascii_alphanumeric();
+                if cand.len() == exp_len
+                    && !next_alnum
+                    && cand[2].is_ascii_digit()
+                    && cand[3].is_ascii_digit()
+                    && iban_bban_structure_ok(&cand)
+                    && iban_mod97_valid(&cand)
+                {
+                    return true;
+                }
+            }
         }
-        if bytes[i + 2].is_ascii_digit()
-            && bytes[i + 3].is_ascii_digit()
-            && iban_mod97_valid(&bytes[i..i + exp_len])
-        {
-            return true;
-        }
+        i += 1;
     }
     false
 }
@@ -1250,26 +1375,56 @@ fn contains_iban(text: &str) -> bool {
 fn contains_personal_email(text: &str) -> bool {
     for tok in text.split_whitespace() {
         let t = tok.trim_matches(|c: char| {
-            matches!(c, ',' | '.' | ';' | ':' | '(' | ')' | '<' | '>' | '"' | '\'')
+            matches!(c, ',' | '.' | ';' | ':' | '(' | ')' | '<' | '>' | '"' | '\'' | '[' | ']')
         });
         let Some((local, domain)) = t.split_once('@') else {
             continue;
         };
-        if local.len() < 2 || domain.len() < 4 || !domain.contains('.') {
+        // Reject multiple '@' or invalid RFC local/domain parts
+        if domain.contains('@') || local.is_empty() || local.len() > 64 || domain.len() < 4 || !domain.contains('.') {
+            continue;
+        }
+        if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+            continue;
+        }
+        if !local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'))
+        {
+            continue;
+        }
+        let labels: Vec<&str> = domain.split('.').collect();
+        if labels.len() < 2
+            || labels.iter().any(|lbl| {
+                lbl.is_empty()
+                    || lbl.starts_with('-')
+                    || lbl.ends_with('-')
+                    || !lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+        {
             continue;
         }
         let low = t.to_lowercase();
         if low.starts_with("voorbeeld@")
             || low.starts_with("naam@")
             || low.starts_with("jouw@")
+            || low.starts_with("user@")
+            || low.starts_with("test@")
+            || low.starts_with("john.doe@")
+            || low.starts_with("jane.doe@")
             || low.ends_with("@example.com")
+            || low.ends_with("@example.org")
+            || low.ends_with("@example.net")
             || low.ends_with("@voorbeeld.nl")
             || low.ends_with("@test.nl")
+            || low.ends_with("@test.com")
+            || low.ends_with("@domain.com")
+            || low.ends_with("@company.com")
         {
             continue;
         }
-        if let Some(tld) = domain.rsplit('.').next() {
-            if (2..=6).contains(&tld.len()) && tld.chars().all(|c| c.is_ascii_alphabetic()) {
+        if let Some(tld) = labels.last() {
+            if (2..=24).contains(&tld.len()) && tld.chars().all(|c| c.is_ascii_alphabetic()) {
                 return true;
             }
         }
@@ -1277,8 +1432,21 @@ fn contains_personal_email(text: &str) -> bool {
     false
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF // Hiragana & Katakana
+            | 0x3400..=0x4DBF // CJK Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+    )
+}
+
 fn is_chrome_noise(s: &str) -> bool {
     let t = s.trim();
+    if t.chars().any(is_cjk_char) {
+        return false;
+    }
     if t.chars().count() < 2 {
         return true;
     }
@@ -1304,7 +1472,7 @@ fn clean_ocr_label(raw: &str) -> String {
         .trim()
         .trim_matches(|c: char| matches!(c, '|' | '[' | ']' | '{' | '}' | '`' | '~'));
     let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() < 2 {
+    if collapsed.chars().count() < 2 && !collapsed.chars().any(is_cjk_char) {
         return String::new();
     }
     collapsed

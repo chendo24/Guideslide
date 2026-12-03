@@ -17,6 +17,29 @@ fn main() {
     capture::screen::enable_per_monitor_dpi_awareness();
 
     let args: Vec<String> = std::env::args().collect();
+
+    // Native pure-Rust portable self-update helper (replaces legacy hidden PowerShell script!)
+    if let Some(pos) = args.iter().position(|a| a == "--apply-portable-update") {
+        let parent_pid = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        if let Some(target) = args.get(pos + 2) {
+            let _ = updater::run_portable_update_helper(parent_pid, &PathBuf::from(target));
+        }
+        return;
+    }
+
+    // Clean handoff when relaunching as Administrator after user approves UAC
+    #[cfg(windows)]
+    for arg in &args {
+        if let Some(pid_str) = arg.strip_prefix("--wait-exit=") {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                capture::elevation::wait_for_pid_exit(pid, 8_000);
+            }
+        }
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--test-exports") {
         let out_dir = args
             .get(pos + 1)
@@ -78,7 +101,7 @@ fn show_startup_error(msg: &str) {
     use windows::core::HSTRING;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
     let text = HSTRING::from(format!(
-        "GuideSlide kon niet starten:\n\n{msg}\n\nControleer of Microsoft Edge WebView2 op je computer staat en probeer opnieuw."
+        "GuideSlide kon niet starten / GuideSlide could not start:\n\n{msg}\n\nControleer of Microsoft Edge WebView2 Runtime is geïnstalleerd en probeer opnieuw.\nPlease make sure Microsoft Edge WebView2 Runtime is installed and try again."
     ));
     let caption = HSTRING::from("GuideSlide");
     unsafe {
@@ -116,7 +139,7 @@ enum SingleInstanceResult {
 #[cfg(windows)]
 fn acquire_app_running_mutex() -> SingleInstanceResult {
     use windows::core::w;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
     unsafe {
         match CreateMutexW(None, false, w!("GuideSlideAppRunningMutex")) {
@@ -128,7 +151,15 @@ fn acquire_app_running_mutex() -> SingleInstanceResult {
                     SingleInstanceResult::Primary(AppRunningMutex(handle))
                 }
             }
-            Err(_) => SingleInstanceResult::Unavailable,
+            Err(e) => {
+                // If an elevated GuideSlide instance already owns the mutex, a Medium-IL
+                // secondary launch gets ERROR_ACCESS_DENIED — treat as AlreadyRunning!
+                if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    SingleInstanceResult::AlreadyRunning
+                } else {
+                    SingleInstanceResult::Unavailable
+                }
+            }
         }
     }
 }
@@ -137,12 +168,16 @@ fn acquire_app_running_mutex() -> SingleInstanceResult {
 fn focus_existing_window() {
     use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
     unsafe {
         if let Ok(hwnd) = FindWindowW(None, w!("GuideSlide — Handleiding Studio")) {
             if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
                 let _ = SetForegroundWindow(hwnd);
             }
         }
@@ -172,6 +207,30 @@ fn run_export_selftest(out_dir: &std::path::Path, skip_mp4: bool) -> Result<(), 
     let docx_len = std::fs::metadata(&docx_path).map_err(|e| e.to_string())?.len();
     println!("DOCX OK: {} ({} bytes)", docx_path.display(), docx_len);
 
+    // Also test standalone DOCX with company logo AND corporate template injection!
+    let logo_path = out_dir.join("test_logo.png");
+    std::fs::write(&logo_path, include_bytes!("../assets/guideslide-icon-256.png"))
+        .map_err(|e| e.to_string())?;
+    let mut proj_logo = project.clone();
+    proj_logo.branding.company_name = "GuideSlide QA B.V.".to_string();
+    proj_logo.branding.logo_path = Some(logo_path.to_string_lossy().to_string());
+    let docx_logo_path = out_dir.join("voorbeeld_handleiding_met_logo.docx");
+    export::docx::export_docx(&proj_logo, &project_dir, &docx_logo_path, 92)?;
+    let docx_logo_len = std::fs::metadata(&docx_logo_path).map_err(|e| e.to_string())?.len();
+    println!("DOCX+LOGO OK: {} ({} bytes)", docx_logo_path.display(), docx_logo_len);
+
+    let mut proj_tpl = project.clone();
+    proj_tpl.branding.docx_template_path = Some(docx_logo_path.to_string_lossy().to_string());
+    let docx_tpl_path = out_dir.join("voorbeeld_handleiding_sjabloon.docx");
+    export::docx::export_docx(&proj_tpl, &project_dir, &docx_tpl_path, 92)?;
+    let docx_tpl_len = std::fs::metadata(&docx_tpl_path).map_err(|e| e.to_string())?.len();
+    println!("DOCX+TPL OK: {} ({} bytes)", docx_tpl_path.display(), docx_tpl_len);
+
+    let gs_path = out_dir.join("voorbeeld_handleiding.guideslide");
+    manual_bundle::export_manual_bundle(&project, &project_dir, &gs_path)?;
+    let gs_len = std::fs::metadata(&gs_path).map_err(|e| e.to_string())?.len();
+    println!("GUIDESLIDE OK: {} ({} bytes)", gs_path.display(), gs_len);
+
     let pptx_path = out_dir.join("voorbeeld_handleiding.pptx");
     export::pptx::export_pptx(&project, &project_dir, &pptx_path)?;
     let pptx_len = std::fs::metadata(&pptx_path).map_err(|e| e.to_string())?.len();
@@ -182,7 +241,14 @@ fn run_export_selftest(out_dir: &std::path::Path, skip_mp4: bool) -> Result<(), 
     let html_len = std::fs::metadata(&html_path).map_err(|e| e.to_string())?.len();
     println!("HTML OK: {} ({} bytes)", html_path.display(), html_len);
 
-    if pdf_len < 10_000 || docx_len < 10_000 || pptx_len < 10_000 || html_len < 10_000 {
+    if pdf_len < 10_000
+        || docx_len < 10_000
+        || docx_logo_len < 10_000
+        || docx_tpl_len < 10_000
+        || gs_len < 10_000
+        || pptx_len < 10_000
+        || html_len < 10_000
+    {
         return Err("Een of meer exportbestanden zijn onverwacht klein.".to_string());
     }
 

@@ -64,27 +64,40 @@ pub struct AiStepVisionResult {
 pub fn local_ai_dir() -> PathBuf {
     directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
         .map(|d| d.data_local_dir().join("local-ai"))
-        .unwrap_or_else(|| PathBuf::from("local-ai"))
+        .unwrap_or_else(|| std::env::temp_dir().join("Guideslide-LocalAI"))
 }
 
 pub fn builtin_model_path(preset: BuiltInModelPreset) -> PathBuf {
     local_ai_dir().join("models").join(preset.filename())
 }
 
-/// Checks that the local model file exists, is at least 50 MB, and begins with valid GGUF magic bytes.
+fn min_expected_model_bytes(preset: BuiltInModelPreset) -> u64 {
+    match preset {
+        BuiltInModelPreset::Qwen05B => 300_000_000,
+        BuiltInModelPreset::Qwen15B => 800_000_000,
+        BuiltInModelPreset::Qwen3B => 1_500_000_000,
+    }
+}
+
+/// Checks that the local model file exists, meets its preset's minimum expected size,
+/// and starts with a valid GGUF v2/v3 header (catches truncated or corrupt downloads).
 pub fn is_builtin_ai_installed(preset: BuiltInModelPreset) -> bool {
     let path = builtin_model_path(preset);
     let Ok(meta) = fs::metadata(&path) else {
         return false;
     };
-    if meta.len() < 50_000_000 {
+    if meta.len() < min_expected_model_bytes(preset) {
         return false;
     }
     let Ok(mut f) = File::open(&path) else {
         return false;
     };
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+    let mut header = [0u8; 8];
+    if f.read_exact(&mut header).is_err() || &header[0..4] != b"GGUF" {
+        return false;
+    }
+    let ver = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    ver == 2 || ver == 3
 }
 
 pub fn shutdown_builtin_ai() {
@@ -169,9 +182,7 @@ pub fn install_builtin_ai(
 
     let model_dest = builtin_model_path(preset);
     if !is_builtin_ai_installed(preset) {
-        if model_dest.exists() {
-            let _ = fs::remove_file(&model_dest);
-        }
+        local_llm::unload_preset_if_loaded(preset);
         let agent = build_http_agent();
         let tmp_dest = model_dest.with_extension("gguf.part");
         let res = download_file_with_progress(
@@ -186,7 +197,7 @@ pub fn install_builtin_ai(
             let _ = fs::remove_file(&tmp_dest);
             return Err(e);
         }
-        fs::rename(&tmp_dest, &model_dest)
+        crate::export::atomic_replace_file(&tmp_dest, &model_dest)
             .map_err(|_| "Kon de gedownloade schrijfhulp niet opslaan.".to_string())?;
     }
 
@@ -216,7 +227,7 @@ fn download_file_with_progress(
 
     let resp = agent
         .get(url)
-        .set("User-Agent", "GuideSlide/0.5")
+        .set("User-Agent", concat!("GuideSlide/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|_| {
             "Het downloaden is niet gelukt. Controleer even je internetverbinding en probeer het opnieuw."
@@ -359,7 +370,7 @@ fn smart_contextual_tip(step: &Step, eff_label: &str) -> String {
 /// Resolves the most accurate UI button/field label by combining Windows UI Automation with
 /// real text read directly from the step's screenshot via Windows OCR.
 /// Returns `(resolved_label, came_from_photo_ocr)`. Never leaks weak UIA container garbage!
-fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis) -> (String, bool) {
+fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis, lang: &str) -> (String, bool) {
     let raw_uia = step.ui_info.name.trim();
     let cleaned_uia = local_ocr::clean_ui_label(raw_uia);
     let uia_weak = local_ocr::is_weak_or_noisy_ui_label(raw_uia);
@@ -377,7 +388,8 @@ fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis) -> (Strin
             }
             if let Some(typed) = step.typed_text.as_deref().map(str::trim) {
                 if typed.contains(".nl") || typed.contains(".com") || typed.contains("http") {
-                    return ("adresbalk".to_string(), false);
+                    let lbl = if lang == "nl" { "adresbalk" } else { "address bar" };
+                    return (lbl.to_string(), false);
                 }
             }
             if analysis
@@ -386,7 +398,12 @@ fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis) -> (Strin
                 .any(|h| h.eq_ignore_ascii_case("Google"))
                 || raw_uia.eq_ignore_ascii_case("Google")
             {
-                return ("zoekveld van Google".to_string(), analysis.ocr_available);
+                let lbl = if lang == "nl" {
+                    "zoekveld van Google"
+                } else {
+                    "Google search box"
+                };
+                return (lbl.to_string(), analysis.ocr_available);
             }
             (String::new(), false)
         }
@@ -420,6 +437,48 @@ fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis) -> (Strin
     }
 }
 
+fn is_auto_generated_title(step: &Step) -> bool {
+    let cur = step.title.trim();
+    if cur.is_empty() {
+        return true;
+    }
+    let (auto_title, _) = Step::build_auto_text_nl(
+        step.kind,
+        &step.ui_info,
+        step.typed_text.as_deref(),
+        step.mask_typed_text,
+    );
+    if cur.eq_ignore_ascii_case(auto_title.trim()) {
+        return true;
+    }
+    let low = cur.to_lowercase();
+    low.starts_with("klik op ")
+        || low.starts_with("rechtsklik op ")
+        || low.starts_with("dubbelklik op ")
+        || low.starts_with("typ in ")
+        || low.starts_with("vul ")
+        || low.starts_with("druk op ")
+        || low == "open het contextmenu"
+        || low == "nieuwe afbeelding"
+        || low == "notitie / uitleg"
+        || low == "uitleg / notitie"
+}
+
+fn is_default_project_subtitle(sub: &str) -> bool {
+    let t = sub.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("Stapsgewijze handleiding")
+        || t.starts_with("Stapsgewijze werkinstructie (")
+}
+
+fn is_default_project_intro(intro: &str) -> bool {
+    let t = intro.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case(
+            "Volg de onderstaande stappen om deze taak snel en foutloos uit te voeren.",
+        )
+}
+
 fn is_auto_generated_description(step: &Step) -> bool {
     let cur = step.description.trim();
     if cur.is_empty() {
@@ -443,13 +502,17 @@ fn is_auto_generated_description(step: &Step) -> bool {
         || low.starts_with("dubbelklik op '") && low.ends_with("om dit te openen.")
 }
 
-fn format_typed_for_prompt(step: &Step) -> Option<String> {
+fn format_typed_for_prompt(step: &Step, lang: &str) -> Option<String> {
     let raw = step.typed_text.as_deref()?.trim();
     if raw.is_empty() {
         return None;
     }
     if step.mask_typed_text || step.ui_info.is_password {
-        Some("[verborgen gegevens]".to_string())
+        Some(if lang == "nl" {
+            "[verborgen gegevens]".to_string()
+        } else {
+            "[hidden input]".to_string()
+        })
     } else {
         Some(truncate_str(raw, 72))
     }
@@ -511,7 +574,7 @@ pub fn build_offline_polish_from_analyses(
     let mut resolved_labels: Vec<(String, bool)> = Vec::with_capacity(project.steps.len());
     for (i, step) in project.steps.iter().enumerate() {
         let an = analyses.get(i).cloned().unwrap_or_default();
-        resolved_labels.push(resolve_effective_label(step, &an));
+        resolved_labels.push(resolve_effective_label(step, &an, "nl"));
     }
 
     let photos_checked = analyses.iter().filter(|a| a.photo_checked).count();
@@ -603,7 +666,7 @@ pub fn build_offline_polish_from_analyses(
                 }
             }
             StepKind::TypeText => {
-                let typed = format_typed_for_prompt(step);
+                let typed = format_typed_for_prompt(step, "nl");
                 let field_phrase = if !eff_label.is_empty() {
                     if eff_label.to_lowercase().starts_with("adresbalk")
                         || eff_label.to_lowercase().starts_with("zoekveld")
@@ -652,7 +715,7 @@ pub fn build_offline_polish_from_analyses(
                 }
             }
             StepKind::Shortcut => {
-                let k = format_typed_for_prompt(step).unwrap_or_else(|| "de sneltoets".to_string());
+                let k = format_typed_for_prompt(step, "nl").unwrap_or_else(|| "de sneltoets".to_string());
                 Step::build_shortcut_text_nl(
                     &k,
                     &step.ui_info,
@@ -666,12 +729,15 @@ pub fn build_offline_polish_from_analyses(
             ),
         };
 
-        if !from_photo && !is_auto_generated_description(step) && !step.description.trim().is_empty() {
+        // Always preserve custom user-written title & description (even when OCR spotted a label!)
+        if !is_auto_generated_title(step) && !step.title.trim().is_empty() {
+            title = step.title.trim().to_string();
+        }
+        if !is_auto_generated_description(step) && !step.description.trim().is_empty() {
             desc = step.description.trim().to_string();
         }
-        if !desc.ends_with('.') && !desc.ends_with('!') && !desc.ends_with('?') && !desc.is_empty() {
-            desc.push('.');
-        }
+        let _ = from_photo;
+        desc = ensure_sentence_end(desc);
         if let Some(first) = title.chars().next() {
             let rest: String = title.chars().skip(1).collect();
             title = format!("{}{}", first.to_uppercase(), rest);
@@ -698,11 +764,19 @@ pub fn build_offline_polish_from_analyses(
         } else {
             None
         },
-        subtitle: Some(format!(
-            "Stapsgewijze werkinstructie ({} stappen)",
-            project.steps.len()
-        )),
-        introduction: Some(intro),
+        subtitle: if is_default_project_subtitle(&project.subtitle) {
+            Some(format!(
+                "Stapsgewijze werkinstructie ({} stappen)",
+                project.steps.len()
+            ))
+        } else {
+            None
+        },
+        introduction: if is_default_project_intro(&project.introduction) {
+            Some(intro)
+        } else {
+            None
+        },
         steps: polished,
         photos_checked,
         labels_from_photos,
@@ -849,7 +923,7 @@ pub fn polish_project_with_precomputed_analyses(
         .steps
         .iter()
         .enumerate()
-        .map(|(i, s)| resolve_effective_label(s, &analyses[i]))
+        .map(|(i, s)| resolve_effective_label(s, &analyses[i], lang))
         .collect();
 
     let step_sys = build_step_system_prompt(project, cfg, lang);
@@ -898,11 +972,24 @@ pub fn polish_project_with_precomputed_analyses(
 
         let an = &analyses[i];
         let (eff_label, _from_photo) = &resolved_labels[i];
-        let fallback = &baseline.steps[i];
+        // Never overwrite a non-Dutch guide with hardcoded Dutch fallback copy on timeout/failure!
+        let fallback = if lang == "nl" {
+            baseline.steps[i].clone()
+        } else {
+            AiPolishedStep {
+                index: i,
+                step_id: step.id.clone(),
+                title: step.title.clone(),
+                description: step.description.clone(),
+                tip: step.tip.clone(),
+                flagged_misclick: an.should_flag,
+                check_note: an.check_warning.clone(),
+            }
+        };
 
         if consecutive_timeouts >= 2 {
             timed_out_steps += 1;
-            polished_steps.push(fallback.clone());
+            polished_steps.push(fallback);
             continue;
         }
 
@@ -925,7 +1012,7 @@ pub fn polish_project_with_precomputed_analyses(
         } else {
             polished_steps.last().map(|ps| ps.title.as_str())
         };
-        let typed_shown = format_typed_for_prompt(step);
+        let typed_shown = format_typed_for_prompt(step, lang);
 
         let user_prompt = build_step_user_prompt(
             i,
@@ -936,6 +1023,7 @@ pub fn polish_project_with_precomputed_analyses(
             cur_screen.as_deref(),
             prev_title,
             next_screen.as_deref(),
+            lang,
         );
 
         let outcome = match local_llm::run_inprocess_qwen_chat_streaming(
@@ -959,15 +1047,17 @@ pub fn polish_project_with_precomputed_analyses(
             Err(_) => {
                 timed_out_steps += 1;
                 consecutive_timeouts += 1;
-                polished_steps.push(fallback.clone());
+                polished_steps.push(fallback);
                 continue;
             }
         };
 
-        if outcome.timed_out && !has_complete_step_lines(&outcome.text) {
-            timed_out_steps += 1;
-            consecutive_timeouts += 1;
-            polished_steps.push(fallback.clone());
+        if (outcome.timed_out || outcome.hit_token_limit) && !has_complete_step_lines(&outcome.text) {
+            if outcome.timed_out {
+                timed_out_steps += 1;
+                consecutive_timeouts += 1;
+            }
+            polished_steps.push(fallback);
             continue;
         }
         consecutive_timeouts = 0;
@@ -1011,15 +1101,9 @@ pub fn polish_project_with_precomputed_analyses(
         }
 
         let final_title = accepted_title.unwrap_or_else(|| fallback.title.clone());
-        let mut final_desc = accepted_desc.unwrap_or_else(|| fallback.description.clone());
-        if !final_desc.is_empty()
-            && !final_desc.ends_with('.')
-            && !final_desc.ends_with('!')
-            && !final_desc.ends_with('?')
-            && !final_desc.ends_with('。')
-        {
-            final_desc.push('.');
-        }
+        let final_desc = ensure_sentence_end(
+            accepted_desc.unwrap_or_else(|| fallback.description.clone()),
+        );
 
         let explicit_no_tip = ai_tip.as_deref().is_some_and(is_empty_tip_sentinel);
         let accepted_tip = ai_tip
@@ -1110,11 +1194,19 @@ pub fn polish_project_with_precomputed_analyses(
         && project.title.trim() != "Nieuwe opname";
 
     let tone_nl = tone_instruction(&cfg.tone);
+    let style_en = if cfg.tone.to_lowercase().contains("zakelijk") {
+        "formal and polite"
+    } else if cfg.tone.to_lowercase().contains("kort") {
+        "ultra-concise and direct"
+    } else {
+        "clear and friendly"
+    };
     let mut cover_guidance = String::new();
     let global_instr = cfg.custom_instructions.trim();
     if !global_instr.is_empty() {
         cover_guidance.push_str(&format!(
-            " Follow this writing instruction: {}.",
+            " {} {}",
+            if lang == "nl" { "Volg deze schrijfinstructie:" } else { "Follow this writing instruction:" },
             truncate_str(global_instr, 220)
         ));
     }
@@ -1140,7 +1232,7 @@ pub fn polish_project_with_precomputed_analyses(
         if keep_existing_title {
             (
                 format!(
-                    "Technical guide writer writing strictly in {} ({}). Summarize the steps concretely without inventing details.{cover_guidance} No HTML.\nSubtitle: max 7 words in {}\nIntroduction: 1 or 2 clear sentences in {}.",
+                    "Technical guide writer writing strictly in {} ({}) with a {style_en} tone. Summarize the steps concretely without inventing details.{cover_guidance} No HTML.\nSubtitle: max 7 words in {}\nIntroduction: 1 or 2 clear sentences in {}.",
                     meta.english_name, meta.native_name, meta.english_name, meta.english_name
                 ),
                 "Subtitle:",
@@ -1148,22 +1240,31 @@ pub fn polish_project_with_precomputed_analyses(
         } else {
             (
                 format!(
-                    "Technical guide writer writing strictly in {} ({}). Summarize the steps concretely without inventing details.{cover_guidance} No HTML.\nTitle: short concrete title in {}\nSubtitle: max 7 words in {}\nIntroduction: 1 or 2 clear sentences in {}.",
+                    "Technical guide writer writing strictly in {} ({}) with a {style_en} tone. Summarize the steps concretely without inventing details.{cover_guidance} No HTML.\nTitle: short concrete title in {}\nSubtitle: max 7 words in {}\nIntroduction: 1 or 2 clear sentences in {}.",
                     meta.english_name, meta.native_name, meta.english_name, meta.english_name, meta.english_name
                 ),
                 "Title:",
             )
         }
     };
-    let mut cover_user = format!(
-        "Onderwerp: '{}'. Stappen: {}",
-        truncate_str(project.title.trim(), 72),
-        step_summary
-    );
+    let mut cover_user = if lang == "nl" {
+        format!(
+            "Onderwerp: '{}'. Stappen: {}",
+            truncate_str(project.title.trim(), 72),
+            step_summary
+        )
+    } else {
+        format!(
+            "Topic: '{}'. Steps: {}",
+            truncate_str(project.title.trim(), 72),
+            step_summary
+        )
+    };
     let proj_ctx = project.ai_context.trim();
     if !proj_ctx.is_empty() {
         cover_user.push_str(&format!(
-            "\nContext van auteur: {}",
+            "\n{}: {}",
+            if lang == "nl" { "Context van auteur" } else { "Author context" },
             truncate_str(proj_ctx, 300)
         ));
     }
@@ -1177,14 +1278,17 @@ pub fn polish_project_with_precomputed_analyses(
             &cover_sys,
             &cover_user,
             cover_prefix,
-            74,
+            150,
             step_timeout,
             has_complete_cover_lines,
             |sub| {
                 on_progress((0.88 + sub * 0.11).min(0.99), cover_label.clone());
             },
         ) {
-            Ok(out) if !out.timed_out || has_complete_cover_lines(&out.text) => {
+            Ok(out)
+                if (!out.timed_out && !out.hit_token_limit)
+                    || has_complete_cover_lines(&out.text) =>
+            {
                 parse_cover_lines(&out.text)
             }
             Err(e) if e == CANCELLED_ERR => return Err(e),
@@ -1197,9 +1301,10 @@ pub fn polish_project_with_precomputed_analyses(
     let final_title = if keep_existing_title {
         None
     } else {
+        let base_t = if lang == "nl" { baseline.title } else { None };
         cov_title
             .filter(|t| is_valid_output_for_lang(t, 3, lang) && t.chars().count() <= 72)
-            .or(baseline.title)
+            .or(base_t)
     };
     let final_sub = cov_sub
         .filter(|s| {
@@ -1207,11 +1312,11 @@ pub fn polish_project_with_precomputed_analyses(
                 && s.chars().count() <= 92
                 && !s.eq_ignore_ascii_case(project.title.trim())
         })
-        .or(baseline.subtitle);
+        .or_else(|| if lang == "nl" { baseline.subtitle } else { None });
     let final_intro = cov_intro
         .filter(|s| is_valid_output_for_lang(s, min_intro_len, lang))
         .map(ensure_sentence_end)
-        .or(baseline.introduction);
+        .or_else(|| if lang == "nl" { baseline.introduction } else { None });
 
     on_progress(1.0, "Foto's gecontroleerd en teksten verbeterd!".to_string());
 
@@ -1270,7 +1375,8 @@ and third 'Tip:' — write literally 'Tip: none' for routine clicks; only includ
         && title != "Nieuwe opname"
     {
         sys.push_str(&format!(
-            "\nOnderwerp van de handleiding: {}.",
+            "\n{}: {}.",
+            if lang == "nl" { "Onderwerp van de handleiding" } else { "Guide topic" },
             truncate_str(title, 80)
         ));
     }
@@ -1278,7 +1384,8 @@ and third 'Tip:' — write literally 'Tip: none' for routine clicks; only includ
     let ai_ctx = project.ai_context.trim();
     if !ai_ctx.is_empty() {
         sys.push_str(&format!(
-            "\nContext en doel van de auteur: {}",
+            "\n{}: {}",
+            if lang == "nl" { "Context en doel van de auteur" } else { "Author context and goal" },
             truncate_str(ai_ctx, 320)
         ));
     }
@@ -1286,7 +1393,8 @@ and third 'Tip:' — write literally 'Tip: none' for routine clicks; only includ
     let custom = cfg.custom_instructions.trim();
     if !custom.is_empty() {
         sys.push_str(&format!(
-            "\nVaste schrijfinstructies: {}",
+            "\n{}: {}",
+            if lang == "nl" { "Vaste schrijfinstructies" } else { "Writing instructions" },
             truncate_str(custom, 260)
         ));
     }
@@ -1333,73 +1441,159 @@ fn build_step_user_prompt(
     cur_screen: Option<&str>,
     prev_title: Option<&str>,
     next_screen: Option<&str>,
+    lang: &str,
 ) -> String {
+    let is_nl = lang == "nl";
     let app = truncate_str(step.ui_info.app_name.trim(), 40);
-    let typed_shown = format_typed_for_prompt(step);
+    let typed_shown = format_typed_for_prompt(step, lang);
     let ctrl_nl = crate::model::control_type_to_nl(&step.ui_info.control_type);
+    let ctrl_en = match step.ui_info.control_type.as_str() {
+        "Button" => "the button",
+        "Edit" => "the input field",
+        "MenuItem" => "the menu item",
+        "TabItem" => "the tab",
+        "CheckBox" => "the checkbox",
+        "RadioButton" => "the option",
+        "ComboBox" => "the dropdown",
+        "Hyperlink" => "the link",
+        "ListItem" => "the list item",
+        "TreeItem" => "the item",
+        "SplitButton" => "the split button",
+        "DataItem" => "the cell",
+        "Document" => "the document",
+        _ => "",
+    };
 
     let mut lines: Vec<String> = Vec::with_capacity(8);
-    lines.push(format!("Stap {} van {}", step_idx + 1, total_steps));
+    if is_nl {
+        lines.push(format!("Stap {} van {}", step_idx + 1, total_steps));
+    } else {
+        lines.push(format!("Step {} of {}", step_idx + 1, total_steps));
+    }
 
-    let action_fact = match step.kind {
-        StepKind::LeftClick => {
-            if !eff_label.is_empty() {
-                if !ctrl_nl.is_empty() {
-                    format!("Klik op {ctrl_nl} '{eff_label}'")
+    let action_fact = if is_nl {
+        match step.kind {
+            StepKind::LeftClick => {
+                if !eff_label.is_empty() {
+                    if !ctrl_nl.is_empty() {
+                        format!("Klik op {ctrl_nl} '{eff_label}'")
+                    } else {
+                        format!("Klik op '{eff_label}'")
+                    }
+                } else if !ctrl_nl.is_empty() {
+                    format!("Klik op {ctrl_nl} op de gemarkeerde plek")
                 } else {
-                    format!("Klik op '{eff_label}'")
+                    "Klik op de gemarkeerde plek op het scherm".to_string()
                 }
-            } else if !ctrl_nl.is_empty() {
-                format!("Klik op {ctrl_nl} op de gemarkeerde plek")
-            } else {
-                "Klik op de gemarkeerde plek op het scherm".to_string()
             }
-        }
-        StepKind::RightClick => {
-            if !eff_label.is_empty() {
-                format!("Klik met de rechtermuisknop op '{eff_label}'")
-            } else {
-                "Klik met de rechtermuisknop op de gemarkeerde plek".to_string()
-            }
-        }
-        StepKind::DoubleClick => {
-            if !eff_label.is_empty() {
-                format!("Dubbelklik op '{eff_label}'")
-            } else {
-                "Dubbelklik op de gemarkeerde plek".to_string()
-            }
-        }
-        StepKind::TypeText => match (eff_label.is_empty(), typed_shown.as_deref()) {
-            (false, Some(t)) => format!("Typ '{t}' in het veld '{eff_label}'"),
-            (false, None) => format!("Vul het veld '{eff_label}' in"),
-            (true, Some(t)) => format!("Typ '{t}' in het invoerveld"),
-            (true, None) => "Vul tekst in het invoerveld in".to_string(),
-        },
-        StepKind::Shortcut => {
-            let k = typed_shown.as_deref().unwrap_or("een sneltoets");
-            let k_low = k.to_lowercase();
-            let clip = if step.mask_typed_text || step.ui_info.is_password {
-                None
-            } else {
-                step.clipboard_text
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| truncate_str(s, 64))
-            };
-            match (k_low.as_str(), clip) {
-                ("ctrl + c", Some(c)) => format!("Kopieer '{c}' met sneltoets {k}"),
-                ("ctrl + x", Some(c)) => format!("Knip '{c}' met sneltoets {k}"),
-                ("ctrl + v", Some(c)) if !eff_label.is_empty() => {
-                    format!("Plak '{c}' in het veld '{eff_label}' met sneltoets {k}")
+            StepKind::RightClick => {
+                if !eff_label.is_empty() {
+                    format!("Klik met de rechtermuisknop op '{eff_label}'")
+                } else {
+                    "Klik met de rechtermuisknop op de gemarkeerde plek".to_string()
                 }
-                ("ctrl + v", Some(c)) => format!("Plak '{c}' met sneltoets {k}"),
-                _ => format!("Druk op sneltoets {k}"),
             }
+            StepKind::DoubleClick => {
+                if !eff_label.is_empty() {
+                    format!("Dubbelklik op '{eff_label}'")
+                } else {
+                    "Dubbelklik op de gemarkeerde plek".to_string()
+                }
+            }
+            StepKind::TypeText => match (eff_label.is_empty(), typed_shown.as_deref()) {
+                (false, Some(t)) => format!("Typ '{t}' in het veld '{eff_label}'"),
+                (false, None) => format!("Vul het veld '{eff_label}' in"),
+                (true, Some(t)) => format!("Typ '{t}' in het invoerveld"),
+                (true, None) => "Vul tekst in het invoerveld in".to_string(),
+            },
+            StepKind::Shortcut => {
+                let k = typed_shown.as_deref().unwrap_or("een sneltoets");
+                let k_low = k.to_lowercase();
+                let clip = if step.mask_typed_text || step.ui_info.is_password {
+                    None
+                } else {
+                    step.clipboard_text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| truncate_str(s, 64))
+                };
+                match (k_low.as_str(), clip) {
+                    ("ctrl + c", Some(c)) => format!("Kopieer '{c}' met sneltoets {k}"),
+                    ("ctrl + x", Some(c)) => format!("Knip '{c}' met sneltoets {k}"),
+                    ("ctrl + v", Some(c)) if !eff_label.is_empty() => {
+                        format!("Plak '{c}' in het veld '{eff_label}' met sneltoets {k}")
+                    }
+                    ("ctrl + v", Some(c)) => format!("Plak '{c}' met sneltoets {k}"),
+                    _ => format!("Druk op sneltoets {k}"),
+                }
+            }
+            StepKind::ManualNote => format!("Toelichting: {}", truncate_str(step.title.trim(), 64)),
         }
-        StepKind::ManualNote => format!("Toelichting: {}", truncate_str(step.title.trim(), 64)),
+    } else {
+        match step.kind {
+            StepKind::LeftClick => {
+                if !eff_label.is_empty() {
+                    if !ctrl_en.is_empty() {
+                        format!("Click {ctrl_en} '{eff_label}'")
+                    } else {
+                        format!("Click '{eff_label}'")
+                    }
+                } else if !ctrl_en.is_empty() {
+                    format!("Click {ctrl_en} at the highlighted spot")
+                } else {
+                    "Click the highlighted area on screen".to_string()
+                }
+            }
+            StepKind::RightClick => {
+                if !eff_label.is_empty() {
+                    format!("Right-click '{eff_label}'")
+                } else {
+                    "Right-click the highlighted area".to_string()
+                }
+            }
+            StepKind::DoubleClick => {
+                if !eff_label.is_empty() {
+                    format!("Double-click '{eff_label}'")
+                } else {
+                    "Double-click the highlighted item".to_string()
+                }
+            }
+            StepKind::TypeText => match (eff_label.is_empty(), typed_shown.as_deref()) {
+                (false, Some(t)) => format!("Type '{t}' into the '{eff_label}' field"),
+                (false, None) => format!("Fill in the '{eff_label}' field"),
+                (true, Some(t)) => format!("Type '{t}' into the input field"),
+                (true, None) => "Enter text in the input field".to_string(),
+            },
+            StepKind::Shortcut => {
+                let k = typed_shown.as_deref().unwrap_or("the keyboard shortcut");
+                let k_low = k.to_lowercase();
+                let clip = if step.mask_typed_text || step.ui_info.is_password {
+                    None
+                } else {
+                    step.clipboard_text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| truncate_str(s, 64))
+                };
+                match (k_low.as_str(), clip) {
+                    ("ctrl + c", Some(c)) => format!("Copy '{c}' using shortcut {k}"),
+                    ("ctrl + x", Some(c)) => format!("Cut '{c}' using shortcut {k}"),
+                    ("ctrl + v", Some(c)) if !eff_label.is_empty() => {
+                        format!("Paste '{c}' into '{eff_label}' using shortcut {k}")
+                    }
+                    ("ctrl + v", Some(c)) => format!("Paste '{c}' using shortcut {k}"),
+                    _ => format!("Press shortcut {k}"),
+                }
+            }
+            StepKind::ManualNote => format!("Note: {}", truncate_str(step.title.trim(), 64)),
+        }
     };
-    lines.push(format!("Actie: {action_fact}"));
+    lines.push(format!(
+        "{}: {action_fact}",
+        if is_nl { "Actie" } else { "Action" }
+    ));
 
     if !an.context_snippets.is_empty() {
         let nearby: Vec<String> = an
@@ -1413,43 +1607,67 @@ fn build_step_user_prompt(
             .filter(|s| !s.is_empty())
             .collect();
         if !nearby.is_empty() {
-            lines.push(format!("Zichtbaar rond klikpunt: {}", nearby.join(", ")));
+            lines.push(format!(
+                "{}: {}",
+                if is_nl { "Zichtbaar rond klikpunt" } else { "Visible near click" },
+                nearby.join(", ")
+            ));
         }
     }
 
     match (cur_screen, app.is_empty()) {
         (Some(scr), false) if !scr.eq_ignore_ascii_case(&app) => {
-            lines.push(format!("Scherm: {scr} (in {app})"));
+            lines.push(format!(
+                "{}: {scr} (in {app})",
+                if is_nl { "Scherm" } else { "Screen" }
+            ));
         }
         (Some(scr), _) => {
-            lines.push(format!("Scherm: {scr}"));
+            lines.push(format!(
+                "{}: {scr}",
+                if is_nl { "Scherm" } else { "Screen" }
+            ));
         }
         (None, false) => {
-            lines.push(format!("Programma: {app}"));
+            lines.push(format!(
+                "{}: {app}",
+                if is_nl { "Programma" } else { "Application" }
+            ));
         }
         (None, true) => {}
     }
 
     if let Some(prev) = prev_title.filter(|p| !p.trim().is_empty()) {
-        lines.push(format!("Vorige stap: {}", truncate_str(prev.trim(), 52)));
+        lines.push(format!(
+            "{}: {}",
+            if is_nl { "Vorige stap" } else { "Previous step" },
+            truncate_str(prev.trim(), 52)
+        ));
     }
 
     if let Some(next_scr) = next_screen {
         lines.push(format!(
-            "Volgend scherm: '{}'",
+            "{}: '{}'",
+            if is_nl { "Volgend scherm" } else { "Next screen" },
             truncate_str(next_scr, 56)
         ));
     }
 
     if !is_auto_generated_description(step) {
         lines.push(format!(
-            "Extra toelichting van auteur: {}",
+            "{}: {}",
+            if is_nl { "Extra toelichting van auteur" } else { "Author note" },
             truncate_str(step.description.trim(), 160)
         ));
     }
     if !step.tip.trim().is_empty() {
         lines.push(format!(
-            "Bestaande tip van auteur (verbeter of behoud): {}",
+            "{}: {}",
+            if is_nl {
+                "Bestaande tip van auteur (verbeter of behoud)"
+            } else {
+                "Existing author tip (keep or improve)"
+            },
             truncate_str(step.tip.trim(), 140)
         ));
     }
@@ -1469,7 +1687,11 @@ fn is_mostly_uppercase(s: &str) -> bool {
 fn ensure_sentence_end(mut s: String) -> String {
     let t = s.trim().to_string();
     s = t;
-    if !s.is_empty() && !s.ends_with('.') && !s.ends_with('!') && !s.ends_with('?') {
+    let ends_punct = s
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '؟'));
+    if !s.is_empty() && !ends_punct {
         s.push('.');
     }
     s
@@ -1522,7 +1744,7 @@ fn description_matches_action(desc: &str, eff_label: &str, typed: Option<&str>) 
 
 fn is_valid_output_for_lang(s: &str, min_len: usize, lang: &str) -> bool {
     let t = s.trim();
-    if t.chars().count() < min_len {
+    if t.chars().count() < min_len || t.contains('\u{FFFD}') {
         return false;
     }
     let low = t.to_lowercase();
@@ -1601,8 +1823,8 @@ fn strip_key_prefix<'a>(line: &'a str, keys: &[&str]) -> Option<&'a str> {
         // ASCII case-insensitive prefix match guaranteed to land on exact char boundary
         if let Some(head) = trimmed.get(..k.len()) {
             if head.eq_ignore_ascii_case(k) {
-                let rest = &trimmed[k.len()..];
-                if let Some(after_colon) = rest.trim_start().strip_prefix(':') {
+                let rest = trimmed[k.len()..].trim_start();
+                if let Some(after_colon) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('：')) {
                     return Some(after_colon.trim());
                 }
             }
@@ -1628,7 +1850,7 @@ fn clean_tip_line(raw: &str) -> String {
 fn is_empty_tip_sentinel(raw: &str) -> bool {
     let low = raw
         .trim()
-        .trim_end_matches(['.', '!', ':'])
+        .trim_end_matches(['.', '!', ':', '。', '！', '：'])
         .trim()
         .to_lowercase();
     low.is_empty()
@@ -1642,6 +1864,22 @@ fn is_empty_tip_sentinel(raw: &str) -> bool {
                 | "niet nodig"
                 | "niet van toepassing"
                 | "none"
+                | "no tip"
+                | "no tip needed"
+                | "not needed"
+                | "not applicable"
+                | "n/a"
+                | "na"
+                | "keine"
+                | "kein tipp"
+                | "aucun"
+                | "aucune"
+                | "ninguno"
+                | "ninguna"
+                | "无"
+                | "没有"
+                | "なし"
+                | "없음"
                 | "-"
                 | "—"
         )
@@ -1757,15 +1995,16 @@ fn parse_step_lines(raw: &str) -> (Option<String>, Option<String>, Option<String
 
     if let Some(ref mut t) = title {
         let lower = t.to_lowercase();
-        if lower.starts_with("stap ") {
-            if let Some(colon) = t.find(':') {
-                let after = t[colon + 1..].trim().to_string();
+        if lower.starts_with("stap ") || lower.starts_with("step ") {
+            if let Some(colon) = t.find(':').or_else(|| t.find('：')) {
+                let colon_len = t[colon..].chars().next().map_or(1, char::len_utf8);
+                let after = t[colon + colon_len..].trim().to_string();
                 if !after.is_empty() {
                     *t = after;
                 }
             }
         }
-        *t = t.trim_end_matches('.').trim().to_string();
+        *t = t.trim_end_matches(['.', '。']).trim().to_string();
     }
 
     (title, desc, tip)
@@ -1949,6 +2188,7 @@ mod tests {
             scr.as_deref(),
             Some("Open Reddit News"),
             Some("Deadline Artikel"),
+            "nl",
         );
         assert!(user.contains("Stap 4 van 5"));
         assert!(user.contains("Zichtbaar rond klikpunt: Michael Caine Dies: Oscar-Winning Star, News"));
@@ -1958,6 +2198,7 @@ mod tests {
         assert!(!is_valid_dutch_output("De schermnaam toont iets | BTW.", 10));
         assert!(is_empty_tip_sentinel("geen"));
         assert!(is_empty_tip_sentinel("Geen tip nodig."));
+        assert!(is_empty_tip_sentinel("No tip needed."));
         assert!(!is_empty_tip_sentinel("De inlogcode verloopt na 10 minuten."));
 
         // Verify copy/paste clipboard context flows into both automatic Dutch copy and LLM prompt
@@ -1969,7 +2210,7 @@ mod tests {
         let (ct, cd) = Step::build_shortcut_text_nl("Ctrl + C", &copy_step.ui_info, Some("484039"), false);
         assert!(ct.contains("484039"));
         assert!(cd.contains("484039") && cd.contains("Ctrl + C"));
-        let copy_prompt = build_step_user_prompt(0, 2, &copy_step, "", &ScreenshotAnalysis::default(), None, None, None);
+        let copy_prompt = build_step_user_prompt(0, 2, &copy_step, "", &ScreenshotAnalysis::default(), None, None, None, "nl");
         assert!(copy_prompt.contains("Kopieer '484039'"));
     }
 

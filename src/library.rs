@@ -3,6 +3,57 @@ use chrono::{DateTime, Local};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static RESOLVED_LIBRARY_ROOT: OnceLock<(PathBuf, bool)> = OnceLock::new();
+
+fn is_dir_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".guideslide-write-check-{}.tmp", std::process::id()));
+    match fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn resolve_library_root() -> &'static (PathBuf, bool) {
+    RESOLVED_LIBRARY_ROOT.get_or_init(|| {
+        // Preferred location: user's Documents\Guideslide-Projecten
+        if let Some(docs) = directories::UserDirs::new()
+            .and_then(|u| u.document_dir().map(Path::to_path_buf))
+        {
+            let candidate = docs.join("Guideslide-Projecten");
+            if is_dir_writable(&candidate) {
+                return (candidate, false);
+            }
+        }
+        // Fallback when Windows Controlled Folder Access (Ransomware Protection) blocks Documents\:
+        // %LOCALAPPDATA%\Guideslide-Projecten is exempt from CFA and kept outside app cache so uninstalls never wipe manuals.
+        if let Some(local_base) = directories::BaseDirs::new()
+            .map(|b| b.data_local_dir().join("Guideslide-Projecten"))
+        {
+            if is_dir_writable(&local_base) {
+                return (local_base, true);
+            }
+        }
+        let fallback = directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
+            .map(|d| d.data_local_dir().join("Guideslide-Projecten"))
+            .unwrap_or_else(|| std::env::temp_dir().join("Guideslide-Projecten"));
+        let _ = fs::create_dir_all(&fallback);
+        (fallback, true)
+    })
+}
+
+/// Returns true if GuideSlide fell back to `%LOCALAPPDATA%\Guideslide-Projecten`
+/// (for instance when Windows Controlled Folder Access blocks writing to `Documents\`).
+pub fn is_using_local_fallback_library() -> bool {
+    resolve_library_root().1
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LibraryEntry {
@@ -18,10 +69,7 @@ pub struct LibraryEntry {
 }
 
 pub fn library_root_dir() -> PathBuf {
-    let dir = directories::UserDirs::new()
-        .and_then(|u| u.document_dir().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Guideslide-Projecten");
+    let dir = resolve_library_root().0.clone();
     let _ = fs::create_dir_all(&dir);
     dir
 }

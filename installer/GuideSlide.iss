@@ -5,7 +5,7 @@
 ; - Gives the user an explicit, crystal-clear Dutch choice to KEEP or DELETE their saved manuals
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.7.0"
+  #define MyAppVersion "0.7.1"
 #endif
 
 #ifndef AppExePath
@@ -70,19 +70,19 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment:
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "Maak stap-voor-stap handleidingen (100% lokaal)"
 
 [Registry]
-; Per-user Windows file associations for GuideSlide's two native portable formats (.guideslide & .gsconfig)
-Root: HKCU; Subkey: "Software\Classes\.guideslide"; ValueType: string; ValueName: ""; ValueData: "GuideSlide.Manual"; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Classes\GuideSlide.Manual"; ValueType: string; ValueName: ""; ValueData: "GuideSlide Handleiding"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\GuideSlide.Manual\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKCU; Subkey: "Software\Classes\GuideSlide.Manual\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+; Adaptive (HKA: HKCU for per-user, HKLM for /ALLUSERS) file associations for GuideSlide's portable formats
+Root: HKA; Subkey: "Software\Classes\.guideslide"; ValueType: string; ValueName: ""; ValueData: "GuideSlide.Manual"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\GuideSlide.Manual"; ValueType: string; ValueName: ""; ValueData: "GuideSlide Handleiding"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\GuideSlide.Manual\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKA; Subkey: "Software\Classes\GuideSlide.Manual\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
-Root: HKCU; Subkey: "Software\Classes\.gsconfig"; ValueType: string; ValueName: ""; ValueData: "GuideSlide.Settings"; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Classes\GuideSlide.Settings"; ValueType: string; ValueName: ""; ValueData: "GuideSlide Instellingen"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\GuideSlide.Settings\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKCU; Subkey: "Software\Classes\GuideSlide.Settings\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\.gsconfig"; ValueType: string; ValueName: ""; ValueData: "GuideSlide.Settings"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\GuideSlide.Settings"; ValueType: string; ValueName: ""; ValueData: "GuideSlide Instellingen"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\GuideSlide.Settings\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKA; Subkey: "Software\Classes\GuideSlide.Settings\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} direct starten"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} direct starten"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: IsOtaUpdate
 
 [UninstallDelete]
@@ -98,28 +98,22 @@ const
 procedure CloseRunningGuideSlide;
 var
   Wnd: HWND;
-  Attempt, ResultCode: Integer;
+  Attempt: Integer;
 begin
   if not CheckForMutexes('GuideSlideAppRunningMutex') then
     Exit;
 
-  // Ask GuideSlide to save and exit gracefully first
+  // Ask GuideSlide to save and exit gracefully via WM_CLOSE (Inno's native CloseApplications=force
+  // Restart Manager handles any remaining lock without invoking hidden taskkill.exe heuristics).
   Wnd := FindWindowByWindowName('GuideSlide — Handleiding Studio');
   if Wnd <> 0 then
     PostMessage(Wnd, WM_CLOSE, 0, 0);
 
-  for Attempt := 1 to 15 do
+  for Attempt := 1 to 18 do
   begin
     if not CheckForMutexes('GuideSlideAppRunningMutex') then
       Exit;
     Sleep(200);
-  end;
-
-  // Fallback if the window was minimized/frameless or unresponsive
-  if CheckForMutexes('GuideSlideAppRunningMutex') then
-  begin
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM Guideslide.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(400);
   end;
 end;
 

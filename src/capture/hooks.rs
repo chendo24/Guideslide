@@ -34,6 +34,7 @@ pub enum RecorderEvent {
         click_pos: Option<(f32, f32)>,
     },
     StatusMessage(String),
+    ElevatedWindowChanged(Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -55,18 +56,36 @@ enum RawHookEvent {
     KeyChar(char),
     KeyBackspace,
     KeyCommit, // Enter / Tab
+    Pause,
     Shortcut(String),
     ManualScreenshot,
-    Stop(mpsc::Sender<Vec<RecorderEvent>>),
+    Stop,
 }
 
 static GLOBAL_HOOK_TX: OnceLock<Mutex<Option<mpsc::Sender<RawHookEvent>>>> = OnceLock::new();
 static HOOK_PAUSED: AtomicBool = AtomicBool::new(false);
 static HOOK_CAPTURE_SHORTCUTS: AtomicBool = AtomicBool::new(true);
+// Track modifier keys directly inside WH_KEYBOARD_LL so GuideSlide NEVER imports GetAsyncKeyState!
+static MOD_LCTRL: AtomicBool = AtomicBool::new(false);
+static MOD_RCTRL: AtomicBool = AtomicBool::new(false);
+static MOD_LALT: AtomicBool = AtomicBool::new(false);
+static MOD_RALT: AtomicBool = AtomicBool::new(false);
+static MOD_LSHIFT: AtomicBool = AtomicBool::new(false);
+static MOD_RSHIFT: AtomicBool = AtomicBool::new(false);
+
+fn reset_hook_modifiers() {
+    MOD_LCTRL.store(false, Ordering::Relaxed);
+    MOD_RCTRL.store(false, Ordering::Relaxed);
+    MOD_LALT.store(false, Ordering::Relaxed);
+    MOD_RALT.store(false, Ordering::Relaxed);
+    MOD_LSHIFT.store(false, Ordering::Relaxed);
+    MOD_RSHIFT.store(false, Ordering::Relaxed);
+}
 
 pub struct RecorderSession {
     paused: Arc<AtomicBool>,
     hook_thread_id: Arc<AtomicU32>,
+    hook_abort: Arc<AtomicBool>,
     raw_tx: mpsc::Sender<RawHookEvent>,
     pub events_rx: mpsc::Receiver<RecorderEvent>,
     _hook_join: Option<thread::JoinHandle<()>>,
@@ -84,6 +103,7 @@ impl RecorderSession {
         let paused = Arc::new(AtomicBool::new(false));
         HOOK_PAUSED.store(false, Ordering::SeqCst);
         HOOK_CAPTURE_SHORTCUTS.store(config.capture_shortcuts, Ordering::SeqCst);
+        reset_hook_modifiers();
 
         let slot = GLOBAL_HOOK_TX.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = slot.lock() {
@@ -91,7 +111,9 @@ impl RecorderSession {
         }
 
         let hook_thread_id = Arc::new(AtomicU32::new(0));
+        let hook_abort = Arc::new(AtomicBool::new(false));
         let tid_clone = Arc::clone(&hook_thread_id);
+        let abort_clone = Arc::clone(&hook_abort);
         let worker_tx_err = event_tx.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
 
@@ -101,24 +123,43 @@ impl RecorderSession {
         let hook_join = thread::Builder::new()
             .name("guideslide-hooks".to_string())
             .spawn(move || {
-                run_windows_hook_loop(tid_clone, ready_tx, worker_tx_err, capture_typing);
+                run_windows_hook_loop(tid_clone, abort_clone, ready_tx, worker_tx_err, capture_typing);
             })
             .map_err(|e| format!("Kon hook-thread niet starten: {e}"))?;
 
         // Wait until the hook thread has created its Win32 message queue & stored its TID (prevents stop() deadlock!)
-        let _ = ready_rx.recv_timeout(Duration::from_secs(2));
+        if ready_rx.recv_timeout(Duration::from_secs(3)).is_err() {
+            hook_abort.store(true, Ordering::SeqCst);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+            post_wm_quit_to_tid(hook_thread_id.load(Ordering::SeqCst));
+            let _ = hook_join.join();
+            return Err("De Windows opname-hook startte niet op tijd.".to_string());
+        }
 
         // Thread 2: Capture & UI Automation STA Worker
-        let worker_join = thread::Builder::new()
+        let worker_join = match thread::Builder::new()
             .name("guideslide-capture-worker".to_string())
             .spawn(move || {
                 run_capture_worker(raw_rx, event_tx, config);
-            })
-            .map_err(|e| format!("Kon capture-worker niet starten: {e}"))?;
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                hook_abort.store(true, Ordering::SeqCst);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = None;
+                }
+                post_wm_quit_to_tid(hook_thread_id.load(Ordering::SeqCst));
+                let _ = hook_join.join();
+                return Err(format!("Kon capture-worker niet starten: {e}"));
+            }
+        };
 
         Ok(Self {
             paused,
             hook_thread_id,
+            hook_abort,
             raw_tx,
             events_rx,
             _hook_join: Some(hook_join),
@@ -129,6 +170,10 @@ impl RecorderSession {
     pub fn set_paused(&self, p: bool) {
         self.paused.store(p, Ordering::SeqCst);
         HOOK_PAUSED.store(p, Ordering::SeqCst);
+        reset_hook_modifiers();
+        if p {
+            let _ = self.raw_tx.send(RawHookEvent::Pause);
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -139,37 +184,25 @@ impl RecorderSession {
         let _ = self.raw_tx.send(RawHookEvent::ManualScreenshot);
     }
 
-    fn shutdown_internal(&mut self) -> Vec<RecorderEvent> {
+    fn shutdown_internal(&mut self) {
         HOOK_PAUSED.store(true, Ordering::SeqCst);
+        self.hook_abort.store(true, Ordering::SeqCst);
         if let Some(slot) = GLOBAL_HOOK_TX.get() {
             if let Ok(mut guard) = slot.lock() {
                 *guard = None;
             }
         }
-        let (flush_tx, flush_rx) = mpsc::channel::<Vec<RecorderEvent>>();
-        let _ = self.raw_tx.send(RawHookEvent::Stop(flush_tx));
+        let _ = self.raw_tx.send(RawHookEvent::Stop);
 
-        #[cfg(windows)]
-        {
-            let tid = self.hook_thread_id.load(Ordering::SeqCst);
+        let mut tid = self.hook_thread_id.load(Ordering::SeqCst);
+        for _ in 0..10 {
             if tid != 0 {
-                for _ in 0..5 {
-                    let ok = unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                            tid,
-                            windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
-                            windows::Win32::Foundation::WPARAM(0),
-                            windows::Win32::Foundation::LPARAM(0),
-                        )
-                        .is_ok()
-                    };
-                    if ok {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
+                break;
             }
+            thread::sleep(Duration::from_millis(10));
+            tid = self.hook_thread_id.load(Ordering::SeqCst);
         }
+        post_wm_quit_to_tid(tid);
 
         if let Some(h) = self._hook_join.take() {
             let _ = h.join();
@@ -177,12 +210,13 @@ impl RecorderSession {
         if let Some(w) = self._worker_join.take() {
             let _ = w.join();
         }
-        flush_rx.try_recv().unwrap_or_default()
     }
 
-    /// Stops recording, flushes any pending typing step synchronously, and returns all remaining events!
+    /// Stops recording, flushes any pending typing step strictly in FIFO order onto `event_tx`,
+    /// joins both worker threads, and returns any events remaining in `self.events_rx`.
     pub fn stop(mut self) -> Vec<RecorderEvent> {
-        let mut remaining = self.shutdown_internal();
+        self.shutdown_internal();
+        let mut remaining = Vec::new();
         while let Ok(evt) = self.events_rx.try_recv() {
             remaining.push(evt);
         }
@@ -193,9 +227,45 @@ impl RecorderSession {
 impl Drop for RecorderSession {
     fn drop(&mut self) {
         if self._hook_join.is_some() || self._worker_join.is_some() {
-            let _ = self.shutdown_internal();
+            self.shutdown_internal();
         }
     }
+}
+
+fn post_wm_quit_to_tid(tid: u32) {
+    #[cfg(windows)]
+    if tid != 0 {
+        for _ in 0..5 {
+            let ok = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                    tid,
+                    windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                )
+                .is_ok()
+            };
+            if ok {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn save_fast_png(img: &image::RgbaImage, path: &std::path::Path) -> Result<(), String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let file = fs::File::create(path).map_err(|e| e.to_string())?;
+    let writer = std::io::BufWriter::new(file);
+    let enc = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::NoFilter);
+    enc.write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|e| e.to_string())
 }
 
 struct LastClickState {
@@ -223,6 +293,8 @@ fn run_capture_worker(
     let mut typing_focus: Option<(UiElementInfo, MonitorRect)> = None;
     let mut latest_typing_shot: Option<(CapturedScreen, Instant)> = None;
     let mut typing_shot_dirty = false;
+    let mut last_elevated_app: Option<String> = None;
+    let mut last_elev_check = Instant::now() - Duration::from_secs(1);
 
     let flush_typing = |typing_buf: &mut String,
                         typing_last_key: &mut Option<Instant>,
@@ -253,24 +325,30 @@ fn run_capture_worker(
         *typing_last_key = None;
         *typing_is_password = false;
 
-        // When committing via Enter/Tab/MouseDown, prefer our off-hook rolling pre-submit capture
-        // (or take an immediate capture off-hook if none cached yet) so typed text is cleanly frozen!
-        let cap_opt = if prefer_cached_shot {
+        // Never capture a live screen while recording is PAUSED (privacy guard)!
+        let is_paused_now = HOOK_PAUSED.load(Ordering::SeqCst);
+        let cap_opt = if is_paused_now {
+            cached_shot
+        } else if prefer_cached_shot {
             cached_shot.or_else(|| capture_foreground_monitor().ok())
         } else {
             capture_foreground_monitor().ok().or(cached_shot)
         };
 
-        // Resolve the sharpest input-field UI info: prefer the focused input captured at the start of typing
-        // (before Enter navigation or autocomplete popups shift focus), falling back to current focus.
+        // Always inspect live focus too so a Tab-to-password transition is NEVER missed by a stale start_focus!
         let resolve_focus_ui = |monitor: MonitorRect| -> UiElementInfo {
+            let live = uia.inspect_focused(monitor);
+            if live.is_password {
+                return live;
+            }
             if let Some((sf, sf_mon)) = &start_focus {
                 let same_mon = sf_mon.left == monitor.left && sf_mon.top == monitor.top;
                 if same_mon && sf.element_rect.is_some() {
-                    return sf.clone();
+                    let mut merged = sf.clone();
+                    merged.is_password = merged.is_password || live.is_password;
+                    return merged;
                 }
             }
-            let live = uia.inspect_focused(monitor);
             if live.element_rect.is_some() {
                 return live;
             }
@@ -280,16 +358,27 @@ fn run_capture_worker(
                     if merged.window_rect.is_none() {
                         merged.window_rect = live.window_rect;
                     }
+                    merged.is_password = merged.is_password || live.is_password;
                     return merged;
                 }
             }
             live
         };
 
-        // If user just clicked an Edit/ComboBox/Document right before typing, upgrade that click step
-        // AND replace its screenshot with the fresh post-typing capture so the typed text is visible!
+        // Only merge into the previous click step if it's on the SAME monitor & SAME app!
+        let cur_mon = cap_opt.as_ref().map(|c| c.monitor);
         let can_merge = last_click.as_ref().is_some_and(|lc| {
+            let same_monitor = cur_mon.map_or(true, |m| {
+                lc.x >= m.left && lc.x < m.left + m.width && lc.y >= m.top && lc.y < m.top + m.height
+            });
+            let same_app = start_focus.as_ref().map_or(true, |(sf, _)| {
+                lc.ui_info.app_name.is_empty()
+                    || sf.app_name.is_empty()
+                    || lc.ui_info.app_name.eq_ignore_ascii_case(&sf.app_name)
+            });
             !lc.right_click
+                && same_monitor
+                && same_app
                 && lc.time.elapsed() < Duration::from_secs(30)
                 && matches!(
                     lc.ui_info.control_type.as_str(),
@@ -338,7 +427,7 @@ fn run_capture_worker(
 
                     let rel_path = format!("screenshots/step_{}_typed.png", &lc.step_id[..8]);
                     let full_path = config.project_dir.join(&rel_path);
-                    if cap.image.save(&full_path).is_ok() {
+                    if save_fast_png(&cap.image, &full_path).is_ok() {
                         new_shot = Some((rel_path, cap.image.width(), cap.image.height()));
                     }
                 } else {
@@ -393,7 +482,7 @@ fn run_capture_worker(
             let step_id = Uuid::new_v4().to_string();
             let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
             let full_path = config.project_dir.join(&rel_path);
-            let _ = cap.image.save(&full_path);
+            let _ = save_fast_png(&cap.image, &full_path);
 
             let click_pos = ui_info.element_rect.map(typing_focus_point);
             let mut blur_rects = Vec::new();
@@ -435,8 +524,8 @@ fn run_capture_worker(
         // Fast 140ms tick lets us take an off-hook rolling screenshot while typing (zero GDI inside LL hooks!)
         // and flush idle typing bursts automatically after ~1.8 seconds.
         match raw_rx.recv_timeout(Duration::from_millis(140)) {
-            Ok(RawHookEvent::Stop(flush_tx)) => {
-                let (tmp_tx, tmp_rx) = mpsc::channel::<RecorderEvent>();
+            Ok(RawHookEvent::Stop) => {
+                // Flush directly onto the SAME `event_tx` so FIFO order is strictly preserved!
                 flush_typing(
                     &mut typing_buf,
                     &mut typing_last_key,
@@ -445,14 +534,31 @@ fn run_capture_worker(
                     &mut latest_typing_shot,
                     &mut typing_shot_dirty,
                     &mut last_click,
-                    false,
+                    true,
                     &uia,
-                    &tmp_tx,
+                    &event_tx,
                     &config,
                 );
-                let flushed: Vec<RecorderEvent> = tmp_rx.try_iter().collect();
-                let _ = flush_tx.send(flushed);
                 break;
+            }
+            Ok(RawHookEvent::Pause) => {
+                // Immediately flush any in-progress typing using ONLY cached_shot (never captures post-pause screen!)
+                if !typing_buf.is_empty() || typing_is_password {
+                    flush_typing(
+                        &mut typing_buf,
+                        &mut typing_last_key,
+                        &mut typing_is_password,
+                        &mut typing_focus,
+                        &mut latest_typing_shot,
+                        &mut typing_shot_dirty,
+                        &mut last_click,
+                        true,
+                        &uia,
+                        &event_tx,
+                        &config,
+                    );
+                }
+                last_click = None;
             }
             Ok(RawHookEvent::KeyChar(ch)) => {
                 if foreground_window_pid() == my_pid {
@@ -505,7 +611,7 @@ fn run_capture_worker(
             Ok(RawHookEvent::KeyCommit) => {
                 if !typing_buf.is_empty() || typing_is_password {
                     // Refresh one quick off-hook capture if user typed since last rolling snapshot
-                    if typing_shot_dirty {
+                    if typing_shot_dirty && !HOOK_PAUSED.load(Ordering::SeqCst) {
                         if let Ok(cap) = capture_foreground_monitor() {
                             latest_typing_shot = Some((cap, Instant::now()));
                         }
@@ -524,6 +630,8 @@ fn run_capture_worker(
                         &config,
                     );
                 }
+                // Always clear stale last_click on Enter/Tab so Tabbing out of a field never mis-merges!
+                last_click = None;
             }
             Ok(RawHookEvent::Shortcut(keys)) => {
                 if foreground_window_pid() == my_pid {
@@ -556,6 +664,12 @@ fn run_capture_worker(
                 if let Ok(cap) = capture_foreground_monitor() {
                     last_active_monitor = Some(cap.monitor);
                     let mut ui_info = uia.inspect_focused(cap.monitor);
+                    let last_was_pw = last_click.as_ref().is_some_and(|lc| {
+                        lc.time.elapsed() < Duration::from_secs(20) && lc.ui_info.is_password
+                    });
+                    if is_paste && last_was_pw {
+                        ui_info.is_password = true;
+                    }
                     let mask_clip = ui_info.is_password;
                     let clipboard_text = if (is_copy_or_cut || is_paste) && !mask_clip {
                         read_clipboard_text_trimmed()
@@ -667,20 +781,27 @@ fn run_capture_worker(
                 } else {
                     capture_foreground_monitor()
                 };
-                if let Ok(cap) = cap_res {
-                    let step_id = Uuid::new_v4().to_string();
-                    let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
-                    let _ = cap.image.save(config.project_dir.join(&rel_path));
-                    let mut step = Step::new_manual(
-                        "Handmatige schermopname",
-                        "Voeg hier je uitleg toe voor dit scherm.",
-                    );
-                    step.id = step_id;
-                    step.screenshot_file = Some(rel_path);
-                    step.image_width = cap.image.width();
-                    step.image_height = cap.image.height();
-                    step.duration_secs = 4.0;
-                    let _ = event_tx.send(RecorderEvent::NewStep(step));
+                match cap_res {
+                    Ok(cap) => {
+                        let step_id = Uuid::new_v4().to_string();
+                        let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
+                        let _ = save_fast_png(&cap.image, &config.project_dir.join(&rel_path));
+                        let mut step = Step::new_manual(
+                            "Handmatige schermopname",
+                            "Voeg hier je uitleg toe voor dit scherm.",
+                        );
+                        step.id = step_id;
+                        step.screenshot_file = Some(rel_path);
+                        step.image_width = cap.image.width();
+                        step.image_height = cap.image.height();
+                        step.duration_secs = 4.0;
+                        let _ = event_tx.send(RecorderEvent::NewStep(step));
+                    }
+                    Err(e) => {
+                        let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
+                            "Kon geen schermopname maken (mogelijk een beveiligd Windows-scherm): {e}"
+                        )));
+                    }
                 }
             }
             Ok(RawHookEvent::MouseDown {
@@ -692,6 +813,9 @@ fn run_capture_worker(
                 // Ignore clicks on Guideslide itself!
                 if window_pid_at(x, y) == my_pid {
                     continue;
+                }
+                if last_elevated_app.take().is_some() {
+                    let _ = event_tx.send(RecorderEvent::ElevatedWindowChanged(None));
                 }
 
                 // Flush any pending typed text BEFORE recording the new click
@@ -762,7 +886,7 @@ fn run_capture_worker(
                 let step_id = Uuid::new_v4().to_string();
                 let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
                 let full_path = config.project_dir.join(&rel_path);
-                if let Err(e) = cap.image.save(&full_path) {
+                if let Err(e) = save_fast_png(&cap.image, &full_path) {
                     let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
                         "Kon screenshot niet opslaan: {e}"
                     )));
@@ -814,6 +938,25 @@ fn run_capture_worker(
                 let _ = event_tx.send(RecorderEvent::NewStep(step));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if HOOK_PAUSED.load(Ordering::SeqCst) {
+                    continue;
+                }
+                // Detect when the user focuses an elevated (Administrator) window while GuideSlide
+                // runs as a standard user — Windows UIPI blocks low-level hooks on elevated apps,
+                // so we show a calm live hint and keep `last_active_monitor` updated for manual shots!
+                if !crate::capture::elevation::is_current_process_elevated()
+                    && last_elev_check.elapsed() >= Duration::from_millis(350)
+                {
+                    last_elev_check = Instant::now();
+                    let cur_elev = crate::capture::elevation::foreground_elevated_app_name();
+                    if cur_elev.is_some() {
+                        last_active_monitor = Some(foreground_monitor_rect());
+                    }
+                    if cur_elev != last_elevated_app {
+                        last_elevated_app = cur_elev.clone();
+                        let _ = event_tx.send(RecorderEvent::ElevatedWindowChanged(cur_elev));
+                    }
+                }
                 if typing_shot_dirty && (!typing_buf.is_empty() || typing_is_password) {
                     if let Ok(cap) = capture_foreground_monitor() {
                         latest_typing_shot = Some((cap, Instant::now()));
@@ -860,10 +1003,15 @@ fn synth_input_rect_around_click(x: i32, y: i32, monitor: MonitorRect) -> Option
     {
         return None;
     }
-    let box_w = ((monitor.width as f32 * 0.22).round() as i32).clamp(220, 420);
-    let box_h = 44;
-    let bx = (x - box_w / 2).clamp(monitor.left, monitor.left + monitor.width - box_w);
-    let by = (y - box_h / 2).clamp(monitor.top, monitor.top + monitor.height - box_h);
+    let box_w = ((monitor.width as f32 * 0.22).round() as i32)
+        .clamp(1, monitor.width.max(1))
+        .min(420)
+        .max(220.min(monitor.width.max(1)));
+    let box_h = 44.min(monitor.height.max(1));
+    let max_x = (monitor.left + monitor.width - box_w).max(monitor.left);
+    let max_y = (monitor.top + monitor.height - box_h).max(monitor.top);
+    let bx = (x - box_w / 2).clamp(monitor.left, max_x);
+    let by = (y - box_h / 2).clamp(monitor.top, max_y);
     NormRect::from_pixels(
         bx - monitor.left,
         by - monitor.top,
@@ -877,6 +1025,7 @@ fn synth_input_rect_around_click(x: i32, y: i32, monitor: MonitorRect) -> Option
 #[cfg(windows)]
 fn run_windows_hook_loop(
     tid_out: Arc<AtomicU32>,
+    abort_flag: Arc<AtomicBool>,
     ready_tx: mpsc::SyncSender<()>,
     event_tx: mpsc::Sender<RecorderEvent>,
     capture_typing: bool,
@@ -885,9 +1034,20 @@ fn run_windows_hook_loop(
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx, MSG, PM_NOREMOVE,
+        GetMessageW, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, MSG, PM_NOREMOVE,
         WH_KEYBOARD_LL, WH_MOUSE_LL,
     };
+
+    struct HookGuard(Option<HHOOK>);
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+            }
+        }
+    }
 
     unsafe {
         let mut msg = MSG::default();
@@ -899,6 +1059,7 @@ fn run_windows_hook_loop(
 
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0);
+        let _mouse_guard = HookGuard(mouse_hook.as_ref().ok().copied());
         // Only register WH_KEYBOARD_LL when the user explicitly consented to typing/shortcut recognition!
         let kb_hook = if capture_typing {
             Some(SetWindowsHookExW(
@@ -910,6 +1071,7 @@ fn run_windows_hook_loop(
         } else {
             None
         };
+        let _kb_guard = HookGuard(kb_hook.and_then(|r| r.ok()));
         let _ = ready_tx.try_send(());
 
         if mouse_hook.is_err() {
@@ -918,14 +1080,10 @@ fn run_windows_hook_loop(
             ));
         }
 
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {}
-
-        if let Ok(h) = mouse_hook {
-            let _ = UnhookWindowsHookEx(h);
-        }
-        if let Some(Ok(h)) = kb_hook {
-            let _ = UnhookWindowsHookEx(h);
-        }
+        // Strict `> 0` check: GetMessageW returns -1 on error (which `.as_bool()` treated as true -> 100% CPU spin!)
+        while !abort_flag.load(Ordering::SeqCst)
+            && GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0
+        {}
     }
 }
 
@@ -964,30 +1122,61 @@ unsafe extern "system" fn low_level_keyboard_proc(
     l_param: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetKeyState, ToUnicode, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
-        VK_ESCAPE, VK_F1, VK_F12, VK_MENU, VK_RETURN, VK_RMENU, VK_SHIFT, VK_TAB,
+        GetKeyState, GetKeyboardLayout, ToUnicodeEx, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
+        VK_ESCAPE, VK_F1, VK_F12, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL,
+        VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_TAB,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_SYSKEYDOWN,
+        CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, KBDLLHOOKSTRUCT, WM_KEYDOWN,
+        WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
-    if n_code >= 0 && !HOOK_PAUSED.load(Ordering::Relaxed) {
+    if n_code >= 0 {
         let msg = w_param.0 as u32;
-        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            let info = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
-            let vk = info.vkCode as u16;
+        let info = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
+        let vk = info.vkCode as u16;
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-            let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-            let ralt = (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
-            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+        // Always keep modifier tracking in sync even across pause toggles (zero GetAsyncKeyState import!)
+        if is_down || is_up {
+            match vk {
+                v if v == VK_LCONTROL.0 => MOD_LCTRL.store(is_down, Ordering::Relaxed),
+                v if v == VK_RCONTROL.0 => MOD_RCTRL.store(is_down, Ordering::Relaxed),
+                v if v == VK_CONTROL.0 => {
+                    MOD_LCTRL.store(is_down, Ordering::Relaxed);
+                    MOD_RCTRL.store(is_down, Ordering::Relaxed);
+                }
+                v if v == VK_LMENU.0 => MOD_LALT.store(is_down, Ordering::Relaxed),
+                v if v == VK_RMENU.0 => MOD_RALT.store(is_down, Ordering::Relaxed),
+                v if v == VK_MENU.0 => {
+                    MOD_LALT.store(is_down, Ordering::Relaxed);
+                    MOD_RALT.store(is_down, Ordering::Relaxed);
+                }
+                v if v == VK_LSHIFT.0 => MOD_LSHIFT.store(is_down, Ordering::Relaxed),
+                v if v == VK_RSHIFT.0 => MOD_RSHIFT.store(is_down, Ordering::Relaxed),
+                v if v == VK_SHIFT.0 => {
+                    MOD_LSHIFT.store(is_down, Ordering::Relaxed);
+                    MOD_RSHIFT.store(is_down, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+
+        if is_down && !HOOK_PAUSED.load(Ordering::Relaxed) {
+            let ctrl = MOD_LCTRL.load(Ordering::Relaxed) || MOD_RCTRL.load(Ordering::Relaxed);
+            let alt = MOD_LALT.load(Ordering::Relaxed) || MOD_RALT.load(Ordering::Relaxed);
+            let ralt = MOD_RALT.load(Ordering::Relaxed);
+            let shift = MOD_LSHIFT.load(Ordering::Relaxed) || MOD_RSHIFT.load(Ordering::Relaxed);
             let caps_on = (GetKeyState(VK_CAPITAL.0 as i32) & 0x0001) != 0;
             // On Dutch/European layouts, AltGr sets Ctrl+Alt (or Right-Alt) to type €, @, é, ë, {, }
             let is_altgr = ralt || (ctrl && alt);
+            let fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
+            let fg_hkl = GetKeyboardLayout(fg_tid);
 
             if vk == VK_BACK.0 {
                 send_hook_event(RawHookEvent::KeyBackspace);
-            } else if vk == VK_RETURN.0 || vk == VK_TAB.0 {
+            } else if (vk == VK_RETURN.0 || vk == VK_TAB.0) && !ctrl && !alt {
                 // Zero GDI inside WH_KEYBOARD_LL; worker uses fresh rolling pre-Enter capture!
                 send_hook_event(RawHookEvent::KeyCommit);
             } else if is_altgr && !is_modifier_vk(vk) {
@@ -1002,7 +1191,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     kb_state[VK_CAPITAL.0 as usize] = 0x01;
                 }
                 let mut out_buf = [0u16; 4];
-                let count = ToUnicode(info.vkCode, info.scanCode, Some(&kb_state), &mut out_buf, 0x4);
+                let count = ToUnicodeEx(
+                    info.vkCode,
+                    info.scanCode,
+                    &kb_state,
+                    &mut out_buf,
+                    0x4,
+                    fg_hkl,
+                );
                 let mut produced_char = false;
                 if count == 1 {
                     if let Some(ch) = char::from_u32(out_buf[0] as u32) {
@@ -1061,7 +1257,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
                 let mut out_buf = [0u16; 4];
                 // wFlags = 0x4: never mutate Windows' global dead-key keyboard state!
-                let count = ToUnicode(info.vkCode, info.scanCode, Some(&kb_state), &mut out_buf, 0x4);
+                let count = ToUnicodeEx(
+                    info.vkCode,
+                    info.scanCode,
+                    &kb_state,
+                    &mut out_buf,
+                    0x4,
+                    fg_hkl,
+                );
                 if count == 1 {
                     if let Some(ch) = char::from_u32(out_buf[0] as u32) {
                         if !ch.is_control() {
@@ -1138,14 +1341,58 @@ fn vk_to_shortcut_name(vk: u16) -> Option<&'static str> {
 }
 
 /// Safely reads plain UTF-16 text from the Windows clipboard (`CF_UNICODETEXT`),
-/// collapsing whitespace and capping length for clean copy/paste step labels.
+/// strictly respecting Windows password-manager privacy markers
+/// (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `Clipboard Viewer Ignore`).
 #[cfg(windows)]
 fn read_clipboard_text_trimmed() -> Option<String> {
+    use windows::core::w;
     use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
+    };
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 
     const CF_UNICODETEXT: u32 = 13;
+
+    // Respect password managers (1Password, KeePass, Bitwarden, Windows Credential Manager)
+    let sensitive_formats = unsafe {
+        [
+            RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
+            RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
+            RegisterClipboardFormatW(w!("Clipboard Viewer Ignore")),
+        ]
+    };
+    for fmt in sensitive_formats {
+        if fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt).is_ok() } {
+            // For `CanIncludeInClipboardHistory`, check if the DWORD value is 0 (disallowed)
+            if fmt == sensitive_formats[1] {
+                if unsafe { OpenClipboard(None).is_ok() } {
+                    let blocked = (|| -> bool {
+                        let Ok(handle) = (unsafe { GetClipboardData(fmt) }) else {
+                            return false;
+                        };
+                        if handle.is_invalid() || handle.0.is_null() {
+                            return false;
+                        }
+                        let ptr = unsafe { GlobalLock(HGLOBAL(handle.0)) } as *const u32;
+                        if ptr.is_null() {
+                            return false;
+                        }
+                        let allowed = unsafe { *ptr } != 0;
+                        let _ = unsafe { GlobalUnlock(HGLOBAL(handle.0)) };
+                        !allowed
+                    })();
+                    let _ = unsafe { CloseClipboard() };
+                    if blocked {
+                        return None;
+                    }
+                }
+            } else {
+                return None;
+            }
+        }
+    }
 
     for _ in 0..4 {
         let opened = unsafe { OpenClipboard(None).is_ok() };

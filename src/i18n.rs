@@ -128,10 +128,11 @@ pub fn resolve_effective_language(pref: &str) -> &'static str {
 }
 
 pub fn language_meta(code: &str) -> LanguageMeta {
+    let trimmed = code.trim();
     SUPPORTED_LANGUAGES
         .iter()
         .copied()
-        .find(|l| l.code == code)
+        .find(|l| l.code.eq_ignore_ascii_case(trimmed))
         .unwrap_or(SUPPORTED_LANGUAGES[1]) // English fallback
 }
 

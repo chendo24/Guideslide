@@ -107,12 +107,12 @@ pub fn export_interactive_html(
             .clamp(1, 8)
             .min(step_count.max(1));
         if step_count <= 2 || workers <= 1 {
-            return project
+            return Ok(project
                 .steps
                 .iter()
                 .enumerate()
                 .map(|(idx, step)| prepare_html_step(idx, step, project_dir, &project.branding, fonts, jq))
-                .collect();
+                .collect());
         }
         let chunk_size = step_count.div_ceil(workers);
         let handles: Vec<_> = project
@@ -135,12 +135,13 @@ pub fn export_interactive_html(
             .collect();
         let mut merged = Vec::with_capacity(step_count);
         for h in handles {
-            if let Ok(part) = h.join() {
-                merged.extend(part);
-            }
+            let part = h
+                .join()
+                .map_err(|_| "Render-thread onverwacht afgebroken bij HTML-export".to_string())?;
+            merged.extend(part);
         }
-        merged
-    });
+        Ok::<Vec<Result<HtmlStepPayload, String>>, String>(merged)
+    })?;
 
     let mut payloads = Vec::with_capacity(results.len());
     for r in results {
@@ -167,13 +168,13 @@ pub fn export_interactive_html(
         project.branding.company_name.trim()
     };
     let brand_esc = html_escape(brand_raw);
-    let font_css = project
+    let font_css: String = project
         .branding
         .font_name
         .trim()
-        .replace('\'', "")
-        .replace('"', "")
-        .replace(';', "");
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .collect();
     let font_family = if font_css.is_empty() || font_css.eq_ignore_ascii_case("Segoe UI") {
         "'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif".to_string()
     } else {
@@ -185,10 +186,11 @@ pub fn export_interactive_html(
         .as_deref()
         .and_then(|lp| {
             let bytes = fs::read(lp).ok()?;
-            let mime = if lp.to_ascii_lowercase().ends_with(".jpg")
-                || lp.to_ascii_lowercase().ends_with(".jpeg")
-            {
+            let lower = lp.to_ascii_lowercase();
+            let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
                 "image/jpeg"
+            } else if lower.ends_with(".webp") {
+                "image/webp"
             } else {
                 "image/png"
             };
@@ -199,6 +201,16 @@ pub fn export_interactive_html(
         })
         .unwrap_or_default();
     let date_esc = project.updated_at.format("%d-%m-%Y").to_string();
+    let header_meta = if sub_esc.trim().is_empty() {
+        format!("{brand_esc} • {date_esc}")
+    } else {
+        format!("{sub_esc} • {brand_esc} • {date_esc}")
+    };
+    let intro_html = if intro_esc.trim().is_empty() {
+        String::new()
+    } else {
+        format!(r#"<div class="intro-box">{intro_esc}</div>"#)
+    };
     let favicon_b64 = B64.encode(include_bytes!("../../assets/favicon.svg"));
 
     let html = format!(
@@ -331,14 +343,15 @@ pub fn export_interactive_html(
     font-size: 0.74rem; padding: 4px 10px; border-radius: 99px; letter-spacing: 0.04em;
   }}
   .step-title {{ margin: 0; font-size: 1.2rem; font-weight: 600; line-height: 1.32; letter-spacing: -0.01em; }}
-  .step-desc {{ margin: 0; color: var(--muted); line-height: 1.6; font-size: 0.94rem; }}
+  .step-desc {{ margin: 0; color: var(--muted); line-height: 1.6; font-size: 0.94rem; white-space: pre-line; }}
   .tip-box {{
     background: rgba(245,158,11,0.12); border-left: 3px solid #f59e0b; padding: 10px 13px;
-    border-radius: 7px; color: #fbbf24; font-size: 0.87rem; line-height: 1.48;
+    border-radius: 7px; color: #fbbf24; font-size: 0.87rem; line-height: 1.48; white-space: pre-line;
   }}
   :root[data-theme="light"] .tip-box {{
     background: rgba(180,83,9,0.09); border-left-color: #b45309; color: #92400e;
   }}
+  .intro-box {{ white-space: pre-line; }}
   .nav-row {{ display: flex; gap: 8px; margin-top: 4px; }}
   .nav-row .btn {{ flex: 1; justify-content: center; }}
   .step-dots {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }}
@@ -357,7 +370,15 @@ pub fn export_interactive_html(
   @media print {{
     header, .progress-wrap, #slideView {{ display: none !important; }}
     #listView {{ display: flex !important; }}
-    :root {{ --bg: #fff; --surface: #fff; --card: #fff; --text: #000; --muted: #333; --border: #ddd; }}
+    :root, :root[data-theme="light"], :root[data-theme="dark"] {{
+      color-scheme: light;
+      --bg: #ffffff; --surface: #ffffff; --card: #ffffff; --text: #0f172a; --muted: #334155; --border: #cbd5e1;
+    }}
+    body, .step-pill, .click-marker, .click-badge, .field-highlight, .field-highlight-badge, .tip-box {{
+      print-color-adjust: exact; -webkit-print-color-adjust: exact;
+    }}
+    .tip-box {{ background: #fef3c7 !important; border-left-color: #b45309 !important; color: #92400e !important; }}
+    .click-marker {{ animation: none !important; }}
   }}
 </style>
 </head>
@@ -367,7 +388,7 @@ pub fn export_interactive_html(
     {logo_html}
     <div class="brand-title">
       <h1>{title_esc}</h1>
-      <p>{sub_esc} • {brand_esc} • {date_esc}</p>
+      <p>{header_meta}</p>
     </div>
   </div>
   <div class="header-actions">
@@ -380,12 +401,12 @@ pub fn export_interactive_html(
   </div>
 </header>
 <main>
-  <div class="intro-box">{intro_esc}</div>
+  {intro_html}
 
   <div id="slideView">
     <div class="progress-wrap"><div class="progress-fill" id="progressFill"></div></div>
-    <div class="workspace">
-      <div class="stage-card">
+    <div class="workspace" id="slideWorkspace">
+      <div class="stage-card" id="slideStageCard">
         <div class="stage-inner" id="stageInner">
           <img id="stepImg" alt="Screenshot stap">
           <div class="field-highlight" id="fieldHighlight" style="display:none">
@@ -438,10 +459,10 @@ function applyMarker(markerEl, badgeEl, fieldEl, fieldBadgeEl, s) {{
   if (fieldEl && s.show_field && s.field_box) {{
     const r = s.field_box;
     const padX = 0.005, padY = 0.008;
-    const bx = Math.max(0.005, r.x - padX);
-    const by = Math.max(0.006, r.y - padY);
-    const bw = Math.min(0.99 - bx, r.w + padX * 2);
-    const bh = Math.min(0.988 - by, r.h + padY * 2);
+    const bx = Math.min(0.98, Math.max(0.005, r.x - padX));
+    const by = Math.min(0.98, Math.max(0.006, r.y - padY));
+    const bw = Math.max(0.01, Math.min(0.995 - bx, r.w + padX * 2));
+    const bh = Math.max(0.01, Math.min(0.994 - by, r.h + padY * 2));
     fieldEl.style.display = 'block';
     fieldEl.style.left = (bx * 100) + '%';
     fieldEl.style.top = (by * 100) + '%';
@@ -502,11 +523,17 @@ function renderSlide() {{
   }}
 
   const img = document.getElementById('stepImg');
+  const stageCard = document.getElementById('slideStageCard');
+  const ws = document.getElementById('slideWorkspace');
   if (s.image_data_uri) {{
     img.src = s.image_data_uri;
     img.style.display = 'block';
+    if (stageCard) stageCard.style.display = '';
+    if (ws) ws.style.gridTemplateColumns = '';
   }} else {{
     img.style.display = 'none';
+    if (stageCard) stageCard.style.display = 'none';
+    if (ws) ws.style.gridTemplateColumns = '1fr';
   }}
 
   applyMarker(
@@ -534,6 +561,10 @@ function renderSlide() {{
 function renderList() {{
   const container = document.getElementById('listView');
   container.innerHTML = '';
+  if (!STEPS.length) {{
+    container.innerHTML = '<article class="list-card"><h2 class="step-title">Geen stappen</h2><p class="step-desc">Deze handleiding bevat nog geen stappen.</p></article>';
+    return;
+  }}
   STEPS.forEach((s) => {{
     const card = document.createElement('article');
     card.className = 'list-card';
@@ -582,7 +613,7 @@ renderList();
 "##
     );
 
-    fs::write(output_path, html)
+    crate::export::atomic_write_bytes(output_path, html.as_bytes())
         .map_err(|e| format!("Kon HTML handleiding niet opslaan: {e}"))?;
     Ok(())
 }

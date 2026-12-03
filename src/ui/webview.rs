@@ -1,5 +1,6 @@
 use crate::ai::{self, AiPolishResult};
 use crate::brand_import;
+use crate::capture::elevation;
 use crate::capture::hooks::{RecorderConfig, RecorderEvent, RecorderSession};
 use crate::export::{docx, html, mp4, pdf, pptx};
 use crate::i18n;
@@ -20,7 +21,8 @@ use image::{ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,6 +73,7 @@ struct SharedState {
     last_undo_coalesce: Option<(String, std::time::Instant)>,
     latest_update: Option<UpdateCheckResult>,
     startup_toast: Option<(String, String, String)>,
+    encountered_elevated_app: Option<String>,
 }
 
 impl SharedState {
@@ -110,6 +113,7 @@ impl SharedState {
     fn clear_caches_and_history(&mut self) {
         self.raw_cache.clear();
         self.encoded_shot_cache.clear();
+        self.cover_cache.clear();
         self.clear_history();
     }
 
@@ -136,10 +140,82 @@ impl SharedState {
     }
 }
 
+struct ActiveRecorder {
+    session: RecorderSession,
+    forwarder_join: Option<thread::JoinHandle<()>>,
+    queue: Arc<Mutex<VecDeque<RecorderEvent>>>,
+}
+
+impl ActiveRecorder {
+    fn start(cfg: RecorderConfig, proxy: &EventLoopProxy<UserEvent>) -> Result<Self, String> {
+        let mut session = RecorderSession::start(cfg)?;
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let rx = std::mem::replace(&mut session.events_rx, {
+            let (_, dummy_rx) = std::sync::mpsc::channel();
+            dummy_rx
+        });
+        let q_clone = Arc::clone(&queue);
+        let p = proxy.clone();
+        let forwarder_join = thread::Builder::new()
+            .name("guideslide-rec-forwarder".to_string())
+            .spawn(move || {
+                while let Ok(evt) = rx.recv() {
+                    if let Ok(mut q) = q_clone.lock() {
+                        q.push_back(evt);
+                    }
+                    if p.send_event(UserEvent::RecorderWake).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Ok(Self {
+            session,
+            forwarder_join,
+            queue,
+        })
+    }
+
+    fn is_paused(&self) -> bool {
+        self.session.is_paused()
+    }
+
+    fn set_paused(&self, p: bool) {
+        self.session.set_paused(p);
+    }
+
+    fn trigger_manual_screenshot(&self) {
+        self.session.trigger_manual_screenshot();
+    }
+
+    fn drain_live_events(&self) -> Vec<RecorderEvent> {
+        let Ok(mut q) = self.queue.lock() else {
+            return Vec::new();
+        };
+        q.drain(..).collect()
+    }
+
+    /// Stops hooks & capture worker, waits for the forwarder thread to drain every last event,
+    /// and returns all unapplied events in strict FIFO order.
+    fn stop_and_drain(mut self) -> Vec<RecorderEvent> {
+        let leftover = self.session.stop();
+        if let Some(h) = self.forwarder_join.take() {
+            let _ = h.join();
+        }
+        let mut out = if let Ok(mut q) = self.queue.lock() {
+            q.drain(..).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        out.extend(leftover);
+        out
+    }
+}
+
 #[derive(Debug)]
 enum UserEvent {
     Ipc(String),
-    Recorder(RecorderEvent),
+    RecorderWake,
     DragHover(bool),
     ExternalFiles(Vec<PathBuf>),
     BgProgress {
@@ -181,9 +257,12 @@ struct FullAppSnapshot {
     app_version: String,
     install_mode_label: String,
     is_msix: bool,
+    is_elevated: bool,
+    using_fallback_library: bool,
     latest_update: Option<UpdateCheckResult>,
     effective_language: String,
     detected_system_language: String,
+    force_sync_inputs: bool,
 }
 
 #[derive(Deserialize)]
@@ -270,6 +349,15 @@ pub fn run_app() -> Result<(), String> {
         (p, demo_dir)
     };
 
+    if startup_toast.is_none() && library::is_using_local_fallback_library() {
+        startup_toast = Some((
+            "info".to_string(),
+            "Veilige opslagmap actief".to_string(),
+            "Windows beschermt je map Documenten tegen wijzigingen. GuideSlide slaat je handleidingen daarom automatisch veilig op in je lokale app-map."
+                .to_string(),
+        ));
+    }
+
     let shared = Arc::new(Mutex::new(SharedState {
         project,
         project_dir,
@@ -284,6 +372,7 @@ pub fn run_app() -> Result<(), String> {
         last_undo_coalesce: None,
         latest_update: None,
         startup_toast,
+        encountered_elevated_app: None,
     }));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -354,7 +443,7 @@ pub fn run_app() -> Result<(), String> {
         .build(&window)
         .map_err(|e| format!("Kon WebView2 niet starten: {e}"))?;
 
-    let mut recorder: Option<RecorderSession> = None;
+    let mut recorder: Option<ActiveRecorder> = None;
     let mut pre_record_size = LogicalSize::new(init_w, init_h);
     let mut pre_record_maximized = false;
 
@@ -366,10 +455,12 @@ pub fn run_app() -> Result<(), String> {
                 event: WindowEvent::Focused(true),
                 ..
             } => {
-                // Pick up any `.guideslide` / `.gsconfig` / image file double-clicked while GuideSlide was already running!
-                let pending = library::take_pending_open_files();
-                if !pending.is_empty() && recorder.is_none() {
-                    handle_external_files(&pending, &shared, &webview, recorder.as_ref());
+                // Only dequeue pending Explorer-opened files when NOT recording, so files are never discarded mid-recording!
+                if recorder.is_none() {
+                    let pending = library::take_pending_open_files();
+                    if !pending.is_empty() {
+                        handle_external_files(&pending, &shared, &webview, recorder.as_ref());
+                    }
                 }
             }
             Event::WindowEvent {
@@ -377,11 +468,12 @@ pub fn run_app() -> Result<(), String> {
                 ..
             } => {
                 if let Some(rec) = recorder.take() {
-                    let drained = rec.stop();
+                    let drained = rec.stop_and_drain();
                     if let Ok(mut st) = shared.lock() {
                         for evt in drained {
                             let _ = apply_recorder_event_locked(&mut st, evt);
                         }
+                        st.cover_cache.clear();
                     }
                 }
                 if let Ok(mut st) = shared.lock() {
@@ -408,6 +500,7 @@ pub fn run_app() -> Result<(), String> {
                     let Ok(msg) = serde_json::from_str::<IpcMessage>(&raw_json) else {
                         return;
                     };
+                    let mut should_exit = false;
                     handle_ipc(
                         msg,
                         &shared,
@@ -417,10 +510,19 @@ pub fn run_app() -> Result<(), String> {
                         &mut recorder,
                         &mut pre_record_size,
                         &mut pre_record_maximized,
+                        &mut should_exit,
                     );
+                    if should_exit {
+                        *control_flow = ControlFlow::Exit;
+                    }
                 }
-                UserEvent::Recorder(rec_evt) => {
-                    handle_recorder_event(rec_evt, &shared, &webview, recorder.as_ref());
+                UserEvent::RecorderWake => {
+                    if let Some(ref rec) = recorder {
+                        let events = rec.drain_live_events();
+                        if !events.is_empty() {
+                            handle_recorder_events(events, &shared, &webview, recorder.as_ref());
+                        }
+                    }
                 }
                 UserEvent::BgProgress {
                     task,
@@ -452,6 +554,7 @@ pub fn run_app() -> Result<(), String> {
                     );
                 }
                 UserEvent::BgAiPolishDone(res) => {
+                    let mut save_err: Option<String> = None;
                     let outcome = if let Ok(mut st) = shared.lock() {
                         if res.project_id.is_empty() || st.project.id == res.project_id {
                             let prev_snapshot = st.project.clone();
@@ -463,8 +566,11 @@ pub fn run_app() -> Result<(), String> {
                                     st.undo_stack.remove(0);
                                 }
                                 st.redo_stack.clear();
+                                st.cover_cache.clear();
                                 let dir = st.project_dir.clone();
-                                let _ = st.project.save_to_dir(&dir);
+                                if let Err(e) = st.project.save_to_dir(&dir) {
+                                    save_err = Some(e);
+                                }
                             }
                             Some(stats)
                         } else {
@@ -474,7 +580,7 @@ pub fn run_app() -> Result<(), String> {
                         None
                     };
                     if let Some(stats) = outcome {
-                        push_snapshot(&shared, &webview, recorder.as_ref());
+                        push_snapshot_with_sync(&shared, &webview, recorder.as_ref(), true);
                         let (kind, title, summary) = format_polish_toast(&res, &stats);
                         push_js(
                             &webview,
@@ -486,6 +592,9 @@ pub fn run_app() -> Result<(), String> {
                                 "clear_progress": true
                             }),
                         );
+                        if let Some(e) = save_err {
+                            push_js(&webview, "error", json!({ "message": format!("Opslaan mislukt: {e}") }));
+                        }
                     } else {
                         push_js(
                             &webview,
@@ -581,6 +690,16 @@ pub fn run_app() -> Result<(), String> {
                     }
                 },
                 UserEvent::BgUpdateReady(prepared) => {
+                    if let Some(rec) = recorder.take() {
+                        let drained = rec.stop_and_drain();
+                        exit_floating_bar_mode(&window, pre_record_size, pre_record_maximized);
+                        if let Ok(mut st) = shared.lock() {
+                            for evt in drained {
+                                let _ = apply_recorder_event_locked(&mut st, evt);
+                            }
+                            st.cover_cache.clear();
+                        }
+                    }
                     if let Ok(mut st) = shared.lock() {
                         let dir = st.project_dir.clone();
                         let _ = st.project.save_to_dir(&dir);
@@ -829,7 +948,9 @@ fn handle_protocol(
                     st.settings.branding.logo_path.clone()
                 }
             });
-            let bytes_opt = logo_path_opt.and_then(|p| std::fs::read(p).ok());
+            let bytes_opt = logo_path_opt
+                .filter(|p| brand_import::is_inside_brand_assets_dir(Path::new(p)))
+                .and_then(|p| std::fs::read(p).ok());
             if let Some(bytes) = bytes_opt {
                 let mime = if bytes.starts_with(&[0xFF, 0xD8]) {
                     "image/jpeg"
@@ -901,9 +1022,10 @@ fn handle_ipc(
     window: &Window,
     webview: &wry::WebView,
     proxy: &EventLoopProxy<UserEvent>,
-    recorder: &mut Option<RecorderSession>,
+    recorder: &mut Option<ActiveRecorder>,
     pre_record_size: &mut LogicalSize<f64>,
     pre_record_maximized: &mut bool,
+    should_exit: &mut bool,
 ) {
     match msg.cmd.as_str() {
         "init" => {
@@ -986,11 +1108,24 @@ fn handle_ipc(
                     recorder,
                     pre_record_size,
                     pre_record_maximized,
+                    should_exit,
                 );
             }
         }
         "start_recording" => {
             if recorder.is_some() {
+                return;
+            }
+            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({
+                        "kind": "info",
+                        "title": "Even geduld",
+                        "message": "Er wordt een update gedownload. Wacht even tot deze klaar is."
+                    }),
+                );
                 return;
             }
             let force_new = msg.payload["new_guide"].as_bool().unwrap_or(false);
@@ -1006,51 +1141,57 @@ fn handle_ipc(
                 );
                 return;
             }
-            let cfg = {
+            let cfg_res: Result<(RecorderConfig, bool), String> = {
                 let Ok(mut st) = shared.lock() else { return };
                 let is_demo = st
                     .project_dir
                     .file_name()
                     .and_then(|s| s.to_str())
                     == Some("demo-factuurportaal");
-                if force_new || is_demo {
+                let created_new = if force_new || is_demo {
                     let branding = st.settings.branding.clone();
-                    if let Ok((proj, dir)) = library::create_new_guide("Nieuwe opname", branding) {
-                        st.project = proj;
-                        st.project_dir = dir;
-                        st.clear_caches_and_history();
-                    }
-                }
-                RecorderConfig {
-                    project_dir: st.project_dir.clone(),
-                    default_crop_mode: st.settings.default_crop_mode,
-                    capture_shortcuts: st.settings.capture_shortcuts,
-                    capture_typing: st.settings.capture_typing,
-                }
-            };
-
-            match RecorderSession::start(cfg) {
-                Ok(mut session) => {
-                    // Forward recorder events directly to Tao's event loop on a dedicated lightweight thread
-                    let rx = std::mem::replace(&mut session.events_rx, {
-                        let (_, dummy_rx) = std::sync::mpsc::channel();
-                        dummy_rx
-                    });
-                    let p = proxy.clone();
-                    thread::spawn(move || {
-                        while let Ok(evt) = rx.recv() {
-                            if p.send_event(UserEvent::Recorder(evt)).is_err() {
-                                break;
-                            }
+                    match library::create_new_guide("Nieuwe opname", branding) {
+                        Ok((proj, dir)) => {
+                            st.project = proj;
+                            st.project_dir = dir;
+                            st.clear_caches_and_history();
+                            true
                         }
-                    });
+                        Err(e) => return push_js(
+                            webview,
+                            "error",
+                            json!({ "message": format!("Kon geen nieuwe handleiding aanmaken: {e}") }),
+                        ),
+                    }
+                } else {
+                    false
+                };
+                Ok((
+                    RecorderConfig {
+                        project_dir: st.project_dir.clone(),
+                        default_crop_mode: st.settings.default_crop_mode,
+                        capture_shortcuts: st.settings.capture_shortcuts,
+                        capture_typing: st.settings.capture_typing,
+                    },
+                    created_new,
+                ))
+            };
+            let Ok((cfg, created_new)) = cfg_res else { return };
 
-                    *recorder = Some(session);
+            match ActiveRecorder::start(cfg, proxy) {
+                Ok(active) => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.encountered_elevated_app = None;
+                        if !created_new {
+                            st.record_undo();
+                        }
+                    }
+                    *recorder = Some(active);
 
                     // Transform smoothly into a compact, always-on-top bar docked at the TOP CENTER of the screen!
                     enter_floating_bar_mode(window, pre_record_size, pre_record_maximized);
 
-                    push_snapshot(shared, webview, recorder.as_ref());
+                    push_snapshot_with_sync(shared, webview, recorder.as_ref(), created_new);
                 }
                 Err(e) => {
                     push_js(webview, "error", json!({ "message": format!("Opname mislukt: {e}") }));
@@ -1070,65 +1211,98 @@ fn handle_ipc(
         }
         "stop_recording" => {
             let drained = if let Some(rec) = recorder.take() {
-                rec.stop()
+                rec.stop_and_drain()
             } else {
                 Vec::new()
             };
             exit_floating_bar_mode(window, *pre_record_size, *pre_record_maximized);
 
-            let count = {
+            let (count, save_err, elev_app) = {
                 let Ok(mut st) = shared.lock() else { return };
                 for evt in drained {
                     let _ = apply_recorder_event_locked(&mut st, evt);
                 }
+                let elev = st.encountered_elevated_app.take();
+                st.cover_cache.clear();
                 let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
-                st.project.steps.len()
+                let err = st.project.save_to_dir(&dir).err();
+                (st.project.steps.len(), err, elev)
             };
-            push_snapshot(shared, webview, recorder.as_ref());
-            push_js(
-                webview,
-                "toast",
-                json!({
-                    "kind": "success",
-                    "title": "Opname opgeslagen in Bibliotheek",
-                    "message": format!(
-                        "{count} {} vastgelegd — klaar om te bewerken of exporteren!",
-                        if count == 1 { "dia" } else { "dia's" }
-                    )
-                }),
-            );
+            push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
+            if let Some(e) = save_err {
+                push_js(
+                    webview,
+                    "error",
+                    json!({ "message": format!("Opname opslaan mislukt: {e}") }),
+                );
+            } else if let Some(app_name) = elev_app {
+                push_js(
+                    webview,
+                    "recording_elevated_notice",
+                    json!({ "app": app_name, "count": count }),
+                );
+            } else {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({
+                        "kind": "success",
+                        "title": "Opname opgeslagen in Bibliotheek",
+                        "message": format!(
+                            "{count} {} vastgelegd — klaar om te bewerken of exporteren!",
+                            if count == 1 { "dia" } else { "dia's" }
+                        )
+                    }),
+                );
+            }
+            // Pick up any Explorer-opened files queued while recording was active
+            let pending = library::take_pending_open_files();
+            if !pending.is_empty() {
+                handle_external_files(&pending, shared, webview, recorder.as_ref());
+            }
         }
         "undo" => {
-            let changed = if let Ok(mut st) = shared.lock() {
+            if recorder.is_some() {
+                return;
+            }
+            let (changed, save_err) = if let Ok(mut st) = shared.lock() {
                 if st.undo() {
+                    st.cover_cache.clear();
                     let dir = st.project_dir.clone();
-                    let _ = st.project.save_to_dir(&dir);
-                    true
+                    (true, st.project.save_to_dir(&dir).err())
                 } else {
-                    false
+                    (false, None)
                 }
             } else {
-                false
+                (false, None)
             };
             if changed {
-                push_snapshot(shared, webview, recorder.as_ref());
+                push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
+                if let Some(e) = save_err {
+                    push_js(webview, "error", json!({ "message": format!("Opslaan mislukt: {e}") }));
+                }
             }
         }
         "redo" => {
-            let changed = if let Ok(mut st) = shared.lock() {
+            if recorder.is_some() {
+                return;
+            }
+            let (changed, save_err) = if let Ok(mut st) = shared.lock() {
                 if st.redo() {
+                    st.cover_cache.clear();
                     let dir = st.project_dir.clone();
-                    let _ = st.project.save_to_dir(&dir);
-                    true
+                    (true, st.project.save_to_dir(&dir).err())
                 } else {
-                    false
+                    (false, None)
                 }
             } else {
-                false
+                (false, None)
             };
             if changed {
-                push_snapshot(shared, webview, recorder.as_ref());
+                push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
+                if let Some(e) = save_err {
+                    push_js(webview, "error", json!({ "message": format!("Opslaan mislukt: {e}") }));
+                }
             }
         }
         "cancel_ai" | "cancel_task" => {
@@ -1304,6 +1478,9 @@ fn handle_ipc(
             }
         }
         "replace_step_image" => {
+            if recorder.is_some() {
+                return;
+            }
             let step_id = msg.payload["id"].as_str().map(str::to_string);
             let Some(img_path) = parented_dialog(window)
                 .set_title("Kies een afbeelding voor deze dia")
@@ -1312,9 +1489,9 @@ fn handle_ipc(
             else {
                 return;
             };
-            match std::fs::read(&img_path) {
+            match read_image_file_capped(&img_path) {
                 Ok(bytes) => {
-                    match apply_image_bytes_to_step(shared, step_id.as_deref(), &bytes) {
+                    match apply_image_bytes_to_step(shared, step_id.as_deref(), &bytes, false) {
                         Ok(target_id) => {
                             push_snapshot(shared, webview, recorder.as_ref());
                             push_js(webview, "select_step", json!({ "id": target_id }));
@@ -1331,15 +1508,18 @@ fn handle_ipc(
                         Err(e) => push_js(webview, "error", json!({ "message": e })),
                     }
                 }
-                Err(_) => push_js(webview, "error", json!({ "message": "Kon de gekozen afbeelding niet lezen." })),
+                Err(e) => push_js(webview, "error", json!({ "message": e })),
             }
         }
         "paste_step_image" => {
+            if recorder.is_some() {
+                return;
+            }
             let step_id = msg.payload["id"].as_str().map(str::to_string);
             let Some(b64) = msg.payload["image_base64"].as_str() else { return };
             let raw_b64 = b64.split_once(',').map(|(_, rest)| rest).unwrap_or(b64);
             match base64::engine::general_purpose::STANDARD.decode(raw_b64) {
-                Ok(bytes) => match apply_image_bytes_to_step(shared, step_id.as_deref(), &bytes) {
+                Ok(bytes) => match apply_image_bytes_to_step(shared, step_id.as_deref(), &bytes, false) {
                     Ok(target_id) => {
                         push_snapshot(shared, webview, recorder.as_ref());
                         push_js(webview, "select_step", json!({ "id": target_id }));
@@ -1359,7 +1539,10 @@ fn handle_ipc(
             }
         }
         "add_note_step" => {
-            let new_id = {
+            if recorder.is_some() {
+                return;
+            }
+            let (new_id, save_err) = {
                 let Ok(mut st) = shared.lock() else { return };
                 st.record_undo();
                 let step = Step::new_manual(
@@ -1368,16 +1551,22 @@ fn handle_ipc(
                 );
                 let id = step.id.clone();
                 st.project.steps.push(step);
+                st.cover_cache.clear();
                 let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
-                id
+                (id, st.project.save_to_dir(&dir).err())
             };
             push_snapshot(shared, webview, recorder.as_ref());
             push_js(webview, "select_step", json!({ "id": new_id }));
+            if let Some(e) = save_err {
+                push_js(webview, "error", json!({ "message": format!("Opslaan mislukt: {e}") }));
+            }
         }
         "duplicate_step" => {
+            if recorder.is_some() {
+                return;
+            }
             let Some(step_id) = msg.payload["id"].as_str() else { return };
-            let new_id = {
+            let (new_id, save_err) = {
                 let Ok(mut st) = shared.lock() else { return };
                 let pos = st.project.steps.iter().position(|s| s.id == step_id);
                 let Some(idx) = pos else { return };
@@ -1386,69 +1575,133 @@ fn handle_ipc(
                 copy.id = uuid::Uuid::new_v4().to_string();
                 let id = copy.id.clone();
                 st.project.steps.insert(idx + 1, copy);
+                st.cover_cache.clear();
                 let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
-                id
+                (id, st.project.save_to_dir(&dir).err())
             };
             push_snapshot(shared, webview, recorder.as_ref());
             push_js(webview, "select_step", json!({ "id": new_id }));
+            if let Some(e) = save_err {
+                push_js(webview, "error", json!({ "message": format!("Opslaan mislukt: {e}") }));
+            }
         }
         "delete_step" => {
-            let Some(step_id) = msg.payload["id"].as_str() else { return };
-            if let Ok(mut st) = shared.lock() {
-                st.record_undo();
-                st.project.steps.retain(|s| s.id != step_id);
-                let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
+            if recorder.is_some() {
+                return;
             }
-            push_snapshot(shared, webview, recorder.as_ref());
+            let Some(step_id) = msg.payload["id"].as_str() else { return };
+            let (deleted, save_err) = if let Ok(mut st) = shared.lock() {
+                if st.project.steps.iter().any(|s| s.id == step_id) {
+                    st.record_undo();
+                    st.project.steps.retain(|s| s.id != step_id);
+                    st.cover_cache.clear();
+                    let dir = st.project_dir.clone();
+                    (true, st.project.save_to_dir(&dir).err())
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            };
+            if deleted {
+                push_snapshot(shared, webview, recorder.as_ref());
+                if let Some(e) = save_err {
+                    push_js(webview, "error", json!({ "message": format!("Opslaan mislukt: {e}") }));
+                }
+            }
         }
         "reorder_steps" => {
+            if recorder.is_some() {
+                return;
+            }
             let Ok(ids) = serde_json::from_value::<Vec<String>>(msg.payload["ids"].clone()) else {
                 return;
             };
-            if let Ok(mut st) = shared.lock() {
-                st.record_undo();
-                let mut map: HashMap<String, Step> = st
-                    .project
-                    .steps
-                    .drain(..)
-                    .map(|s| (s.id.clone(), s))
-                    .collect();
-                let mut reordered = Vec::with_capacity(ids.len());
-                for id in ids {
-                    if let Some(s) = map.remove(&id) {
-                        reordered.push(s);
+            let (changed, save_err) = if let Ok(mut st) = shared.lock() {
+                let original_order: Vec<String> =
+                    st.project.steps.iter().map(|s| s.id.clone()).collect();
+                let mut reordered_indices: Vec<usize> = Vec::with_capacity(original_order.len());
+                let mut seen = std::collections::HashSet::with_capacity(original_order.len());
+                for id in &ids {
+                    if let Some(idx) = original_order.iter().position(|orig| orig == id) {
+                        if seen.insert(idx) {
+                            reordered_indices.push(idx);
+                        }
                     }
                 }
-                for (_, leftover) in map {
-                    reordered.push(leftover);
+                // Preserve deterministic original order for any step omitted from `ids`
+                for idx in 0..original_order.len() {
+                    if seen.insert(idx) {
+                        reordered_indices.push(idx);
+                    }
                 }
-                st.project.steps = reordered;
-                let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
+                let is_noop = reordered_indices
+                    .iter()
+                    .enumerate()
+                    .all(|(pos, &idx)| pos == idx);
+                if is_noop {
+                    (false, None)
+                } else {
+                    st.record_undo();
+                    let old_steps = std::mem::take(&mut st.project.steps);
+                    let mut slots: Vec<Option<Step>> = old_steps.into_iter().map(Some).collect();
+                    let mut reordered = Vec::with_capacity(slots.len());
+                    for idx in reordered_indices {
+                        if let Some(s) = slots[idx].take() {
+                            reordered.push(s);
+                        }
+                    }
+                    st.project.steps = reordered;
+                    st.cover_cache.clear();
+                    let dir = st.project_dir.clone();
+                    (true, st.project.save_to_dir(&dir).err())
+                }
+            } else {
+                (false, None)
+            };
+            if changed {
+                push_snapshot(shared, webview, recorder.as_ref());
+                if let Some(e) = save_err {
+                    push_js(webview, "error", json!({ "message": format!("Opslaan mislukt: {e}") }));
+                }
             }
-            push_snapshot(shared, webview, recorder.as_ref());
         }
         "clear_all_steps" => {
-            if let Ok(mut st) = shared.lock() {
-                st.record_undo();
-                st.project.steps.clear();
-                st.raw_cache.clear();
-                st.encoded_shot_cache.clear();
-                let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
+            if recorder.is_some() {
+                return;
+            }
+            let (cleared, save_err) = if let Ok(mut st) = shared.lock() {
+                if st.project.steps.is_empty() {
+                    (false, None)
+                } else {
+                    st.record_undo();
+                    st.project.steps.clear();
+                    st.raw_cache.clear();
+                    st.encoded_shot_cache.clear();
+                    st.cover_cache.clear();
+                    let dir = st.project_dir.clone();
+                    (true, st.project.save_to_dir(&dir).err())
+                }
+            } else {
+                (false, None)
+            };
+            if !cleared {
+                return;
             }
             push_snapshot(shared, webview, recorder.as_ref());
-            push_js(
-                webview,
-                "toast",
-                json!({
-                    "kind": "info",
-                    "title": "Alle dia's gewist",
-                    "message": "Met Ctrl+Z kun je de dia's direct weer terughalen."
-                }),
-            );
+            if let Some(e) = save_err {
+                push_js(webview, "error", json!({ "message": format!("Opslaan mislukt: {e}") }));
+            } else {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({
+                        "kind": "info",
+                        "title": "Alle dia's gewist",
+                        "message": "Met Ctrl+Z kun je de dia's direct weer terughalen."
+                    }),
+                );
+            }
         }
         // --- Library & Project Management ---
         "save_now" => {
@@ -1476,6 +1729,9 @@ fn handle_ipc(
             }
         }
         "create_new_guide" => {
+            if recorder.is_some() {
+                return;
+            }
             let title = msg.payload["title"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
@@ -1495,13 +1751,16 @@ fn handle_ipc(
             };
             match ok {
                 Ok(()) => {
-                    push_snapshot(shared, webview, recorder.as_ref());
+                    push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
                     push_js(webview, "switch_view", json!({ "view": "editor" }));
                 }
                 Err(e) => push_js(webview, "error", json!({ "message": e })),
             }
         }
         "open_library_guide" => {
+            if recorder.is_some() {
+                return;
+            }
             let Some(dir_name) = msg.payload["dir_name"].as_str() else { return };
             let res = library::load_guide_by_dir_name(dir_name);
             match res {
@@ -1511,13 +1770,16 @@ fn handle_ipc(
                         st.project_dir = dir;
                         st.clear_caches_and_history();
                     }
-                    push_snapshot(shared, webview, recorder.as_ref());
+                    push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
                     push_js(webview, "switch_view", json!({ "view": "editor" }));
                 }
                 Err(e) => push_js(webview, "error", json!({ "message": e })),
             }
         }
         "duplicate_library_guide" => {
+            if recorder.is_some() {
+                return;
+            }
             let Some(dir_name) = msg.payload["dir_name"].as_str() else { return };
             match library::duplicate_guide(dir_name) {
                 Ok((proj, dir)) => {
@@ -1526,7 +1788,7 @@ fn handle_ipc(
                         st.project_dir = dir;
                         st.clear_caches_and_history();
                     }
-                    push_snapshot(shared, webview, recorder.as_ref());
+                    push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
                     push_js(
                         webview,
                         "toast",
@@ -1537,6 +1799,9 @@ fn handle_ipc(
             }
         }
         "delete_library_guide" => {
+            if recorder.is_some() {
+                return;
+            }
             let Some(dir_name) = msg.payload["dir_name"].as_str() else { return };
             let deleting_current = {
                 let Ok(st) = shared.lock() else { return };
@@ -1567,8 +1832,10 @@ fn handle_ipc(
                                 }
                             }
                         }
+                    } else if let Ok(mut st) = shared.lock() {
+                        st.cover_cache.clear();
                     }
-                    push_snapshot(shared, webview, recorder.as_ref());
+                    push_snapshot_with_sync(shared, webview, recorder.as_ref(), deleting_current);
                     push_js(
                         webview,
                         "toast",
@@ -1579,6 +1846,9 @@ fn handle_ipc(
             }
         }
         "load_demo_guide" => {
+            if recorder.is_some() {
+                return;
+            }
             let ok = {
                 let Ok(mut st) = shared.lock() else { return };
                 let demo_dir = library::library_root_dir().join("demo-factuurportaal");
@@ -1594,7 +1864,7 @@ fn handle_ipc(
             };
             match ok {
                 Ok(()) => {
-                    push_snapshot(shared, webview, recorder.as_ref());
+                    push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
                     push_js(webview, "switch_view", json!({ "view": "editor" }));
                     push_js(
                         webview,
@@ -1606,6 +1876,9 @@ fn handle_ipc(
             }
         }
         "open_project_file" => {
+            if recorder.is_some() {
+                return;
+            }
             if let Some(p) = parented_dialog(window)
                 .add_filter("GuideSlide Handleiding (*.guideslide)", &["guideslide", "json"])
                 .add_filter("GuideSlide Instellingen (*.gsconfig)", &["gsconfig"])
@@ -1628,7 +1901,7 @@ fn handle_ipc(
                                 st.project_dir = dir;
                                 st.clear_caches_and_history();
                             }
-                            push_snapshot(shared, webview, recorder.as_ref());
+                            push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
                             push_js(webview, "switch_view", json!({ "view": "editor" }));
                             push_js(
                                 webview,
@@ -1673,7 +1946,7 @@ fn handle_ipc(
                                 st.project_dir = dir;
                                 st.clear_caches_and_history();
                             }
-                            push_snapshot(shared, webview, recorder.as_ref());
+                            push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
                             push_js(webview, "switch_view", json!({ "view": "editor" }));
                         }
                         Err(e) => push_js(webview, "error", json!({ "message": e })),
@@ -1684,6 +1957,10 @@ fn handle_ipc(
         // --- Settings & Style Profiles ---
         "update_settings" => {
             if let Ok(mut new_settings) = serde_json::from_value::<AppSettings>(msg.payload) {
+                sanitize_branding_paths(&mut new_settings.branding);
+                for prof in &mut new_settings.profiles {
+                    sanitize_branding_paths(&mut prof.branding);
+                }
                 new_settings.ensure_profiles_consistent();
                 if let Ok(mut st) = shared.lock() {
                     st.project.branding = new_settings.branding.clone();
@@ -1796,11 +2073,7 @@ fn handle_ipc(
                 .add_filter("GuideSlide Instellingen", &["gsconfig"])
                 .save_file()
             {
-                let dest = if dest.extension().is_none() {
-                    dest.with_extension("gsconfig")
-                } else {
-                    dest
-                };
+                let dest = ensure_extension(dest, "gsconfig");
                 match settings_bundle::export_settings_bundle(&settings_to_export, &dest) {
                     Ok(summary) => {
                         let folder = dest
@@ -2037,6 +2310,10 @@ fn handle_ipc(
             });
         }
         "polish_ai" => {
+            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
             if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(
                     webview,
@@ -2115,6 +2392,10 @@ fn handle_ipc(
             });
         }
         "polish_single_step_ai" => {
+            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
             let Some(step_id) = msg.payload["step_id"].as_str().map(str::to_string) else {
                 return;
             };
@@ -2319,7 +2600,12 @@ fn handle_ipc(
         }
         "open_url" => {
             if let Some(url) = msg.payload["url"].as_str() {
-                if url.starts_with("https://github.com/chendo24/Guideslide") {
+                let blocked_for_store =
+                    updater::is_running_as_msix() && url.to_ascii_lowercase().contains("/releases");
+                if !blocked_for_store
+                    && url.starts_with("https://github.com/chendo24/Guideslide")
+                    && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
                     open_url_in_browser(url);
                 }
             }
@@ -2453,6 +2739,10 @@ fn handle_ipc(
         }
         // --- Exports ---
         "export_docx" => {
+            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
@@ -2512,6 +2802,10 @@ fn handle_ipc(
             });
         }
         "export_pdf" => {
+            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
@@ -2566,6 +2860,10 @@ fn handle_ipc(
             });
         }
         "export_pptx" => {
+            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
@@ -2620,6 +2918,10 @@ fn handle_ipc(
             });
         }
         "export_mp4" => {
+            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
@@ -2658,6 +2960,11 @@ fn handle_ipc(
             let path = ensure_extension(raw_path, "mp4");
             proj.updated_at = chrono::Local::now();
             let p = proxy.clone();
+            let _ = p.send_event(UserEvent::BgProgress {
+                task: "export".to_string(),
+                progress: 0.05,
+                text: "MP4-video voorbereiden…".to_string(),
+            });
             thread::spawn(move || {
                 let p_prog = p.clone();
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2694,6 +3001,10 @@ fn handle_ipc(
             });
         }
         "export_html" => {
+            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
@@ -2748,6 +3059,10 @@ fn handle_ipc(
             });
         }
         "export_guideslide" => {
+            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
@@ -2810,26 +3125,119 @@ fn handle_ipc(
                 open_in_windows(Path::new(p));
             }
         }
+        "relaunch_as_admin" => {
+            if updater::is_running_as_msix() {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({
+                        "kind": "info",
+                        "title": "Beheerdersmodus in Microsoft Store-app",
+                        "message": "Klik in het Startmenu met rechts op GuideSlide en kies 'Als administrator uitvoeren' als je Windows-beheerprogramma's wilt opnemen."
+                    }),
+                );
+                return;
+            }
+            if elevation::is_current_process_elevated() {
+                push_js(
+                    webview,
+                    "toast",
+                    json!({
+                        "kind": "info",
+                        "title": "Al actief als administrator",
+                        "message": "GuideSlide draait nu al met beheerdersrechten."
+                    }),
+                );
+                return;
+            }
+            if let Some(rec) = recorder.take() {
+                let drained = rec.stop_and_drain();
+                exit_floating_bar_mode(window, *pre_record_size, *pre_record_maximized);
+                if let Ok(mut st) = shared.lock() {
+                    for evt in drained {
+                        let _ = apply_recorder_event_locked(&mut st, evt);
+                    }
+                    st.cover_cache.clear();
+                }
+            }
+            if let Ok(mut st) = shared.lock() {
+                let dir = st.project_dir.clone();
+                let _ = st.project.save_to_dir(&dir);
+                let _ = st.settings.save();
+            }
+            match elevation::relaunch_as_administrator(std::process::id()) {
+                Ok(()) => {
+                    ai::shutdown_builtin_ai();
+                    *should_exit = true;
+                }
+                Err(e) if e == elevation::UAC_CANCELLED_ERR => {
+                    push_js(
+                        webview,
+                        "toast",
+                        json!({
+                            "kind": "info",
+                            "title": "Niet opnieuw gestart",
+                            "message": "De Windows-toestemming is geannuleerd. Je werkt gewoon veilig verder in de normale modus."
+                        }),
+                    );
+                }
+                Err(e) => {
+                    push_js(webview, "error", json!({ "message": e }));
+                }
+            }
+        }
         _ => {}
     }
 }
 
 fn ensure_extension(path: PathBuf, ext: &str) -> PathBuf {
-    if path.extension().is_none() {
-        path.with_extension(ext)
-    } else {
-        path
+    let already_matches = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    if already_matches {
+        return path;
+    }
+    let mut os: OsString = path.into_os_string();
+    os.push(".");
+    os.push(ext);
+    PathBuf::from(os)
+}
+
+fn sanitize_branding_paths(branding: &mut BrandingConfig) {
+    for slot in [
+        &mut branding.logo_path,
+        &mut branding.docx_template_path,
+        &mut branding.pptx_template_path,
+    ] {
+        if let Some(ref p) = *slot {
+            if !brand_import::is_inside_brand_assets_dir(Path::new(p)) {
+                *slot = None;
+            }
+        }
     }
 }
 
+const MAX_IMPORT_IMAGE_BYTES: u64 = 30 * 1024 * 1024;
+
+fn read_image_file_capped(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|_| "Kon de gekozen afbeelding niet lezen.".to_string())?;
+    if meta.len() > MAX_IMPORT_IMAGE_BYTES {
+        return Err("De afbeelding is groter dan 30 MB.".to_string());
+    }
+    std::fs::read(path).map_err(|_| "Kon de gekozen afbeelding niet lezen.".to_string())
+}
+
 /// Decodes PNG/JPEG/WebP/BMP bytes, saves a crisp PNG into `project_dir/screenshots`,
-/// and attaches it to the specified (or active) dia, or appends a new dia if none exists.
+/// and attaches it to the specified (or active) dia, or appends a new dia if `append_new` is true or none exists.
 fn apply_image_bytes_to_step(
     shared: &Arc<Mutex<SharedState>>,
     step_id: Option<&str>,
     raw_bytes: &[u8],
+    append_new: bool,
 ) -> Result<String, String> {
-    if raw_bytes.len() > 30 * 1024 * 1024 {
+    if raw_bytes.len() as u64 > MAX_IMPORT_IMAGE_BYTES {
         return Err("De afbeelding is groter dan 30 MB.".to_string());
     }
     let decoded = image::load_from_memory(raw_bytes)
@@ -2856,11 +3264,15 @@ fn apply_image_bytes_to_step(
     let shots_dir = pdir.join("screenshots");
     std::fs::create_dir_all(&shots_dir).map_err(|e| e.to_string())?;
 
-    let chosen_id = step_id
-        .map(str::to_string)
-        .or_else(|| st.active_step_id.clone())
-        .filter(|id| st.project.steps.iter().any(|s| &s.id == id))
-        .or_else(|| st.project.steps.last().map(|s| s.id.clone()));
+    let chosen_id = if append_new {
+        None
+    } else {
+        step_id
+            .map(str::to_string)
+            .or_else(|| st.active_step_id.clone())
+            .filter(|id| st.project.steps.iter().any(|s| &s.id == id))
+            .or_else(|| st.project.steps.last().map(|s| s.id.clone()))
+    };
 
     let target_id = if let Some(id) = chosen_id {
         id
@@ -2889,7 +3301,7 @@ fn apply_image_bytes_to_step(
     }
     st.encoded_shot_cache.clear();
     st.cover_cache.clear();
-    let _ = st.project.save_to_dir(&pdir);
+    st.project.save_to_dir(&pdir)?;
     Ok(target_id)
 }
 
@@ -2898,8 +3310,26 @@ fn handle_external_files(
     paths: &[PathBuf],
     shared: &Arc<Mutex<SharedState>>,
     webview: &wry::WebView,
-    recorder: Option<&RecorderSession>,
+    recorder: Option<&ActiveRecorder>,
 ) {
+    let image_count = paths
+        .iter()
+        .filter(|p| {
+            p.is_file()
+                && matches!(
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "bmp"
+                )
+        })
+        .count();
+    let append_each_image = image_count > 1;
+    let mut added_images = 0usize;
+    let mut last_image_step_id: Option<String> = None;
+
     for p in paths {
         if !p.is_file() {
             continue;
@@ -2920,9 +3350,8 @@ fn handle_external_files(
                         st.project = proj;
                         st.project_dir = dir;
                         st.clear_caches_and_history();
-                        st.cover_cache.clear();
                     }
-                    push_snapshot(shared, webview, recorder);
+                    push_snapshot_with_sync(shared, webview, recorder, true);
                     push_js(webview, "switch_view", json!({ "view": "editor" }));
                     push_js(
                         webview,
@@ -2939,6 +3368,8 @@ fn handle_external_files(
         } else if ext == "gsconfig" {
             match settings_bundle::import_settings_bundle(p) {
                 Ok((imported, summary)) => {
+                    let preset = imported.ai.builtin_preset;
+                    let preset_ready = ai::is_builtin_ai_installed(preset);
                     if let Ok(mut st) = shared.lock() {
                         st.project.branding = imported.branding.clone();
                         st.settings = imported;
@@ -2947,6 +3378,22 @@ fn handle_external_files(
                         let _ = st.project.save_to_dir(&dir);
                     }
                     push_snapshot(shared, webview, recorder);
+                    let filename = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("instellingen.gsconfig")
+                        .to_string();
+                    push_js(
+                        webview,
+                        "settings_bundle_done",
+                        json!({
+                            "action": "import",
+                            "ok": true,
+                            "filename": filename,
+                            "summary": summary.summary_nl(),
+                            "ai_preset_installed": preset_ready,
+                        }),
+                    );
                     push_js(
                         webview,
                         "toast",
@@ -2960,26 +3407,38 @@ fn handle_external_files(
                 Err(e) => push_js(webview, "error", json!({ "message": e })),
             }
         } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
-            match std::fs::read(p) {
-                Ok(bytes) => match apply_image_bytes_to_step(shared, None, &bytes) {
+            match read_image_file_capped(p) {
+                Ok(bytes) => match apply_image_bytes_to_step(shared, None, &bytes, append_each_image) {
                     Ok(target_id) => {
-                        push_snapshot(shared, webview, recorder);
-                        push_js(webview, "select_step", json!({ "id": target_id }));
-                        push_js(
-                            webview,
-                            "toast",
-                            json!({
-                                "kind": "success",
-                                "title": "Afbeelding toegevoegd",
-                                "message": "De neergezette afbeelding staat nu op je dia."
-                            }),
-                        );
+                        added_images += 1;
+                        last_image_step_id = Some(target_id);
                     }
                     Err(e) => push_js(webview, "error", json!({ "message": e })),
                 },
-                Err(_) => push_js(webview, "error", json!({ "message": "Kon de afbeelding niet lezen." })),
+                Err(e) => push_js(webview, "error", json!({ "message": e })),
             }
         }
+    }
+
+    if added_images > 0 {
+        push_snapshot(shared, webview, recorder);
+        if let Some(target_id) = last_image_step_id {
+            push_js(webview, "select_step", json!({ "id": target_id }));
+        }
+        let msg = if added_images == 1 {
+            "De neergezette afbeelding staat nu op je dia.".to_string()
+        } else {
+            format!("{added_images} afbeeldingen toegevoegd als nieuwe dia's.")
+        };
+        push_js(
+            webview,
+            "toast",
+            json!({
+                "kind": "success",
+                "title": if added_images == 1 { "Afbeelding toegevoegd" } else { "Afbeeldingen toegevoegd" },
+                "message": msg
+            }),
+        );
     }
 }
 
@@ -3076,38 +3535,76 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
         RecorderEvent::StatusMessage(m) => {
             return Err(m);
         }
+        RecorderEvent::ElevatedWindowChanged(app_opt) => {
+            if let Some(app) = app_opt {
+                st.encountered_elevated_app = Some(app);
+            }
+        }
     }
     Ok(last_label)
 }
 
-fn handle_recorder_event(
-    evt: RecorderEvent,
+fn handle_recorder_events(
+    events: Vec<RecorderEvent>,
     shared: &Arc<Mutex<SharedState>>,
     webview: &wry::WebView,
-    recorder: Option<&RecorderSession>,
+    recorder: Option<&ActiveRecorder>,
 ) {
-    let outcome = if let Ok(mut st) = shared.lock() {
-        apply_recorder_event_locked(&mut st, evt)
-    } else {
-        Ok(None)
-    };
-    match outcome {
-        Ok(last_label) => {
-            push_snapshot(shared, webview, recorder);
-            if let Some(lbl) = last_label {
-                push_js(webview, "recorded_step", json!({ "label": lbl }));
+    let mut last_label: Option<String> = None;
+    let mut errors: Vec<String> = Vec::new();
+    let mut elev_update: Option<Option<String>> = None;
+    let mut any_applied = false;
+    if let Ok(mut st) = shared.lock() {
+        for evt in events {
+            match evt {
+                RecorderEvent::ElevatedWindowChanged(app_opt) => {
+                    if let Some(ref app) = app_opt {
+                        st.encountered_elevated_app = Some(app.clone());
+                    }
+                    elev_update = Some(app_opt);
+                }
+                other => match apply_recorder_event_locked(&mut st, other) {
+                    Ok(lbl) => {
+                        any_applied = true;
+                        if lbl.is_some() {
+                            last_label = lbl;
+                        }
+                    }
+                    Err(m) => errors.push(m),
+                },
             }
         }
-        Err(m) => {
-            push_js(webview, "error", json!({ "message": m }));
+        if any_applied {
+            st.cover_cache.clear();
         }
+    }
+    if any_applied {
+        push_snapshot(shared, webview, recorder);
+        if let Some(lbl) = last_label {
+            push_js(webview, "recorded_step", json!({ "label": lbl }));
+        }
+    }
+    if let Some(app_opt) = elev_update {
+        push_js(webview, "elevated_window", json!({ "app": app_opt }));
+    }
+    for err in errors {
+        push_js(webview, "error", json!({ "message": err }));
     }
 }
 
 fn push_snapshot(
     shared: &Arc<Mutex<SharedState>>,
     webview: &wry::WebView,
-    recorder: Option<&RecorderSession>,
+    recorder: Option<&ActiveRecorder>,
+) {
+    push_snapshot_with_sync(shared, webview, recorder, false);
+}
+
+fn push_snapshot_with_sync(
+    shared: &Arc<Mutex<SharedState>>,
+    webview: &wry::WebView,
+    recorder: Option<&ActiveRecorder>,
+    force_sync_inputs: bool,
 ) {
     // Extract state under brief lock, then drop lock BEFORE filesystem scans (`list_library` / GGUF checks)!
     let (project, dir_name, settings, can_undo, can_redo, latest_update, cached_lib) = {
@@ -3168,9 +3665,12 @@ fn push_snapshot(
         app_version: updater::CURRENT_VERSION.to_string(),
         install_mode_label: updater::detect_install_mode().label_nl().to_string(),
         is_msix: updater::is_running_as_msix(),
+        is_elevated: elevation::is_current_process_elevated(),
+        using_fallback_library: library::is_using_local_fallback_library(),
         latest_update,
         effective_language,
         detected_system_language,
+        force_sync_inputs,
     };
 
     if let Ok(val) = serde_json::to_value(snap) {
@@ -3368,9 +3868,16 @@ fn webview2_data_dir() -> PathBuf {
     if std::env::args().any(|a| a.starts_with("--open=")) {
         return std::env::temp_dir().join(format!("Guideslide-Preview-WV2-{}", std::process::id()));
     }
+    // Separate WebView2 user-data folder when running elevated (Administrator) so High-IL
+    // ACLs/lockfiles never break subsequent standard-user launches (0x80070005 / 0x80004005).
+    let folder = if elevation::is_current_process_elevated() {
+        "WebView2-Admin"
+    } else {
+        "WebView2"
+    };
     directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
-        .map(|d| d.data_local_dir().join("WebView2"))
-        .unwrap_or_else(|| std::env::temp_dir().join("Guideslide-WebView2"))
+        .map(|d| d.data_local_dir().join(folder))
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("Guideslide-{folder}")))
 }
 
 fn parse_cli_window_size() -> Option<(f64, f64)> {
@@ -3536,17 +4043,78 @@ fn url_decode_simple(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn is_blocked_shell_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "exe"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "msi"
+            | "msp"
+            | "ps1"
+            | "psm1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "hta"
+            | "scr"
+            | "pif"
+            | "reg"
+            | "lnk"
+            | "cpl"
+            | "msc"
+            | "dll"
+            | "jar"
+    )
+}
+
+#[cfg(windows)]
+fn shell_execute_open(target: &std::ffi::OsStr) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 fn open_in_windows(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    if path.is_file() && is_blocked_shell_extension(path) {
+        return;
+    }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("explorer").arg(path).spawn();
+        shell_execute_open(path.as_os_str());
     }
 }
 
 fn open_url_in_browser(url: &str) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("explorer").arg(url).spawn();
+        shell_execute_open(std::ffi::OsStr::new(url));
     }
     #[cfg(not(windows))]
     {
@@ -3580,6 +4148,7 @@ mod tests {
             last_undo_coalesce: None,
             latest_update: None,
             startup_toast: None,
+            encountered_elevated_app: None,
         };
 
         // Change 1: move click point
