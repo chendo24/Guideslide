@@ -35,6 +35,7 @@ pub fn export_docx(
     let fonts = FontSet::global();
     let jq = jpeg_quality.clamp(65, 98);
     let step_count = project.steps.len();
+    let lang = project.effective_language();
 
     // Parallel per-step screenshot rendering & JPEG encoding across CPU cores (zero extra crates!)
     let mut results: Vec<Result<PreparedDocxStep, String>> = std::thread::scope(|scope| {
@@ -48,7 +49,9 @@ pub fn export_docx(
                 .steps
                 .iter()
                 .enumerate()
-                .map(|(idx, step)| prepare_docx_step(idx, step, project_dir, &project.branding, fonts, jq))
+                .map(|(idx, step)| {
+                    prepare_docx_step(idx, step, project_dir, &project.branding, fonts, jq, lang)
+                })
                 .collect());
         }
         let chunk_size = step_count.div_ceil(workers);
@@ -64,7 +67,15 @@ pub fn export_docx(
                         .iter()
                         .enumerate()
                         .map(|(offset, step)| {
-                            prepare_docx_step(start_idx + offset, step, project_dir, branding, fonts, jq)
+                            prepare_docx_step(
+                                start_idx + offset,
+                                step,
+                                project_dir,
+                                branding,
+                                fonts,
+                                jq,
+                                lang,
+                            )
                         })
                         .collect::<Vec<_>>()
                 })
@@ -110,6 +121,7 @@ fn prepare_docx_step(
     branding: &crate::model::BrandingConfig,
     fonts: &FontSet,
     jq: u8,
+    lang: &str,
 ) -> Result<PreparedDocxStep, String> {
     let mut jpeg_bytes = None;
     let mut img_w = 0u32;
@@ -135,7 +147,7 @@ fn prepare_docx_step(
         title: step.title.clone(),
         description: step.description.clone(),
         tip: step.tip.clone(),
-        action_label: step.kind.label_nl().to_string(),
+        action_label: step.kind.label_localized(lang).to_string(),
         app_name: step.ui_info.app_name.clone(),
         jpeg_bytes,
         img_w,
@@ -624,9 +636,10 @@ fn build_guide_body_xml(
     } else {
         project.branding.font_name.trim()
     };
+    let es = project.export_strings();
     let date_str = project.updated_at.format("%d-%m-%Y").to_string();
     let company = if project.branding.company_name.trim().is_empty() {
-        "Handleiding"
+        es.guide_title
     } else {
         project.branding.company_name.trim()
     };
@@ -644,6 +657,24 @@ fn build_guide_body_xml(
     }
 
     // Hero Title Banner Table (strict ECMA-376 order: tblPr -> tblBorders[top,left,bottom,right] -> tblCellMar -> tblGrid -> tr -> tc[tcW, shd])
+    let banner_meta = if project.branding.company_name.trim().is_empty() {
+        format!(
+            "{}  •  {} {}  •  {}",
+            es.guide_upper,
+            steps.len(),
+            if steps.len() == 1 { es.step_upper } else { es.steps_upper },
+            date_str
+        )
+    } else {
+        format!(
+            "{}  •  {}  •  {} {}  •  {}",
+            es.guide_upper,
+            company.to_uppercase(),
+            steps.len(),
+            if steps.len() == 1 { es.step_upper } else { es.steps_upper },
+            date_str
+        )
+    };
     body.push_str(&format!(
         r#"<w:tbl>
   <w:tblPr>
@@ -660,7 +691,7 @@ fn build_guide_body_xml(
   <w:tr><w:tc>
     <w:tcPr><w:tcW w:w="9360" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/></w:tcPr>
     <w:p><w:pPr><w:spacing w:after="60"/></w:pPr>
-      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="{accent}"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">HANDLEIDING  •  {comp}  •  {cnt} {step_word}  •  {date}</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="{accent}"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">{meta}</w:t></w:r>
     </w:p>
     <w:p><w:pPr><w:spacing w:after="80"/></w:pPr>
       <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="0F172A"/><w:sz w:val="44"/></w:rPr>{title}</w:r>
@@ -673,10 +704,7 @@ fn build_guide_body_xml(
 "#,
         accent = accent,
         f = xml_escape(font),
-        comp = xml_escape(&company.to_uppercase()),
-        cnt = steps.len(),
-        step_word = if steps.len() == 1 { "STAP" } else { "STAPPEN" },
-        date = date_str,
+        meta = xml_escape(&banner_meta),
         title = xml_multiline_text(&project.title),
         sub = xml_multiline_text(&project.subtitle),
     ));
@@ -709,13 +737,14 @@ fn build_guide_body_xml(
     <w:pBdr><w:bottom w:val="single" w:sz="6" w:space="4" w:color="E2E8F0"/></w:pBdr>
     <w:spacing w:before="280" w:after="80"/>
   </w:pPr>
-  <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="{accent}"/><w:sz w:val="26"/></w:rPr><w:t xml:space="preserve">Stap {num}  </w:t></w:r>
+  <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="{accent}"/><w:sz w:val="26"/></w:rPr><w:t xml:space="preserve">{step_lbl} {num}  </w:t></w:r>
   <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:b/><w:color w:val="0F172A"/><w:sz w:val="26"/></w:rPr>{title}</w:r>
   <w:r><w:rPr><w:rFonts w:ascii="{f}" w:hAnsi="{f}"/><w:color w:val="64748B"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">   ({tag})</w:t></w:r>
 </w:p>
 "#,
             f = xml_escape(font),
             accent = accent,
+            step_lbl = xml_escape(es.step_title),
             num = s.step_num,
             title = xml_multiline_text(&s.title),
             tag = xml_escape(&meta_tag),
@@ -870,11 +899,12 @@ fn build_header_xml(project: &Project, font: &str, accent: &str) -> String {
 
 fn build_footer_xml(project: &Project, font: &str) -> String {
     let f = xml_escape(font);
+    let es = project.export_strings();
     let comp = project.branding.company_name.trim();
     let prefix = if comp.is_empty() {
-        "Pagina ".to_string()
+        format!("{} ", es.page_word)
     } else {
-        format!("{}  \u{2022}  Pagina ", xml_escape(comp))
+        format!("{}  \u{2022}  {} ", xml_escape(comp), es.page_word)
     };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

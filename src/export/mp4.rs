@@ -125,10 +125,12 @@ pub fn render_mp4_frames(
         let mut stage_scratch = RgbaImage::new(1, 1);
 
         // Pre-render the static lower-third bar ONCE for this entire step!
+        let es = project.export_strings();
         let lower_third = render_step_lower_third(
             step,
             step_num,
             project.steps.len(),
+            es.step_title,
             &project.branding,
             fonts,
             video_w,
@@ -485,6 +487,7 @@ fn render_step_lower_third(
     step: &Step,
     step_num: usize,
     total_steps: usize,
+    step_title_word: &str,
     branding: &crate::model::BrandingConfig,
     fonts: &FontSet,
     video_w: u32,
@@ -509,7 +512,7 @@ fn render_step_lower_third(
         Rgba([255, 255, 255, 255]),
     );
 
-    let counter = format!("Stap {step_num} / {total_steps}");
+    let counter = format!("{step_title_word} {step_num} / {total_steps}");
     let cw_txt = measure_text_width(fonts, true, 16.0 * sc, &counter);
     let max_title_w = (video_w as f32 - cw_txt - 160.0 * sc).max(200.0 * sc);
     let fitted_title = fit_text_width(fonts, true, 25.0 * sc, &step.title, max_title_w);
@@ -562,11 +565,13 @@ fn render_intro_card(
     video_w: u32,
     video_h: u32,
 ) -> RgbaImage {
+    let es = project.export_strings();
     let sc = video_h as f32 / 720.0;
     let mut img = RgbaImage::from_pixel(video_w, video_h, Rgba([9, 11, 18, 255]));
     draw_filled_rect(&mut img, 0, 0, s_i32(16.0, sc), video_h as i32, accent);
 
-    draw_filled_rect(&mut img, s_i32(96.0, sc), s_i32(150.0, sc), s_i32(220.0, sc), s_i32(42.0, sc), accent);
+    let pill_w = (measure_text_width(fonts, true, 18.0 * sc, es.guide_upper) + 52.0 * sc).max(160.0 * sc);
+    draw_filled_rect(&mut img, s_i32(96.0, sc), s_i32(150.0, sc), pill_w.round() as i32, s_i32(42.0, sc), accent);
     draw_text_rgba(
         &mut img,
         fonts,
@@ -574,7 +579,7 @@ fn render_intro_card(
         18.0 * sc,
         s_i32(122.0, sc),
         s_i32(161.0, sc),
-        "HANDLEIDING",
+        es.guide_upper,
         Rgba([255, 255, 255, 255]),
     );
 
@@ -636,7 +641,11 @@ fn render_intro_card(
     );
 
     let brand_lbl = project.branding.company_name.trim();
-    let step_word = if project.steps.len() == 1 { "stap" } else { "stappen" };
+    let step_word = if project.steps.len() == 1 {
+        es.step_lower
+    } else {
+        es.steps_lower
+    };
     let meta = if brand_lbl.is_empty() {
         format!("{} {step_word}", project.steps.len())
     } else {
@@ -681,7 +690,8 @@ fn render_outro_card(
         Rgba([255, 255, 255, 255]),
     );
 
-    let title = "Klaar! Alle stappen voltooid";
+    let es = project.export_strings();
+    let title = es.outro_title;
     let tw = measure_text_width(fonts, true, 44.0 * sc, title);
     draw_text_rgba(
         &mut img,
@@ -694,15 +704,7 @@ fn render_outro_card(
         Rgba([255, 255, 255, 255]),
     );
 
-    let sub = format!(
-        "Je hebt {} van '{}' bekeken.",
-        if project.steps.len() == 1 {
-            "de stap".to_string()
-        } else {
-            format!("alle {} stappen", project.steps.len())
-        },
-        project.title
-    );
+    let sub = es.outro_subtitle(project.steps.len(), &project.title, true);
     let max_sub_w = (video_w as f32 - 180.0 * sc).max(240.0 * sc);
     let sw = measure_text_width(fonts, false, 22.0 * sc, &sub);
     if sw <= max_sub_w {

@@ -15,6 +15,32 @@ pub struct CapturedScreen {
     pub monitor: MonitorRect,
 }
 
+/// Raw top-down BGRA framebuffer straight out of Win32 `BitBlt` + `GetDIBits` (~6-15ms),
+/// allowing low-level hooks to freeze the exact pre-Enter / pre-Click / pre-Drop frame
+/// BEFORE the target application mutates the screen, while deferring BGRA->RGBA swizzle to the worker!
+#[derive(Debug)]
+pub struct RawBgraFrame {
+    pub bgra: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub monitor: MonitorRect,
+}
+
+impl RawBgraFrame {
+    pub fn into_captured_screen(mut self) -> Result<CapturedScreen, String> {
+        for px in self.bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        let image = RgbaImage::from_raw(self.width, self.height, self.bgra)
+            .ok_or_else(|| "Kon RgbaImage niet opbouwen.".to_string())?;
+        Ok(CapturedScreen {
+            image,
+            monitor: self.monitor,
+        })
+    }
+}
+
 #[cfg(windows)]
 pub fn enable_per_monitor_dpi_awareness() {
     use windows::Win32::UI::HiDpi::{
@@ -106,6 +132,18 @@ pub fn foreground_monitor_rect() -> MonitorRect {
 #[cfg(windows)]
 pub fn capture_foreground_monitor() -> Result<CapturedScreen, String> {
     capture_rect(foreground_monitor_rect())
+}
+
+/// Ultra-fast raw BGRA capture of the foreground monitor (defers RGBA swizzle to worker thread).
+#[cfg(windows)]
+pub fn capture_foreground_raw_bgra() -> Result<RawBgraFrame, String> {
+    capture_rect_raw_bgra(foreground_monitor_rect())
+}
+
+/// Ultra-fast raw BGRA capture of the monitor containing screen point `(x, y)`.
+#[cfg(windows)]
+pub fn capture_monitor_at_raw_bgra(x: i32, y: i32) -> Result<RawBgraFrame, String> {
+    capture_rect_raw_bgra(get_monitor_rect_at(x, y))
 }
 
 /// Returns `(app_name, window_title, window_rect)` for the active foreground window.
@@ -225,7 +263,7 @@ pub fn focused_caret_rect(monitor: MonitorRect) -> Option<crate::model::NormRect
 }
 
 #[cfg(windows)]
-pub fn capture_rect(monitor: MonitorRect) -> Result<CapturedScreen, String> {
+pub fn capture_rect_raw_bgra(monitor: MonitorRect) -> Result<RawBgraFrame, String> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
@@ -310,17 +348,18 @@ pub fn capture_rect(monitor: MonitorRect) -> Result<CapturedScreen, String> {
             return Err("Schermopname (GetDIBits) mislukt.".to_string());
         }
 
-        // Convert BGRA -> RGBA in place
-        for px in buf.chunks_exact_mut(4) {
-            px.swap(0, 2);
-            px[3] = 255;
-        }
-
-        let image = RgbaImage::from_raw(w as u32, h as u32, buf)
-            .ok_or_else(|| "Kon RgbaImage niet opbouwen.".to_string())?;
-
-        Ok(CapturedScreen { image, monitor })
+        Ok(RawBgraFrame {
+            bgra: buf,
+            width: w as u32,
+            height: h as u32,
+            monitor,
+        })
     }
+}
+
+#[cfg(windows)]
+pub fn capture_rect(monitor: MonitorRect) -> Result<CapturedScreen, String> {
+    capture_rect_raw_bgra(monitor)?.into_captured_screen()
 }
 
 /// Returns process ID of the TOP-LEVEL root window under screen point (x, y).
@@ -477,5 +516,29 @@ pub fn friendly_process_name(pid: u32) -> String {
                 }
             }
         }
+    }
+}
+
+/// Localizes built-in Windows shell app names ("Windows Verkenner" <-> "File Explorer",
+/// "Kladblok" <-> "Notepad") so English/German/French guides never leak Dutch app names.
+pub fn localize_app_name(app_name: &str, lang: &str) -> String {
+    let base = lang.to_ascii_lowercase();
+    let base = base.split(['-', '_']).next().unwrap_or("en");
+    match app_name.trim() {
+        "Windows Verkenner" | "File Explorer" | "Explorer" => match base {
+            "nl" => "Windows Verkenner".to_string(),
+            "de" => "Datei-Explorer".to_string(),
+            "fr" => "Explorateur de fichiers".to_string(),
+            "es" => "Explorador de archivos".to_string(),
+            _ => "File Explorer".to_string(),
+        },
+        "Kladblok" | "Notepad" => match base {
+            "nl" => "Kladblok".to_string(),
+            "de" => "Editor".to_string(),
+            "fr" => "Bloc-notes".to_string(),
+            "es" => "Bloc de notas".to_string(),
+            _ => "Notepad".to_string(),
+        },
+        other => other.to_string(),
     }
 }

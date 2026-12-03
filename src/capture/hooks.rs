@@ -1,14 +1,15 @@
 use crate::capture::screen::{
-    capture_foreground_monitor, capture_monitor_at, foreground_monitor_rect, foreground_window_pid,
-    window_pid_at, CapturedScreen, MonitorRect,
+    capture_foreground_monitor, capture_foreground_raw_bgra, capture_monitor_at,
+    capture_monitor_at_raw_bgra, foreground_monitor_rect, foreground_window_pid, localize_app_name,
+    window_pid_at, CapturedScreen, MonitorRect, RawBgraFrame,
 };
 use crate::capture::uia::UiaInspector;
 use crate::model::{CropMode, NormRect, Step, StepKind, UiElementInfo};
 use chrono::Local;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -65,8 +66,15 @@ enum RawHookEvent {
         y: i32,
         right_click: bool,
         time: Instant,
+        pre_shot: Option<RawBgraFrame>,
     },
     MouseUp {
+        x: i32,
+        y: i32,
+        time: Instant,
+        pre_drop_shot: Option<RawBgraFrame>,
+    },
+    DragHover {
         x: i32,
         y: i32,
         time: Instant,
@@ -76,16 +84,178 @@ enum RawHookEvent {
     KeyCtrlBackspace,
     KeyDelete,
     KeySelectAll,
-    KeyCommit, // Enter / Tab
+    KeyCommit {
+        pre_shot: Option<RawBgraFrame>,
+    }, // Enter / Tab
     Pause,
-    Shortcut(String),
+    Shortcut {
+        keys: String,
+        pre_typing_shot: Option<RawBgraFrame>,
+    },
     ManualScreenshot,
     Stop,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum GateTarget {
+    Foreground,
+    Point(i32, i32),
+}
+
+struct GateRequest {
+    seq: u64,
+    target: GateTarget,
+    settle_delay_ms: u64,
+}
+
+struct GateState {
+    seq: u64,
+    request: Option<GateRequest>,
+    response: Option<(u64, Option<RawBgraFrame>)>,
+    shutdown: bool,
+}
+
+/// Dedicated ultra-fast raw BGRA capture gate (~6-15ms) allowing `WH_KEYBOARD_LL` & `WH_MOUSE_LL`
+/// to snapshot the exact pre-Enter / pre-Click / pre-Drop framebuffer BEFORE calling `CallNextHookEx`,
+/// bounded by a hard timeout (<75ms, well below Windows' 300ms `LowLevelHooksTimeout`) so hooks
+/// NEVER stall or get dropped by Windows!
+struct PreCommitCaptureGate {
+    inner: Arc<(Mutex<GateState>, Condvar)>,
+    join: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl PreCommitCaptureGate {
+    fn start() -> Arc<Self> {
+        Self::start_with_fn(|target| match target {
+            GateTarget::Foreground => capture_foreground_raw_bgra().ok(),
+            GateTarget::Point(x, y) => capture_monitor_at_raw_bgra(x, y).ok(),
+        })
+    }
+
+    fn start_with_fn<F>(capture_fn: F) -> Arc<Self>
+    where
+        F: Fn(GateTarget) -> Option<RawBgraFrame> + Send + 'static,
+    {
+        let inner = Arc::new((
+            Mutex::new(GateState {
+                seq: 0,
+                request: None,
+                response: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_inner = Arc::clone(&inner);
+        let handle = thread::Builder::new()
+            .name("guideslide-precommit-cap".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_inner;
+                loop {
+                    let req = {
+                        let Ok(mut st) = lock.lock() else { break };
+                        while st.request.is_none() && !st.shutdown {
+                            st = match cvar.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if st.shutdown {
+                            break;
+                        }
+                        st.request.take()
+                    };
+                    let Some(req) = req else { continue };
+                    if req.settle_delay_ms > 0 {
+                        thread::sleep(Duration::from_millis(req.settle_delay_ms.min(25)));
+                    }
+                    let frame = capture_fn(req.target);
+                    if let Ok(mut st) = lock.lock() {
+                        st.response = Some((req.seq, frame));
+                        cvar.notify_all();
+                    }
+                }
+            })
+            .ok();
+        Arc::new(Self {
+            inner,
+            join: Mutex::new(handle),
+        })
+    }
+
+    fn capture_blocking(
+        &self,
+        target: GateTarget,
+        settle_delay_ms: u64,
+        timeout: Duration,
+    ) -> Option<RawBgraFrame> {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return None;
+        };
+        if st.shutdown {
+            return None;
+        }
+        st.seq = st.seq.wrapping_add(1).max(1);
+        let my_seq = st.seq;
+        st.request = Some(GateRequest {
+            seq: my_seq,
+            target,
+            settle_delay_ms,
+        });
+        cvar.notify_all();
+
+        let deadline = Instant::now() + timeout;
+        while !st.shutdown {
+            if st.response.as_ref().is_some_and(|(s, _)| *s == my_seq) {
+                return st.response.take().and_then(|(_, f)| f);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let Ok((next, wait_res)) = cvar.wait_timeout(st, rem) else {
+                return None;
+            };
+            st = next;
+            if wait_res.timed_out() {
+                if st.response.as_ref().is_some_and(|(s, _)| *s == my_seq) {
+                    return st.response.take().and_then(|(_, f)| f);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            st.shutdown = true;
+            st.request = None;
+            cvar.notify_all();
+        }
+        if let Ok(mut j) = self.join.lock() {
+            if let Some(h) = j.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 static GLOBAL_HOOK_TX: OnceLock<Mutex<Option<mpsc::Sender<RawHookEvent>>>> = OnceLock::new();
+static GLOBAL_CAPTURE_GATE: OnceLock<Mutex<Option<Arc<PreCommitCaptureGate>>>> = OnceLock::new();
+static SESSION_EPOCH: OnceLock<Instant> = OnceLock::new();
+static HOOK_MY_PID: AtomicU32 = AtomicU32::new(0);
 static HOOK_PAUSED: AtomicBool = AtomicBool::new(false);
 static HOOK_CAPTURE_SHORTCUTS: AtomicBool = AtomicBool::new(true);
+// Lock-free typing & drag tracking inside hooks so pre-Enter & pre-Drop captures fire ONLY when needed!
+static HOOK_TYPING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOK_LAST_KEY_MS: AtomicU64 = AtomicU64::new(0);
+static HOOK_LBUTTON_DOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_LBUTTON_X: AtomicI32 = AtomicI32::new(0);
+static HOOK_LBUTTON_Y: AtomicI32 = AtomicI32::new(0);
+static HOOK_LBUTTON_MS: AtomicU64 = AtomicU64::new(0);
+static HOOK_LAST_DRAG_HOVER_MS: AtomicU64 = AtomicU64::new(0);
 // Track modifier keys & dead-key state directly inside WH_KEYBOARD_LL (zero GetAsyncKeyState!)
 static MOD_LCTRL: AtomicBool = AtomicBool::new(false);
 static MOD_RCTRL: AtomicBool = AtomicBool::new(false);
@@ -94,6 +264,23 @@ static MOD_RALT: AtomicBool = AtomicBool::new(false);
 static MOD_LSHIFT: AtomicBool = AtomicBool::new(false);
 static MOD_RSHIFT: AtomicBool = AtomicBool::new(false);
 static LAST_DEAD_KEY: AtomicU32 = AtomicU32::new(0);
+
+fn hook_now_ms() -> u64 {
+    let epoch = SESSION_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis() as u64
+}
+
+fn capture_pre_commit(
+    target: GateTarget,
+    settle_delay_ms: u64,
+    timeout: Duration,
+) -> Option<RawBgraFrame> {
+    let gate = GLOBAL_CAPTURE_GATE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| g.clone())?;
+    gate.capture_blocking(target, settle_delay_ms, timeout)
+}
 
 fn reset_hook_modifiers() {
     MOD_LCTRL.store(false, Ordering::Relaxed);
@@ -105,10 +292,18 @@ fn reset_hook_modifiers() {
     LAST_DEAD_KEY.store(0, Ordering::Relaxed);
 }
 
+fn reset_hook_gesture_state() {
+    HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
+    HOOK_LAST_KEY_MS.store(0, Ordering::Relaxed);
+    HOOK_LBUTTON_DOWN.store(false, Ordering::SeqCst);
+    HOOK_LAST_DRAG_HOVER_MS.store(0, Ordering::Relaxed);
+}
+
 pub struct RecorderSession {
     paused: Arc<AtomicBool>,
     hook_thread_id: Arc<AtomicU32>,
     hook_abort: Arc<AtomicBool>,
+    capture_gate: Option<Arc<PreCommitCaptureGate>>,
     raw_tx: mpsc::Sender<RawHookEvent>,
     pub events_rx: mpsc::Receiver<RecorderEvent>,
     _hook_join: Option<thread::JoinHandle<()>>,
@@ -123,10 +318,19 @@ impl RecorderSession {
         let (raw_tx, raw_rx) = mpsc::channel::<RawHookEvent>();
         let (event_tx, events_rx) = mpsc::channel::<RecorderEvent>();
 
+        let _ = SESSION_EPOCH.get_or_init(Instant::now);
+        HOOK_MY_PID.store(std::process::id(), Ordering::SeqCst);
         let paused = Arc::new(AtomicBool::new(false));
         HOOK_PAUSED.store(false, Ordering::SeqCst);
         HOOK_CAPTURE_SHORTCUTS.store(config.capture_shortcuts, Ordering::SeqCst);
         reset_hook_modifiers();
+        reset_hook_gesture_state();
+
+        let capture_gate = PreCommitCaptureGate::start();
+        let gate_slot = GLOBAL_CAPTURE_GATE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = gate_slot.lock() {
+            *guard = Some(Arc::clone(&capture_gate));
+        }
 
         let slot = GLOBAL_HOOK_TX.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = slot.lock() {
@@ -148,7 +352,13 @@ impl RecorderSession {
             .spawn(move || {
                 run_windows_hook_loop(tid_clone, abort_clone, ready_tx, worker_tx_err, capture_typing);
             })
-            .map_err(|e| format!("Kon hook-thread niet starten: {e}"))?;
+            .map_err(|e| {
+                if let Ok(mut g) = gate_slot.lock() {
+                    *g = None;
+                }
+                capture_gate.shutdown();
+                format!("Kon hook-thread niet starten: {e}")
+            })?;
 
         // Wait until the hook thread has created its Win32 message queue & stored its TID (prevents stop() deadlock!)
         if ready_rx.recv_timeout(Duration::from_secs(3)).is_err() {
@@ -156,6 +366,10 @@ impl RecorderSession {
             if let Ok(mut guard) = slot.lock() {
                 *guard = None;
             }
+            if let Ok(mut guard) = gate_slot.lock() {
+                *guard = None;
+            }
+            capture_gate.shutdown();
             post_wm_quit_to_tid(hook_thread_id.load(Ordering::SeqCst));
             let _ = hook_join.join();
             return Err("De Windows opname-hook startte niet op tijd.".to_string());
@@ -173,6 +387,10 @@ impl RecorderSession {
                 if let Ok(mut guard) = slot.lock() {
                     *guard = None;
                 }
+                if let Ok(mut guard) = gate_slot.lock() {
+                    *guard = None;
+                }
+                capture_gate.shutdown();
                 post_wm_quit_to_tid(hook_thread_id.load(Ordering::SeqCst));
                 let _ = hook_join.join();
                 return Err(format!("Kon capture-worker niet starten: {e}"));
@@ -183,6 +401,7 @@ impl RecorderSession {
             paused,
             hook_thread_id,
             hook_abort,
+            capture_gate: Some(capture_gate),
             raw_tx,
             events_rx,
             _hook_join: Some(hook_join),
@@ -195,6 +414,7 @@ impl RecorderSession {
         HOOK_PAUSED.store(p, Ordering::SeqCst);
         reset_hook_modifiers();
         if p {
+            reset_hook_gesture_state();
             let _ = self.raw_tx.send(RawHookEvent::Pause);
         }
     }
@@ -210,10 +430,19 @@ impl RecorderSession {
     fn shutdown_internal(&mut self) {
         HOOK_PAUSED.store(true, Ordering::SeqCst);
         self.hook_abort.store(true, Ordering::SeqCst);
+        reset_hook_gesture_state();
         if let Some(slot) = GLOBAL_HOOK_TX.get() {
             if let Ok(mut guard) = slot.lock() {
                 *guard = None;
             }
+        }
+        if let Some(gate_slot) = GLOBAL_CAPTURE_GATE.get() {
+            if let Ok(mut guard) = gate_slot.lock() {
+                *guard = None;
+            }
+        }
+        if let Some(gate) = self.capture_gate.take() {
+            gate.shutdown();
         }
         let _ = self.raw_tx.send(RawHookEvent::Stop);
 
@@ -299,6 +528,7 @@ struct LastClickState {
     right_click: bool,
     monitor: MonitorRect,
     ui_info: crate::model::UiElementInfo,
+    fp: [u8; 64],
 }
 
 struct LastTypedState {
@@ -325,6 +555,7 @@ struct TypingState {
     is_password: bool,
     select_all_armed: bool,
     focus: Option<(UiElementInfo, MonitorRect)>,
+    cached_uia_value: Option<String>,
     latest_shot: Option<(CapturedScreen, Instant, usize)>, // (screen, captured_at, char_count)
     shot_dirty: bool,
     last_typed: Option<LastTypedState>,
@@ -339,6 +570,7 @@ impl TypingState {
             is_password: false,
             select_all_armed: false,
             focus: None,
+            cached_uia_value: None,
             latest_shot: None,
             shot_dirty: false,
             last_typed: None,
@@ -356,8 +588,10 @@ impl TypingState {
         self.is_password = false;
         self.select_all_armed = false;
         self.focus = None;
+        self.cached_uia_value = None;
         self.latest_shot = None;
         self.shot_dirty = false;
+        HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
     }
 
     fn capture_now(&mut self) {
@@ -370,6 +604,454 @@ impl TypingState {
             self.shot_dirty = false;
         }
     }
+}
+
+fn is_explorer_app(app_name: &str) -> bool {
+    matches!(
+        app_name.trim().to_ascii_lowercase().as_str(),
+        "windows verkenner"
+            | "file explorer"
+            | "explorer"
+            | "datei-explorer"
+            | "explorateur de fichiers"
+            | "explorador de archivos"
+    )
+}
+
+fn is_browser_app(app_name: &str) -> bool {
+    matches!(
+        app_name.trim().to_ascii_lowercase().as_str(),
+        "microsoft edge" | "google chrome" | "brave browser" | "mozilla firefox" | "opera" | "vivaldi"
+    )
+}
+
+/// Fast 8x8 luminance fingerprint (~0.01ms) for detecting unchanged screens on repeated taskbar taps.
+fn frame_fingerprint(img: &image::RgbaImage) -> [u8; 64] {
+    let mut fp = [0u8; 64];
+    let w = img.width().max(1);
+    let h = img.height().max(1);
+    for gy in 0..8u32 {
+        let py = ((gy * 2 + 1) * h / 16).min(h - 1);
+        for gx in 0..8u32 {
+            let px = ((gx * 2 + 1) * w / 16).min(w - 1);
+            let p = img.get_pixel(px, py);
+            fp[(gy * 8 + gx) as usize] =
+                ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8;
+        }
+    }
+    fp
+}
+
+fn frames_nearly_identical(a: &[u8; 64], b: &[u8; 64]) -> bool {
+    let mut diff_sum = 0u32;
+    let mut max_diff = 0u32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = (x as i32 - y as i32).unsigned_abs();
+        diff_sum += d;
+        if d > max_diff {
+            max_diff = d;
+        }
+    }
+    diff_sum / 64 <= 3 && max_diff <= 14
+}
+
+/// When the user clicks & types in a browser's top address bar (top 14% of browser window),
+/// normalize empty or verbose placeholder/accessibility labels ("Address and search bar",
+/// "Search or enter web address", "Zoek of voer een webadres in", ...) into a crisp localized
+/// `"Address bar"` / `"Adresbalk"`.
+fn maybe_label_browser_address_bar(
+    ui_info: &mut UiElementInfo,
+    click_norm: Option<(f32, f32)>,
+    lang: &str,
+) {
+    if !is_browser_app(&ui_info.app_name) {
+        return;
+    }
+    let lower = ui_info.name.trim().to_ascii_lowercase();
+    let is_verbose_addr_placeholder = lower.is_empty()
+        || lower == "address and search bar"
+        || lower == "adres- en zoekbalk"
+        || lower.starts_with("search or enter web address")
+        || lower.starts_with("zoek of voer een webadres")
+        || lower.starts_with("search google or type a url")
+        || lower.starts_with("zoek op google of typ een url")
+        || lower.starts_with("search with google or enter address")
+        || lower.starts_with("adresse oder suchbegriff")
+        || lower.starts_with("rechercher sur le web ou saisir")
+        || lower.starts_with("buscar o escribir dirección");
+    if !is_verbose_addr_placeholder {
+        return;
+    }
+    let pt_y = ui_info
+        .element_rect
+        .map(|r| r.y + r.h * 0.5)
+        .or_else(|| click_norm.map(|(_, y)| y));
+    let Some(py) = pt_y else { return };
+    let (win_top, win_h) = ui_info
+        .window_rect
+        .map(|wr| (wr.y, wr.h.max(0.2)))
+        .unwrap_or((0.0, 1.0));
+    let rel_y = (py - win_top) / win_h;
+    if (0.015..=0.14).contains(&rel_y) {
+        let base = lang.to_ascii_lowercase();
+        let base = base.split(['-', '_']).next().unwrap_or("en");
+        ui_info.name = match base {
+            "nl" => "Adresbalk".to_string(),
+            "de" => "Adressleiste".to_string(),
+            "fr" => "Barre d'adresse".to_string(),
+            "es" => "Barra de direcciones".to_string(),
+            _ => "Address bar".to_string(),
+        };
+    }
+}
+
+/// Pure, unit-testable decision for whether a typing burst should merge into the immediately
+/// preceding click step (e.g. clicking Edge's address bar -> typing 'google' -> Enter!).
+#[allow(clippy::too_many_arguments)]
+fn can_merge_typing_into_click(
+    lc_right_click: bool,
+    lc_x: i32,
+    lc_y: i32,
+    lc_elapsed: Duration,
+    lc_ui: &UiElementInfo,
+    start_focus: Option<&(UiElementInfo, MonitorRect)>,
+    cur_mon: Option<MonitorRect>,
+) -> bool {
+    if lc_right_click || lc_elapsed >= Duration::from_secs(12) {
+        return false;
+    }
+    let same_monitor = cur_mon.map_or(true, |m| {
+        lc_x >= m.left && lc_x < m.left + m.width && lc_y >= m.top && lc_y < m.top + m.height
+    });
+    if !same_monitor {
+        return false;
+    }
+    let same_app = start_focus.map_or(true, |(sf, _)| {
+        lc_ui.app_name.is_empty()
+            || sf.app_name.is_empty()
+            || lc_ui.app_name.eq_ignore_ascii_case(&sf.app_name)
+    });
+    if !same_app {
+        return false;
+    }
+    let is_nav_control = matches!(
+        lc_ui.control_type.as_str(),
+        "Button"
+            | "Hyperlink"
+            | "MenuItem"
+            | "TabItem"
+            | "ListItem"
+            | "TreeItem"
+            | "CheckBox"
+            | "RadioButton"
+    );
+    if !is_nav_control {
+        return true;
+    }
+    // Even if a browser/app exposed an input wrapper as a Button/Tab/etc., merge if the click
+    // physically landed right inside the focused input field's bounding box!
+    start_focus.is_some_and(|(sf, sf_mon)| {
+        sf.element_rect.is_some_and(|er| {
+            let nx = (lc_x - sf_mon.left) as f32 / sf_mon.width.max(1) as f32;
+            let ny = (lc_y - sf_mon.top) as f32 / sf_mon.height.max(1) as f32;
+            nx >= er.x - 0.04
+                && nx <= er.x + er.w + 0.04
+                && ny >= er.y - 0.05
+                && ny <= er.y + er.h + 0.05
+        })
+    })
+}
+
+fn is_non_draggable_source_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "items view"
+            | "folder view"
+            | "folderview"
+            | "shell folder view"
+            | "navigation pane"
+            | "navigatiedeelvenster"
+            | "program manager"
+            | "desktop"
+            | "bureaublad"
+    )
+}
+
+fn is_generic_drop_container_name(name: &str) -> bool {
+    is_non_draggable_source_name(name)
+        || matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "list" | "pane" | "document" | "window"
+        )
+}
+
+/// Returns true if `name` ends with a regular non-container document/media extension
+/// (never a valid drop target inside the same Explorer folder — unlike subfolders, `.zip`, or `.exe`).
+fn is_regular_non_drop_target_file(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "txt"
+            | "md"
+            | "csv"
+            | "json"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "bmp"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "mkv"
+            | "mp3"
+            | "wav"
+            | "flac"
+            | "apk"
+            | "msi"
+            | "msix"
+            | "iso"
+            | "dmg"
+            | "log"
+            | "ini"
+            | "cfg"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DragDecision {
+    title: String,
+    description: String,
+    from_loc: String,
+    to_loc: String,
+    start_pos: Option<(f32, f32)>,
+    end_pos: Option<(f32, f32)>,
+    crop_mode: CropMode,
+    same_window: bool,
+}
+
+/// Pure, strict, unit-testable Drag & Drop classifier & text/crop resolver.
+/// Rejects marquee selections ("Items View"), window titlebar moves, border resizes,
+/// non-Explorer text highlights, accidental jitter, and same-folder empty-space drops.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_drag_drop(
+    prev_right_click: bool,
+    prev_x: i32,
+    prev_y: i32,
+    prev_mon: MonitorRect,
+    prev_ui: &UiElementInfo,
+    end_x: i32,
+    end_y: i32,
+    dst_mon: MonitorRect,
+    target_ui: &UiElementInfo,
+    dt: Duration,
+    lang: &str,
+) -> Option<DragDecision> {
+    if prev_right_click {
+        return None;
+    }
+    if dt < Duration::from_millis(115) || dt > Duration::from_secs(25) {
+        return None;
+    }
+    let dx = (end_x - prev_x) as f64;
+    let dy = (end_y - prev_y) as f64;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let min_dist = (dst_mon.width.max(1) as f64 * 0.032).clamp(55.0, 88.0);
+    if dist < min_dist {
+        return None;
+    }
+
+    // 1. Reject non-draggable containers & window chrome as drag sources (fixes "Drag 'Items View'"!)
+    if matches!(
+        prev_ui.control_type.as_str(),
+        "ScrollBar"
+            | "Thumb"
+            | "Slider"
+            | "TitleBar"
+            | "List"
+            | "Pane"
+            | "Window"
+            | "ToolBar"
+            | "MenuBar"
+            | "StatusBar"
+            | "Header"
+            | "HeaderItem"
+            | "Table"
+            | "DataGrid"
+            | "Tree"
+    ) {
+        return None;
+    }
+    if is_non_draggable_source_name(&prev_ui.name) {
+        return None;
+    }
+
+    let prev_nx = ((prev_x - prev_mon.left) as f32 / prev_mon.width.max(1) as f32).clamp(0.0, 1.0);
+    let prev_ny = ((prev_y - prev_mon.top) as f32 / prev_mon.height.max(1) as f32).clamp(0.0, 1.0);
+
+    // 2. Reject window titlebar drags (moving a window) & window border resize drags
+    if let Some(wr) = prev_ui.window_rect {
+        let titlebar_band = (40.0 / prev_mon.height.max(1) as f32).clamp(0.025, 0.05);
+        if prev_ui.control_type != "TabItem"
+            && prev_ny >= wr.y
+            && prev_ny <= wr.y + titlebar_band
+            && prev_nx >= wr.x
+            && prev_nx <= wr.x + wr.w
+        {
+            return None;
+        }
+        let edge_x = 10.0 / prev_mon.width.max(1) as f32;
+        let edge_y = 10.0 / prev_mon.height.max(1) as f32;
+        let near_border = (prev_nx - wr.x).abs() <= edge_x
+            || (prev_nx - (wr.x + wr.w)).abs() <= edge_x
+            || (prev_ny - (wr.y + wr.h)).abs() <= edge_y;
+        if near_border && !matches!(prev_ui.control_type.as_str(), "ListItem" | "TreeItem" | "DataItem") {
+            return None;
+        }
+    }
+
+    let is_explorer_or_desktop = is_explorer_app(&prev_ui.app_name)
+        || is_explorer_app(&target_ui.app_name)
+        || target_ui.window_title.eq_ignore_ascii_case("Program Manager")
+        || prev_ui.window_title.eq_ignore_ascii_case("Program Manager");
+
+    // 3. Reject plain text selection drags inside Edit / Document / Text / Custom outside Explorer
+    if !is_explorer_or_desktop
+        && matches!(
+            prev_ui.control_type.as_str(),
+            "Edit" | "Document" | "Text" | "Custom" | ""
+        )
+        && prev_ui.window_title == target_ui.window_title
+    {
+        return None;
+    }
+
+    let item_name = crate::capture::uia::sanitize_uia_name(&prev_ui.name);
+    let target_clean_name = crate::capture::uia::sanitize_uia_name(&target_ui.name);
+
+    // 4. Reject unnamed source outside known draggable item types
+    if item_name.is_empty()
+        && !matches!(
+            prev_ui.control_type.as_str(),
+            "ListItem" | "DataItem" | "TreeItem" | "TabItem" | "Image"
+        )
+    {
+        return None;
+    }
+
+    // 5. Reject dragging an item onto itself in the same window
+    if !item_name.is_empty()
+        && item_name.eq_ignore_ascii_case(&target_clean_name)
+        && prev_ui.window_title == target_ui.window_title
+    {
+        return None;
+    }
+
+    let prev_app = localize_app_name(&prev_ui.app_name, lang);
+    let target_app = localize_app_name(&target_ui.app_name, lang);
+    let from_loc = clean_location_label(&prev_ui.window_title, &prev_app, lang);
+    let dst_win_loc = clean_location_label(&target_ui.window_title, &target_app, lang);
+
+    let target_is_generic = target_clean_name.is_empty()
+        || is_generic_drop_container_name(&target_clean_name);
+
+    // 6. Reject dropping onto empty space ("Items View") OR onto a regular non-folder document file
+    //    inside the EXACT same folder window! (Dropping onto a subfolder, TreeItem, .zip, or .exe is valid!)
+    let same_folder = !from_loc.is_empty() && from_loc.eq_ignore_ascii_case(&dst_win_loc);
+    if is_explorer_or_desktop && same_folder {
+        if target_is_generic {
+            return None;
+        }
+        if matches!(target_ui.control_type.as_str(), "ListItem" | "DataItem")
+            && is_regular_non_drop_target_file(&target_clean_name)
+        {
+            return None;
+        }
+    }
+
+    // 7. Build clean destination label WITHOUT repeating `(Downloads)` when dragging inside the same window!
+    let to_loc = if !target_is_generic
+        && !target_clean_name.eq_ignore_ascii_case(&item_name)
+        && matches!(
+            target_ui.control_type.as_str(),
+            "TreeItem" | "ListItem" | "DataItem" | "TabItem" | "Button" | "Group"
+        ) {
+        if !dst_win_loc.is_empty()
+            && !dst_win_loc.eq_ignore_ascii_case(&target_clean_name)
+            && !dst_win_loc.eq_ignore_ascii_case(&from_loc)
+        {
+            format!("{} ({})", target_clean_name, dst_win_loc)
+        } else {
+            target_clean_name
+        }
+    } else {
+        dst_win_loc.clone()
+    };
+
+    let same_monitor = prev_mon.left == dst_mon.left && prev_mon.top == dst_mon.top;
+    let tx = ((end_x - dst_mon.left) as f32 / dst_mon.width.max(1) as f32).clamp(0.0, 1.0);
+    let ty = ((end_y - dst_mon.top) as f32 / dst_mon.height.max(1) as f32).clamp(0.0, 1.0);
+    let (start_pos, end_pos) = if same_monitor {
+        let sx = ((prev_x - dst_mon.left) as f32 / dst_mon.width.max(1) as f32).clamp(0.0, 1.0);
+        let sy = ((prev_y - dst_mon.top) as f32 / dst_mon.height.max(1) as f32).clamp(0.0, 1.0);
+        (Some((sx, sy)), Some((tx, ty)))
+    } else {
+        (Some((tx, ty)), None)
+    };
+
+    // 8. Frame tightly with ActiveWindow when dragging inside ONE window (e.g. Explorer list -> sidebar!),
+    //    and FullScreen when dragging across two different windows or onto the Desktop!
+    let same_window = same_monitor
+        && !prev_ui.window_title.eq_ignore_ascii_case("Program Manager")
+        && !target_ui.window_title.eq_ignore_ascii_case("Program Manager")
+        && prev_ui.window_title == target_ui.window_title
+        && prev_ui.window_rect.is_some_and(|wr| {
+            let (Some((sx, sy)), Some((ex, ey))) = (start_pos, end_pos) else {
+                return false;
+            };
+            sx >= wr.x
+                && sx <= wr.x + wr.w
+                && sy >= wr.y
+                && sy <= wr.y + wr.h
+                && ex >= wr.x
+                && ex <= wr.x + wr.w
+                && ey >= wr.y
+                && ey <= wr.y + wr.h
+        });
+    let crop_mode = if same_window {
+        CropMode::ActiveWindow
+    } else {
+        CropMode::FullScreen
+    };
+
+    let (title, description) =
+        Step::build_drag_text_localized(lang, &item_name, &from_loc, &to_loc, &target_app);
+
+    Some(DragDecision {
+        title,
+        description,
+        from_loc,
+        to_loc,
+        start_pos,
+        end_pos,
+        crop_mode,
+        same_window,
+    })
 }
 
 #[cfg(windows)]
@@ -467,6 +1149,7 @@ fn run_capture_worker(
     let dbl_click_ms = system_double_click_ms();
 
     let mut last_click: Option<LastClickState> = None;
+    let mut last_drag_hover: Option<(i32, i32, Instant, MonitorRect, UiElementInfo)> = None;
     let mut last_mouse_down: Option<(Instant, i32, i32)> = None;
     let mut last_active_monitor: Option<MonitorRect> = None;
     let mut typing = TypingState::new();
@@ -478,11 +1161,13 @@ fn run_capture_worker(
                         last_click: &mut Option<LastClickState>,
                         prefer_cached_shot: bool,
                         from_idle_flush: bool,
-                        allow_uia_value_read: bool,
+                        allow_live_uia: bool,
                         uia: &UiaInspector,
                         event_tx: &mpsc::Sender<RecorderEvent>,
                         config: &RecorderConfig| {
+        HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
         let start_focus = typing.focus.take();
+        let pre_uia_value = typing.cached_uia_value.take();
         let cached_shot = typing
             .latest_shot
             .take()
@@ -512,39 +1197,66 @@ fn run_capture_worker(
             capture_foreground_monitor().ok().or(cached_shot)
         };
 
-        // Always inspect live focus too so a Tab-to-password transition is NEVER missed by a stale start_focus!
+        // CRITICAL: On KeyCommit (Enter/Tab) or MouseDown (`allow_live_uia == false`), NEVER inspect
+        // live focus because Edge/Google may ALREADY have navigated to the next page (e.g. google.com's
+        // 'Zoek' field)! Use strictly the pre-commit `start_focus` captured BEFORE Enter/Click!
         let resolve_focus_ui = |monitor: MonitorRect| -> UiElementInfo {
-            let live = uia.inspect_focused(monitor);
-            if live.is_password {
-                return live;
+            let live_opt = if allow_live_uia && !is_paused_now {
+                Some(uia.inspect_focused(monitor))
+            } else {
+                None
+            };
+            if let Some(ref live) = live_opt {
+                if live.is_password {
+                    let mut out = live.clone();
+                    out.app_name = localize_app_name(&out.app_name, &config.language);
+                    return out;
+                }
             }
             if let Some((sf, sf_mon)) = &start_focus {
                 let same_mon = sf_mon.left == monitor.left && sf_mon.top == monitor.top;
                 if same_mon && sf.element_rect.is_some() {
                     let mut merged = sf.clone();
-                    merged.is_password = merged.is_password || live.is_password;
+                    if let Some(ref live) = live_opt {
+                        merged.is_password = merged.is_password || live.is_password;
+                    }
+                    merged.app_name = localize_app_name(&merged.app_name, &config.language);
                     return merged;
                 }
             }
-            if live.element_rect.is_some() {
-                return live;
+            if let Some(ref live) = live_opt {
+                if live.element_rect.is_some() {
+                    let mut out = live.clone();
+                    out.app_name = localize_app_name(&out.app_name, &config.language);
+                    return out;
+                }
             }
             if let Some((sf, _)) = &start_focus {
                 if !sf.name.is_empty() || !sf.app_name.is_empty() {
                     let mut merged = sf.clone();
-                    if merged.window_rect.is_none() {
-                        merged.window_rect = live.window_rect;
+                    if let Some(ref live) = live_opt {
+                        if merged.window_rect.is_none() {
+                            merged.window_rect = live.window_rect;
+                        }
+                        merged.is_password = merged.is_password || live.is_password;
                     }
-                    merged.is_password = merged.is_password || live.is_password;
+                    merged.app_name = localize_app_name(&merged.app_name, &config.language);
                     return merged;
                 }
             }
-            live
+            let mut fallback = live_opt.unwrap_or_default();
+            fallback.app_name = localize_app_name(&fallback.app_name, &config.language);
+            fallback
         };
 
-        // Read live non-password input value via UIA ValuePattern to capture autocomplete/accents accurately
-        let live_uia_value = if allow_uia_value_read && !is_pw && !is_paused_now {
-            uia.read_focused_value_if_safe()
+        // Prefer cached pre-commit UIA ValuePattern (captured while typing, BEFORE Enter!);
+        // only read live UIA when still in the same field (`allow_live_uia == true`).
+        let live_uia_value = if !is_pw && !is_paused_now {
+            if allow_live_uia {
+                uia.read_focused_value_if_safe().or(pre_uia_value)
+            } else {
+                pre_uia_value
+            }
         } else {
             None
         };
@@ -569,6 +1281,7 @@ fn run_capture_worker(
         if can_continue_typed {
             if let Some(prev) = typing.last_typed.take() {
                 let mut ui_info = prev.ui_info.clone();
+                ui_info.app_name = localize_app_name(&ui_info.app_name, &config.language);
                 let mut new_shot: Option<(String, u32, u32)> = None;
                 if let Some(cap) = cap_opt {
                     let focused_ui = resolve_focus_ui(cap.monitor);
@@ -604,6 +1317,8 @@ fn run_capture_worker(
                     }
                 };
                 let stored = if mask { None } else { Some(merged_text.clone()) };
+                let click_pos = ui_info.element_rect.map(typing_focus_point);
+                maybe_label_browser_address_bar(&mut ui_info, click_pos, &config.language);
                 let (title, description) = Step::build_auto_text_localized(
                     &config.language,
                     StepKind::TypeText,
@@ -611,7 +1326,6 @@ fn run_capture_worker(
                     stored.as_deref(),
                     mask,
                 );
-                let click_pos = ui_info.element_rect.map(typing_focus_point);
                 let _ = event_tx.send(RecorderEvent::UpgradeLastToTypedText {
                     step_id: prev.step_id.clone(),
                     typed_text: stored,
@@ -652,55 +1366,40 @@ fn run_capture_worker(
             raw_entered
         };
 
-        // 2. Merge into the previous click step if it's on the SAME monitor & SAME app & input control!
+        // 2. Merge into the previous click step if it's on the SAME monitor & SAME app & input area!
         let cur_mon = cap_opt.as_ref().map(|c| c.monitor);
         let can_merge = last_click.as_ref().is_some_and(|lc| {
-            let same_monitor = cur_mon.map_or(true, |m| {
-                lc.x >= m.left && lc.x < m.left + m.width && lc.y >= m.top && lc.y < m.top + m.height
-            });
-            let same_app = start_focus.as_ref().map_or(true, |(sf, _)| {
-                lc.ui_info.app_name.is_empty()
-                    || sf.app_name.is_empty()
-                    || lc.ui_info.app_name.eq_ignore_ascii_case(&sf.app_name)
-            });
-            let ctrl_ok = matches!(
-                lc.ui_info.control_type.as_str(),
-                "Edit" | "Document" | "ComboBox" | "Custom" | ""
-            ) || (lc.time.elapsed() < Duration::from_secs(5)
-                && matches!(lc.ui_info.control_type.as_str(), "Group" | "Text" | "Pane")
-                && start_focus.as_ref().is_some_and(|(sf, sf_mon)| {
-                    sf.element_rect.is_some_and(|er| {
-                        let nx = (lc.x - sf_mon.left) as f32 / sf_mon.width.max(1) as f32;
-                        let ny = (lc.y - sf_mon.top) as f32 / sf_mon.height.max(1) as f32;
-                        nx >= er.x - 0.03
-                            && nx <= er.x + er.w + 0.03
-                            && ny >= er.y - 0.04
-                            && ny <= er.y + er.h + 0.04
-                    })
-                }));
-            !lc.right_click
-                && same_monitor
-                && same_app
-                && lc.time.elapsed() < Duration::from_secs(30)
-                && ctrl_ok
+            can_merge_typing_into_click(
+                lc.right_click,
+                lc.x,
+                lc.y,
+                lc.time.elapsed(),
+                &lc.ui_info,
+                start_focus.as_ref(),
+                cur_mon,
+            )
         });
 
         if can_merge {
             if let Some(lc) = last_click.take() {
                 let mut ui_info = lc.ui_info.clone();
+                ui_info.app_name = localize_app_name(&ui_info.app_name, &config.language);
                 let mut new_shot: Option<(String, u32, u32)> = None;
                 let click_pos: Option<(f32, f32)>;
 
                 if let Some(cap) = cap_opt {
                     let focused_ui = resolve_focus_ui(cap.monitor);
-                    // Prefer a tight Edit/ComboBox rect over a missing or generic rect
+                    // Prefer a tight Edit/ComboBox rect from pre-commit focus over a missing or generic rect
                     if focused_ui.element_rect.is_some()
                         && (ui_info.element_rect.is_none()
                             || matches!(focused_ui.control_type.as_str(), "Edit" | "ComboBox"))
                     {
                         ui_info.element_rect = focused_ui.element_rect;
                     }
-                    if ui_info.name.is_empty() && !focused_ui.name.is_empty() {
+                    if !focused_ui.name.is_empty()
+                        && (ui_info.name.is_empty()
+                            || matches!(focused_ui.control_type.as_str(), "Edit" | "ComboBox"))
+                    {
                         ui_info.name = focused_ui.name;
                     }
                     if ui_info.app_name.is_empty() && !focused_ui.app_name.is_empty() {
@@ -714,14 +1413,14 @@ fn run_capture_worker(
                     if ui_info.element_rect.is_none() {
                         ui_info.element_rect = synth_input_rect_around_click(lc.x, lc.y, cap.monitor);
                     }
-                    click_pos = ui_info.element_rect.map(typing_focus_point).or_else(|| {
-                        Some((
-                            ((lc.x - cap.monitor.left) as f32 / cap.monitor.width.max(1) as f32)
-                                .clamp(0.0, 1.0),
-                            ((lc.y - cap.monitor.top) as f32 / cap.monitor.height.max(1) as f32)
-                                .clamp(0.0, 1.0),
-                        ))
-                    });
+                    let lc_norm = (
+                        ((lc.x - cap.monitor.left) as f32 / cap.monitor.width.max(1) as f32)
+                            .clamp(0.0, 1.0),
+                        ((lc.y - cap.monitor.top) as f32 / cap.monitor.height.max(1) as f32)
+                            .clamp(0.0, 1.0),
+                    );
+                    click_pos = ui_info.element_rect.map(typing_focus_point).or(Some(lc_norm));
+                    maybe_label_browser_address_bar(&mut ui_info, Some(lc_norm), &config.language);
 
                     let rel_path = format!("screenshots/step_{}_typed.png", &lc.step_id[..8]);
                     let full_path = config.project_dir.join(&rel_path);
@@ -730,6 +1429,7 @@ fn run_capture_worker(
                     }
                 } else {
                     click_pos = ui_info.element_rect.map(typing_focus_point);
+                    maybe_label_browser_address_bar(&mut ui_info, click_pos, &config.language);
                 }
 
                 let mask = is_pw || ui_info.is_password;
@@ -770,9 +1470,10 @@ fn run_capture_worker(
             }
         }
 
-        // 3. Otherwise capture a fresh typing step (e.g. Edge New Tab auto-focused address bar, or after Tab)
+        // 3. Otherwise capture a fresh typing step (e.g. Google auto-focused 'Zoek' field, or after Tab)
         if let Some(cap) = cap_opt {
             let mut ui_info = resolve_focus_ui(cap.monitor);
+            ui_info.app_name = localize_app_name(&ui_info.app_name, &config.language);
 
             if ui_info.element_rect.is_none() {
                 if let Some(ref lc) = last_click {
@@ -782,6 +1483,8 @@ fn run_capture_worker(
                 }
             }
 
+            let click_pos = ui_info.element_rect.map(typing_focus_point);
+            maybe_label_browser_address_bar(&mut ui_info, click_pos, &config.language);
             let mask = is_pw || ui_info.is_password;
             let stored = if mask { None } else { Some(entered.clone()) };
             let (title, description) = Step::build_auto_text_localized(
@@ -796,7 +1499,6 @@ fn run_capture_worker(
             let full_path = config.project_dir.join(&rel_path);
             let _ = save_fast_png(&cap.image, &full_path);
 
-            let click_pos = ui_info.element_rect.map(typing_focus_point);
             let mut blur_rects = Vec::new();
             if mask {
                 if let Some(er) = ui_info.element_rect {
@@ -845,9 +1547,9 @@ fn run_capture_worker(
     };
 
     loop {
-        // Snappy 50ms tick ensures screenshots are taken ~85ms AFTER keystrokes paint (never empty!)
+        // Snappy 30ms tick ensures screenshots & UIA values are refreshed ~55ms AFTER keystrokes paint
         // and flushes idle typing bursts cleanly after 3.5s (with automatic same-field continuation merge).
-        match raw_rx.recv_timeout(Duration::from_millis(50)) {
+        match raw_rx.recv_timeout(Duration::from_millis(30)) {
             Ok(RawHookEvent::Stop) => {
                 if typing.has_pending() && typing.shot_dirty && !HOOK_PAUSED.load(Ordering::SeqCst) {
                     typing.capture_now();
@@ -879,6 +1581,7 @@ fn run_capture_worker(
                     );
                 }
                 last_click = None;
+                last_drag_hover = None;
                 typing.last_typed = None;
             }
             Ok(RawHookEvent::KeyChar(ch)) => {
@@ -891,17 +1594,32 @@ fn run_capture_worker(
                     typing.buf.clear();
                     typing.select_all_armed = false;
                     typing.latest_shot = None;
+                    typing.cached_uia_value = None;
                     typing.last_typed = None;
                 }
                 if last_click.as_ref().is_some_and(|lc| lc.ui_info.is_password) {
                     typing.is_password = true;
                 }
-                if typing.buf.is_empty() && typing.focus.is_none() {
-                    let focused = uia.inspect_focused(mon);
+                // Inspect focused element on char #1, and retry ONCE on char #2 if focus hadn't settled yet
+                // (e.g. clicking Microsoft Edge's address bar and immediately typing!)
+                let need_focus_probe = typing.focus.is_none()
+                    || (typing.buf.len() == 1
+                        && typing
+                            .focus
+                            .as_ref()
+                            .is_some_and(|(f, _)| f.element_rect.is_none() || f.name.is_empty()));
+                if need_focus_probe {
+                    let mut focused = uia.inspect_focused(mon);
+                    focused.app_name = localize_app_name(&focused.app_name, &config.language);
                     if focused.is_password {
                         typing.is_password = true;
                     }
-                    typing.focus = Some((focused, mon));
+                    if typing.focus.is_none()
+                        || focused.element_rect.is_some()
+                        || !focused.name.is_empty()
+                    {
+                        typing.focus = Some((focused, mon));
+                    }
                 }
                 if !typing.is_password {
                     typing.buf.push(ch);
@@ -910,16 +1628,14 @@ fn run_capture_worker(
                 typing.first_key.get_or_insert(now);
                 typing.last_key = Some(now);
                 typing.shot_dirty = true;
-                // NEVER capture synchronously on keystroke #1 before the target app paints!
-                // Refresh periodically during continuous fast typing ONLY after >=90ms since first key
-                // and >=220ms since last snapshot so typed characters are visibly rendered!
+                // Keep a fresh rolling pre-Enter screenshot every ~120ms during sustained typing
                 let ready_after_first = typing
                     .first_key
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(90));
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(65));
                 let stale_shot = typing
                     .latest_shot
                     .as_ref()
-                    .map_or(true, |(_, ts, _)| ts.elapsed() >= Duration::from_millis(220));
+                    .map_or(true, |(_, ts, _)| ts.elapsed() >= Duration::from_millis(120));
                 if ready_after_first && stale_shot {
                     typing.capture_now();
                 }
@@ -974,31 +1690,33 @@ fn run_capture_worker(
                 if foreground_window_pid() == my_pid {
                     continue;
                 }
-                // If user hits Ctrl+A while typing (e.g. to fix a typo), arm clean buffer replacement
-                // instead of splitting typing + creating a noisy "Press Ctrl + A" slide!
-                if typing.has_pending() || typing.last_typed.as_ref().is_some_and(|t| t.time.elapsed() < Duration::from_secs(10)) {
+                if typing.has_pending()
+                    || typing
+                        .last_typed
+                        .as_ref()
+                        .is_some_and(|t| t.time.elapsed() < Duration::from_secs(10))
+                {
                     typing.select_all_armed = true;
                     typing.last_key = Some(Instant::now());
                 }
             }
-            Ok(RawHookEvent::KeyCommit) => {
+            Ok(RawHookEvent::KeyCommit { pre_shot }) => {
                 if typing.has_pending() {
-                    // If user typed fast and pressed Enter/Tab before our 85ms settle snapshot fired
-                    // (or typed additional chars since last shot), capture RIGHT NOW before the page navigates!
-                    let chars_now = typing.buf.chars().count();
-                    let shot_covers = typing
-                        .latest_shot
-                        .as_ref()
-                        .is_some_and(|(_, ts, n)| ts.elapsed() < Duration::from_secs(2) && *n + 1 >= chars_now);
-                    if (!shot_covers || typing.shot_dirty) && !HOOK_PAUSED.load(Ordering::SeqCst) {
-                        typing.capture_now();
+                    // Use the EXACT pre-Enter screenshot frozen BEFORE Enter reached the target app!
+                    // NEVER call `typing.capture_now()` or live `uia.inspect_focused()` after Enter!
+                    if let Some(raw) = pre_shot {
+                        if let Ok(cap) = raw.into_captured_screen() {
+                            let n = typing.buf.chars().count();
+                            typing.latest_shot = Some((cap, Instant::now(), n));
+                            typing.shot_dirty = false;
+                        }
                     }
                     flush_typing(
                         &mut typing,
                         &mut last_click,
                         true,
                         false,
-                        true,
+                        false, // NEVER read post-Enter UIA focus (prevents Google's 'Zoek' contaminating Edge's address bar!)
                         &uia,
                         &event_tx,
                         &config,
@@ -1006,22 +1724,30 @@ fn run_capture_worker(
                 }
                 // Always clear stale last_click & continuation state on Enter/Tab
                 last_click = None;
+                last_drag_hover = None;
                 typing.last_typed = None;
             }
-            Ok(RawHookEvent::Shortcut(keys)) => {
+            Ok(RawHookEvent::Shortcut {
+                keys,
+                pre_typing_shot,
+            }) => {
                 if foreground_window_pid() == my_pid {
                     continue;
                 }
                 if typing.has_pending() {
-                    if typing.shot_dirty && !HOOK_PAUSED.load(Ordering::SeqCst) {
-                        typing.capture_now();
+                    if let Some(raw) = pre_typing_shot {
+                        if let Ok(cap) = raw.into_captured_screen() {
+                            let n = typing.buf.chars().count();
+                            typing.latest_shot = Some((cap, Instant::now(), n));
+                            typing.shot_dirty = false;
+                        }
                     }
                     flush_typing(
                         &mut typing,
                         &mut last_click,
                         true,
                         false,
-                        true,
+                        false,
                         &uia,
                         &event_tx,
                         &config,
@@ -1043,6 +1769,7 @@ fn run_capture_worker(
                 if let Ok(cap) = capture_foreground_monitor() {
                     last_active_monitor = Some(cap.monitor);
                     let mut ui_info = uia.inspect_focused(cap.monitor);
+                    ui_info.app_name = localize_app_name(&ui_info.app_name, &config.language);
                     let last_was_pw = last_click.as_ref().is_some_and(|lc| {
                         lc.time.elapsed() < Duration::from_secs(20) && lc.ui_info.is_password
                     });
@@ -1131,11 +1858,7 @@ fn run_capture_worker(
                             (t, d, Some(txt), false)
                         }
                         ClipboardContent::None => {
-                            // Even if Windows Explorer copied from inside a ZIP (virtual shell folder where
-                            // CF_HDROP isn't plain paths), check our remembered copy or focused Explorer item!
-                            let is_explorer = ui_info.app_name.eq_ignore_ascii_case("Windows Verkenner")
-                                || ui_info.app_name.eq_ignore_ascii_case("File Explorer")
-                                || ui_info.app_name.eq_ignore_ascii_case("Explorer");
+                            let is_explorer = is_explorer_app(&ui_info.app_name);
                             if is_explorer && is_copy_or_cut && !ui_info.name.is_empty() {
                                 let from_loc = clean_location_label(
                                     &ui_info.window_title,
@@ -1317,132 +2040,140 @@ fn run_capture_worker(
                     }
                 }
             }
-            Ok(RawHookEvent::MouseUp { x, y, time }) => {
+            Ok(RawHookEvent::DragHover { x, y, time }) => {
+                if time.elapsed() > Duration::from_millis(220) {
+                    continue;
+                }
                 if window_pid_at(x, y) == my_pid {
                     continue;
                 }
-                // Detect genuine Drag & Drop (e.g. dragging a folder from Explorer/ZIP to another folder or Desktop!)
-                let should_drag = last_click.as_ref().is_some_and(|prev| {
-                    let dt = time.saturating_duration_since(prev.time);
-                    let dx = (x - prev.x) as f64;
-                    let dy = (y - prev.y) as f64;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    let is_scrollbar = matches!(
-                        prev.ui_info.control_type.as_str(),
-                        "ScrollBar" | "Thumb" | "Slider" | "TitleBar"
-                    );
-                    !prev.right_click
-                        && !is_scrollbar
-                        && dist >= 42.0
-                        && dt >= Duration::from_millis(110)
-                        && dt <= Duration::from_secs(20)
-                });
-                if !should_drag {
+                let Some(prev_ref) = last_click.as_ref() else {
+                    continue;
+                };
+                if prev_ref.right_click {
                     continue;
                 }
-                let Some(prev) = last_click.as_ref() else {
+                let dx = (x - prev_ref.x) as f64;
+                let dy = (y - prev_ref.y) as f64;
+                if dx * dx + dy * dy < 52.0 * 52.0 {
+                    continue;
+                }
+                let hover_mon = crate::capture::screen::get_monitor_rect_at(x, y);
+                let mut hover_ui = uia.inspect_at(x, y, hover_mon);
+                hover_ui.app_name = localize_app_name(&hover_ui.app_name, &config.language);
+                last_drag_hover = Some((x, y, time, hover_mon, hover_ui));
+            }
+            Ok(RawHookEvent::MouseUp {
+                x,
+                y,
+                time,
+                pre_drop_shot,
+            }) => {
+                let hover_snap = last_drag_hover.take();
+                if window_pid_at(x, y) == my_pid {
+                    continue;
+                }
+                let Some(prev_ref) = last_click.as_ref() else {
                     continue;
                 };
-                // Brief settle so Explorer highlights the drop target / renders destination
-                thread::sleep(Duration::from_millis(35));
-                let Ok(dst_cap) = capture_monitor_at(x, y) else {
-                    continue;
-                };
-                let target_ui = uia.inspect_at(x, y, dst_cap.monitor);
+                let dt = time.saturating_duration_since(prev_ref.time);
+                let dst_mon = pre_drop_shot
+                    .as_ref()
+                    .map(|f| f.monitor)
+                    .unwrap_or_else(|| crate::capture::screen::get_monitor_rect_at(x, y));
 
-                // Ignore plain text-selection drags inside the exact same Edit/Document outside Explorer
-                let is_explorer_or_desktop = prev.ui_info.app_name.eq_ignore_ascii_case("Windows Verkenner")
-                    || prev.ui_info.app_name.eq_ignore_ascii_case("File Explorer")
-                    || prev.ui_info.app_name.eq_ignore_ascii_case("Explorer")
-                    || target_ui.app_name.eq_ignore_ascii_case("Windows Verkenner")
-                    || target_ui.app_name.eq_ignore_ascii_case("File Explorer")
-                    || target_ui.app_name.eq_ignore_ascii_case("Explorer")
-                    || target_ui.window_title.eq_ignore_ascii_case("Program Manager");
-                if !is_explorer_or_desktop
-                    && matches!(prev.ui_info.control_type.as_str(), "Edit" | "Document")
-                    && prev.ui_info.window_title == target_ui.window_title
-                    && (prev.ui_info.name == target_ui.name || target_ui.name.is_empty())
+                // Fast pre-filter before calling UIA inspect_at on drop target
+                let dx = (x - prev_ref.x) as f64;
+                let dy = (y - prev_ref.y) as f64;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let min_dist = (dst_mon.width.max(1) as f64 * 0.032).clamp(55.0, 88.0);
+                if prev_ref.right_click
+                    || dist < min_dist
+                    || dt < Duration::from_millis(115)
+                    || dt > Duration::from_secs(25)
                 {
                     continue;
                 }
 
+                // Prefer the pre-drop DragHover UIA target captured WHILE the mouse was still held
+                // over the target (immune to Explorer shifting list rows upward after drop!).
+                let target_ui = if let Some((hx, hy, ht, _hmon, hui)) = hover_snap.filter(
+                    |(hx, hy, ht, _, hui)| {
+                        time.saturating_duration_since(*ht) <= Duration::from_millis(500)
+                            && (x - *hx).abs() <= 32
+                            && (y - *hy).abs() <= 32
+                            && (!hui.name.is_empty()
+                                || is_explorer_app(&hui.app_name)
+                                || hui.window_title.eq_ignore_ascii_case("Program Manager"))
+                    },
+                ) {
+                    let _ = (hx, hy, ht);
+                    hui
+                } else {
+                    let mut live_ui = uia.inspect_at(x, y, dst_mon);
+                    live_ui.app_name = localize_app_name(&live_ui.app_name, &config.language);
+                    live_ui
+                };
+
+                let Some(decision) = evaluate_drag_drop(
+                    prev_ref.right_click,
+                    prev_ref.x,
+                    prev_ref.y,
+                    prev_ref.monitor,
+                    &prev_ref.ui_info,
+                    x,
+                    y,
+                    dst_mon,
+                    &target_ui,
+                    dt,
+                    &config.language,
+                ) else {
+                    continue;
+                };
+
                 let prev = last_click.take().unwrap();
-                last_active_monitor = Some(dst_cap.monitor);
+                last_active_monitor = Some(dst_mon);
 
-                let item_name = prev.ui_info.name.trim().to_string();
-                let from_loc = clean_location_label(
-                    &prev.ui_info.window_title,
-                    &prev.ui_info.app_name,
-                    &config.language,
-                );
-                let dst_win_loc = clean_location_label(
-                    &target_ui.window_title,
-                    &target_ui.app_name,
-                    &config.language,
-                );
-                // Prefer dropping onto a named folder/tree item if distinct, else destination window folder
-                let to_loc = if !target_ui.name.trim().is_empty()
-                    && !target_ui.name.trim().eq_ignore_ascii_case(&item_name)
-                    && matches!(
-                        target_ui.control_type.as_str(),
-                        "TreeItem" | "ListItem" | "DataItem" | "TabItem" | "Button" | "Group"
-                    ) {
-                    if !dst_win_loc.is_empty()
-                        && !dst_win_loc.eq_ignore_ascii_case(target_ui.name.trim())
-                    {
-                        format!("{} ({})", target_ui.name.trim(), dst_win_loc)
+                // Prefer the EXACT pre-drop screenshot frozen BEFORE WM_LBUTTONUP delivered the drop
+                // (so the dragged file is STILL at start_pos AND Explorer's drop target is highlighted!).
+                // If pre_drop_shot timed out on a same-window drag, keep `prev`'s original pre-drop shot
+                // so the dragged file NEVER disappears from the screenshot!
+                let new_shot = if let Some(raw) = pre_drop_shot {
+                    if let Ok(dst_cap) = raw.into_captured_screen() {
+                        let rel_path = format!("screenshots/step_{}_drag.png", &prev.step_id[..8]);
+                        let full_path = config.project_dir.join(&rel_path);
+                        if save_fast_png(&dst_cap.image, &full_path).is_ok() {
+                            Some((rel_path, dst_cap.image.width(), dst_cap.image.height()))
+                        } else {
+                            None
+                        }
                     } else {
-                        target_ui.name.trim().to_string()
+                        None
                     }
-                } else {
-                    dst_win_loc
-                };
-
-                let (title, description) = Step::build_drag_text_localized(
-                    &config.language,
-                    &item_name,
-                    &from_loc,
-                    &to_loc,
-                    &target_ui.app_name,
-                );
-
-                let same_monitor = prev.monitor.left == dst_cap.monitor.left
-                    && prev.monitor.top == dst_cap.monitor.top;
-                let tx = ((x - dst_cap.monitor.left) as f32 / dst_cap.monitor.width.max(1) as f32)
-                    .clamp(0.0, 1.0);
-                let ty = ((y - dst_cap.monitor.top) as f32 / dst_cap.monitor.height.max(1) as f32)
-                    .clamp(0.0, 1.0);
-
-                let (start_pos, end_pos) = if same_monitor {
-                    let sx = ((prev.x - dst_cap.monitor.left) as f32
-                        / dst_cap.monitor.width.max(1) as f32)
-                        .clamp(0.0, 1.0);
-                    let sy = ((prev.y - dst_cap.monitor.top) as f32
-                        / dst_cap.monitor.height.max(1) as f32)
-                        .clamp(0.0, 1.0);
-                    (Some((sx, sy)), Some((tx, ty)))
-                } else {
-                    (Some((tx, ty)), None)
-                };
-
-                let rel_path = format!("screenshots/step_{}_drag.png", &prev.step_id[..8]);
-                let full_path = config.project_dir.join(&rel_path);
-                let new_shot = if save_fast_png(&dst_cap.image, &full_path).is_ok() {
-                    Some((rel_path, dst_cap.image.width(), dst_cap.image.height()))
+                } else if decision.same_window {
+                    None
+                } else if let Ok(dst_cap) = capture_monitor_at(x, y) {
+                    let rel_path = format!("screenshots/step_{}_drag.png", &prev.step_id[..8]);
+                    let full_path = config.project_dir.join(&rel_path);
+                    if save_fast_png(&dst_cap.image, &full_path).is_ok() {
+                        Some((rel_path, dst_cap.image.width(), dst_cap.image.height()))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
 
                 let _ = event_tx.send(RecorderEvent::UpgradeLastToDragDrop {
                     step_id: prev.step_id,
-                    title,
-                    description,
+                    title: decision.title,
+                    description: decision.description,
                     screenshot_file: new_shot.as_ref().map(|(p, _, _)| p.clone()),
                     image_width: new_shot.as_ref().map(|(_, w, _)| *w),
                     image_height: new_shot.as_ref().map(|(_, _, h)| *h),
-                    click_pos: start_pos,
-                    drag_to_pos: end_pos,
-                    crop_mode: CropMode::FullScreen,
+                    click_pos: decision.start_pos,
+                    drag_to_pos: decision.end_pos,
+                    crop_mode: decision.crop_mode,
                     zoom_level: 1.0,
                 });
             }
@@ -1451,7 +2182,9 @@ fn run_capture_worker(
                 y,
                 right_click,
                 time,
+                pre_shot,
             }) => {
+                last_drag_hover = None;
                 // Ignore clicks on Guideslide itself!
                 if window_pid_at(x, y) == my_pid {
                     continue;
@@ -1471,26 +2204,34 @@ fn run_capture_worker(
                     let _ = event_tx.send(RecorderEvent::ElevatedWindowChanged(None));
                 }
 
-                // Flush any pending typed text BEFORE recording the new click — refreshing screenshot first
-                // so fast typists who immediately click NEVER get an empty input-box screenshot!
+                // Convert pre-click frozen framebuffer ONCE (captured BEFORE click mutated the UI!)
+                let pre_cap_opt = pre_shot.and_then(|raw| raw.into_captured_screen().ok());
+
+                // Flush any pending typed text BEFORE recording the new click — using the frozen
+                // pre-click screenshot so fast typists clicking a submit button NEVER get an empty box!
                 if typing.has_pending() {
                     if (typing.shot_dirty || typing.latest_shot.is_none())
                         && !HOOK_PAUSED.load(Ordering::SeqCst)
                     {
-                        if typing
-                            .last_key
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(45))
-                        {
-                            thread::sleep(Duration::from_millis(45));
+                        if let Some(ref pre_cap) = pre_cap_opt {
+                            let n = typing.buf.chars().count();
+                            typing.latest_shot = Some((
+                                CapturedScreen {
+                                    image: pre_cap.image.clone(),
+                                    monitor: pre_cap.monitor,
+                                },
+                                Instant::now(),
+                                n,
+                            ));
+                            typing.shot_dirty = false;
                         }
-                        typing.capture_now();
                     }
                     flush_typing(
                         &mut typing,
                         &mut last_click,
                         true,
                         false,
-                        true,
+                        false,
                         &uia,
                         &event_tx,
                         &config,
@@ -1527,21 +2268,59 @@ fn run_capture_worker(
                     }
                 }
 
-                // Capture screenshot + inspect UI Automation element at (x, y)
-                let cap = match capture_monitor_at(x, y) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
-                            "Screenshot fout: {e}"
-                        )));
-                        continue;
-                    }
+                // Use pre-click framebuffer (instant!) or fall back to live monitor capture
+                let cap = match pre_cap_opt {
+                    Some(c) => c,
+                    None => match capture_monitor_at(x, y) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
+                                "Screenshot fout: {e}"
+                            )));
+                            continue;
+                        }
+                    },
                 };
                 last_active_monitor = Some(cap.monitor);
 
-                let ui_info = uia.inspect_at(x, y, cap.monitor);
                 let nx = ((x - cap.monitor.left) as f32 / cap.monitor.width as f32).clamp(0.0, 1.0);
                 let ny = ((y - cap.monitor.top) as f32 / cap.monitor.height as f32).clamp(0.0, 1.0);
+                let fp = frame_fingerprint(&cap.image);
+
+                // Suppress accidental duplicate Windows taskbar taps while an app is still launching!
+                if !right_click && ny > 0.92 {
+                    if let Some(ref prev) = last_click {
+                        let dt = time.saturating_duration_since(prev.time);
+                        if !prev.right_click
+                            && dt < Duration::from_millis(1600)
+                            && (x - prev.x).abs() <= 14
+                            && (y - prev.y).abs() <= 14
+                            && frames_nearly_identical(&prev.fp, &fp)
+                        {
+                            continue;
+                        }
+                    }
+                }
+
+                let mut ui_info = uia.inspect_at(x, y, cap.monitor);
+                ui_info.app_name = localize_app_name(&ui_info.app_name, &config.language);
+
+                // Fast local Windows OCR fallback (~25ms) ONLY when UIA returned empty/Document/Pane
+                // (e.g. GitHub repo links or Chromium toolbar buttons before accessibility tree hydrates!)
+                if ui_info.name.is_empty() && !ui_info.is_password && !is_explorer_app(&ui_info.app_name)
+                {
+                    if let Some((ocr_lbl, ocr_rect)) =
+                        crate::local_ocr::quick_ocr_label_at(&cap.image, nx, ny)
+                    {
+                        ui_info.name = ocr_lbl;
+                        if ui_info.element_rect.is_none() {
+                            ui_info.element_rect = ocr_rect;
+                        }
+                        if matches!(ui_info.control_type.as_str(), "Document" | "Pane" | "Window" | "") {
+                            ui_info.control_type.clear();
+                        }
+                    }
+                }
 
                 let kind = if right_click {
                     StepKind::RightClick
@@ -1567,14 +2346,10 @@ fn run_capture_worker(
                         btn_low.as_str(),
                         "paste" | "plakken" | "plak" | "einfügen" | "coller" | "pegar"
                     );
-                    let in_explorer = ui_info.app_name.eq_ignore_ascii_case("Windows Verkenner")
-                        || ui_info.app_name.eq_ignore_ascii_case("File Explorer")
-                        || ui_info.app_name.eq_ignore_ascii_case("Explorer")
+                    let in_explorer = is_explorer_app(&ui_info.app_name)
                         || last_click.as_ref().is_some_and(|lc| {
                             lc.time.elapsed() < Duration::from_secs(15)
-                                && (lc.ui_info.app_name.eq_ignore_ascii_case("Windows Verkenner")
-                                    || lc.ui_info.app_name.eq_ignore_ascii_case("File Explorer")
-                                    || lc.ui_info.app_name.eq_ignore_ascii_case("Explorer"))
+                                && is_explorer_app(&lc.ui_info.app_name)
                         });
                     if in_explorer && (is_copy_btn || is_cut_btn) {
                         if let Some(ref prev) = last_click {
@@ -1726,6 +2501,7 @@ fn run_capture_worker(
                     right_click,
                     monitor: cap.monitor,
                     ui_info,
+                    fp,
                 });
 
                 let _ = event_tx.send(RecorderEvent::NewStep(step));
@@ -1741,23 +2517,44 @@ fn run_capture_worker(
                     let cur_elev = crate::capture::elevation::foreground_elevated_app_name();
                     if cur_elev.is_some() {
                         last_active_monitor = Some(foreground_monitor_rect());
-                        // Prevent stuck Ctrl/Alt/Shift if user released modifier inside an elevated window
                         reset_hook_modifiers();
+                        reset_hook_gesture_state();
                     }
                     if cur_elev != last_elevated_app {
                         last_elevated_app = cur_elev.clone();
                         let _ = event_tx.send(RecorderEvent::ElevatedWindowChanged(cur_elev));
                     }
                 }
-                // Wait >=85ms after the most recent keystroke before snapping so the target app
-                // has ACTUALLY rendered the typed characters inside the input box!
+                // Wait >=55ms after the most recent keystroke before snapping & caching UIA value
+                // so the target app has painted the characters AND we capture focus/value BEFORE Enter!
                 if typing.shot_dirty
                     && typing.has_pending()
                     && typing
                         .last_key
-                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(85))
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(55))
                 {
                     typing.capture_now();
+                    if !typing.is_password {
+                        if let Some(uv) = uia.read_focused_value_if_safe() {
+                            typing.cached_uia_value = Some(uv);
+                        }
+                        if typing
+                            .focus
+                            .as_ref()
+                            .is_some_and(|(f, _)| f.element_rect.is_none() || f.name.is_empty())
+                        {
+                            let mon = foreground_monitor_rect();
+                            let mut focused = uia.inspect_focused(mon);
+                            focused.app_name =
+                                localize_app_name(&focused.app_name, &config.language);
+                            if focused.is_password {
+                                typing.is_password = true;
+                            }
+                            if focused.element_rect.is_some() || !focused.name.is_empty() {
+                                typing.focus = Some((focused, mon));
+                            }
+                        }
+                    }
                 }
                 // Generous 3.5s idle timeout prevents mid-word splits (with automatic continuation merge!)
                 if let Some(last_t) = typing.last_key {
@@ -1888,27 +2685,99 @@ unsafe extern "system" fn low_level_mouse_proc(
     l_param: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
+        CallNextHookEx, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
     };
 
     if n_code >= 0 && !HOOK_PAUSED.load(Ordering::Relaxed) {
         let msg = w_param.0 as u32;
-        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
+        if msg == WM_MOUSEMOVE {
+            // Fast-path: 1 atomic load (~1ns) when mouse button is not held down!
+            if HOOK_LBUTTON_DOWN.load(Ordering::Relaxed) {
+                let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
+                let x = info.pt.x;
+                let y = info.pt.y;
+                let dx = (x - HOOK_LBUTTON_X.load(Ordering::Relaxed)) as i64;
+                let dy = (y - HOOK_LBUTTON_Y.load(Ordering::Relaxed)) as i64;
+                if dx * dx + dy * dy >= 52 * 52 {
+                    let now_ms = hook_now_ms();
+                    let last_ms = HOOK_LAST_DRAG_HOVER_MS.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(last_ms) >= 100 {
+                        HOOK_LAST_DRAG_HOVER_MS.store(now_ms, Ordering::Relaxed);
+                        send_hook_event(RawHookEvent::DragHover {
+                            x,
+                            y,
+                            time: Instant::now(),
+                        });
+                    }
+                }
+            }
+        } else if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
             let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
-            // Zero GDI inside WH_MOUSE_LL (<0.05ms) so Windows never unhooks GuideSlide!
-            let evt = RawHookEvent::MouseDown {
-                x: info.pt.x,
-                y: info.pt.y,
-                right_click: msg == WM_RBUTTONDOWN,
-                time: Instant::now(),
-            };
-            send_hook_event(evt);
+            let x = info.pt.x;
+            let y = info.pt.y;
+            let my_pid = HOOK_MY_PID.load(Ordering::Relaxed);
+            if my_pid == 0 || window_pid_at(x, y) != my_pid {
+                let now_ms = hook_now_ms();
+                if msg == WM_LBUTTONDOWN {
+                    HOOK_LBUTTON_X.store(x, Ordering::Relaxed);
+                    HOOK_LBUTTON_Y.store(y, Ordering::Relaxed);
+                    HOOK_LBUTTON_MS.store(now_ms, Ordering::Relaxed);
+                    HOOK_LBUTTON_DOWN.store(true, Ordering::SeqCst);
+                } else {
+                    HOOK_LBUTTON_DOWN.store(false, Ordering::SeqCst);
+                }
+                let was_typing = HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst);
+                let since_last_key = now_ms.saturating_sub(HOOK_LAST_KEY_MS.load(Ordering::Relaxed));
+                let settle_ms = if was_typing && since_last_key < 25 {
+                    (25 - since_last_key).min(20)
+                } else {
+                    0
+                };
+                // Snapshot exact pre-click framebuffer via bounded gate (<65ms, typically ~8-15ms)
+                // BEFORE CallNextHookEx delivers the click to the target app!
+                let pre_shot = capture_pre_commit(
+                    GateTarget::Point(x, y),
+                    settle_ms,
+                    Duration::from_millis(65),
+                );
+                send_hook_event(RawHookEvent::MouseDown {
+                    x,
+                    y,
+                    right_click: msg == WM_RBUTTONDOWN,
+                    time: Instant::now(),
+                    pre_shot,
+                });
+            }
         } else if msg == WM_LBUTTONUP {
             let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
+            let x = info.pt.x;
+            let y = info.pt.y;
+            let was_down = HOOK_LBUTTON_DOWN.swap(false, Ordering::SeqCst);
+            let mut pre_drop_shot = None;
+            if was_down {
+                let dx = (x - HOOK_LBUTTON_X.load(Ordering::Relaxed)) as i64;
+                let dy = (y - HOOK_LBUTTON_Y.load(Ordering::Relaxed)) as i64;
+                let dt_ms = hook_now_ms().saturating_sub(HOOK_LBUTTON_MS.load(Ordering::Relaxed));
+                let my_pid = HOOK_MY_PID.load(Ordering::Relaxed);
+                // ONLY trigger pre-drop capture on real drags (>=52px, >=115ms) — 0.00ms on normal clicks!
+                if dx * dx + dy * dy >= 52 * 52
+                    && (115..=25_000).contains(&dt_ms)
+                    && (my_pid == 0 || window_pid_at(x, y) != my_pid)
+                {
+                    // Freeze framebuffer BEFORE WM_LBUTTONUP completes the drop so the dragged file
+                    // is STILL at its start row AND the drop target highlight is live under the cursor!
+                    pre_drop_shot = capture_pre_commit(
+                        GateTarget::Point(x, y),
+                        0,
+                        Duration::from_millis(65),
+                    );
+                }
+            }
             send_hook_event(RawHookEvent::MouseUp {
-                x: info.pt.x,
-                y: info.pt.y,
+                x,
+                y,
                 time: Instant::now(),
+                pre_drop_shot,
             });
         }
     }
@@ -1975,11 +2844,17 @@ unsafe extern "system" fn low_level_keyboard_proc(
             let caps_on = (GetKeyState(VK_CAPITAL.0 as i32) & 0x0001) != 0;
             // On Dutch/European layouts, AltGr sets Ctrl+Alt (or Right-Alt) to type €, @, é, ë, {, }
             let is_altgr = ralt || (ctrl && alt);
-            let fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
+            let fg_hwnd = GetForegroundWindow();
+            let mut fg_pid = 0u32;
+            let fg_tid = GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
             let fg_hkl = GetKeyboardLayout(fg_tid);
+            let is_own_window = fg_pid != 0 && fg_pid == HOOK_MY_PID.load(Ordering::Relaxed);
 
             if vk == VK_BACK.0 {
                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
+                if !is_own_window {
+                    HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
+                }
                 if ctrl && !alt {
                     send_hook_event(RawHookEvent::KeyCtrlBackspace);
                 } else {
@@ -1987,6 +2862,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
             } else if vk == VK_DELETE.0 && !ctrl && !alt {
                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
+                if !is_own_window {
+                    HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
+                }
                 send_hook_event(RawHookEvent::KeyDelete);
             } else if ctrl && !alt && !shift && vk == 0x41 {
                 // Ctrl+A: select-all inside active typing field (never splits typing into bogus Ctrl+A slide!)
@@ -1994,8 +2872,26 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 send_hook_event(RawHookEvent::KeySelectAll);
             } else if (vk == VK_RETURN.0 || vk == VK_TAB.0) && !ctrl && !alt {
                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
-                // Zero GDI inside WH_KEYBOARD_LL; worker uses fresh rolling pre-Enter capture!
-                send_hook_event(RawHookEvent::KeyCommit);
+                // CRITICAL: If user was typing, freeze the exact pre-Enter framebuffer BEFORE CallNextHookEx
+                // delivers Enter to Microsoft Edge / Google! Guarantees 'google' / 'github' is 100% painted
+                // inside the input box BEFORE navigation starts (~10-35ms total, 8x under 300ms hook limit!).
+                let pre_shot = if !is_own_window && HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst)
+                {
+                    let since_last = hook_now_ms().saturating_sub(HOOK_LAST_KEY_MS.load(Ordering::Relaxed));
+                    let settle_ms = if since_last < 28 {
+                        (28 - since_last).min(24)
+                    } else {
+                        0
+                    };
+                    capture_pre_commit(
+                        GateTarget::Foreground,
+                        settle_ms,
+                        Duration::from_millis(75),
+                    )
+                } else {
+                    None
+                };
+                send_hook_event(RawHookEvent::KeyCommit { pre_shot });
             } else if vk == VK_ESCAPE.0 {
                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
             } else if is_altgr && !is_modifier_vk(vk) {
@@ -2023,6 +2919,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 if count == 1 {
                     if let Some(ch) = char::from_u32(out_buf[0] as u32) {
                         if !ch.is_control() {
+                            if !is_own_window {
+                                HOOK_TYPING_ACTIVE.store(true, Ordering::Relaxed);
+                                HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
+                            }
                             send_hook_event(RawHookEvent::KeyChar(ch));
                             produced_char = true;
                         }
@@ -2031,6 +2931,16 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 // Fall back to shortcut capture for non-character Ctrl+Alt combos (e.g. Ctrl+Alt+V Paste Special)
                 if !produced_char && HOOK_CAPTURE_SHORTCUTS.load(Ordering::Relaxed) {
                     if let Some(key_name) = vk_to_shortcut_name(vk) {
+                        let pre_typing_shot =
+                            if !is_own_window && HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
+                                capture_pre_commit(
+                                    GateTarget::Foreground,
+                                    0,
+                                    Duration::from_millis(65),
+                                )
+                            } else {
+                                None
+                            };
                         let mut parts = Vec::new();
                         if ctrl {
                             parts.push("Ctrl");
@@ -2042,13 +2952,26 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             parts.push("Shift");
                         }
                         parts.push(key_name);
-                        send_hook_event(RawHookEvent::Shortcut(parts.join(" + ")));
+                        send_hook_event(RawHookEvent::Shortcut {
+                            keys: parts.join(" + "),
+                            pre_typing_shot,
+                        });
                     }
                 }
             } else if (ctrl || alt) && !is_modifier_vk(vk) {
                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
                 if HOOK_CAPTURE_SHORTCUTS.load(Ordering::Relaxed) {
                     if let Some(key_name) = vk_to_shortcut_name(vk) {
+                        let pre_typing_shot =
+                            if !is_own_window && HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
+                                capture_pre_commit(
+                                    GateTarget::Foreground,
+                                    0,
+                                    Duration::from_millis(65),
+                                )
+                            } else {
+                                None
+                            };
                         let mut parts = Vec::new();
                         if ctrl {
                             parts.push("Ctrl");
@@ -2060,14 +2983,30 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             parts.push("Shift");
                         }
                         parts.push(key_name);
-                        send_hook_event(RawHookEvent::Shortcut(parts.join(" + ")));
+                        send_hook_event(RawHookEvent::Shortcut {
+                            keys: parts.join(" + "),
+                            pre_typing_shot,
+                        });
                     }
                 }
             } else if vk >= VK_F1.0 && vk <= VK_F12.0 && HOOK_CAPTURE_SHORTCUTS.load(Ordering::Relaxed)
             {
                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
                 if let Some(name) = vk_to_shortcut_name(vk) {
-                    send_hook_event(RawHookEvent::Shortcut(name.to_string()));
+                    let pre_typing_shot =
+                        if !is_own_window && HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
+                            capture_pre_commit(
+                                GateTarget::Foreground,
+                                0,
+                                Duration::from_millis(65),
+                            )
+                        } else {
+                            None
+                        };
+                    send_hook_event(RawHookEvent::Shortcut {
+                        keys: name.to_string(),
+                        pre_typing_shot,
+                    });
                 }
             } else if !is_modifier_vk(vk) {
                 let mut kb_state = [0u8; 256];
@@ -2093,6 +3032,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     let prev_dead = LAST_DEAD_KEY.swap(dead_u32, Ordering::Relaxed);
                     if prev_dead != 0 {
                         if let Some(prev_ch) = char::from_u32(prev_dead) {
+                            if !is_own_window {
+                                HOOK_TYPING_ACTIVE.store(true, Ordering::Relaxed);
+                                HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
+                            }
                             if prev_dead == dead_u32 {
                                 // Pressing the same dead key twice emits two literal characters
                                 LAST_DEAD_KEY.store(0, Ordering::Relaxed);
@@ -2106,6 +3049,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 } else if count == 1 {
                     if let Some(ch) = char::from_u32(out_buf[0] as u32) {
                         if !ch.is_control() {
+                            if !is_own_window {
+                                HOOK_TYPING_ACTIVE.store(true, Ordering::Relaxed);
+                                HOOK_LAST_KEY_MS.store(hook_now_ms(), Ordering::Relaxed);
+                            }
                             let dead = LAST_DEAD_KEY.swap(0, Ordering::Relaxed);
                             if dead != 0 {
                                 for out_ch in compose_dead_key(dead, ch) {
@@ -2264,7 +3211,7 @@ fn vk_to_shortcut_name(vk: u16) -> Option<&'static str> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ClipboardContent {
     Files {
         item_label: String,
@@ -2275,13 +3222,48 @@ enum ClipboardContent {
     None,
 }
 
+/// Pure, unit-testable `CF_HDROP` file/folder path summarizer.
+/// Inspects real filesystem metadata (`Path::is_dir()`) on the first path when `total_count == 1`.
+fn parse_hdrop_paths(first_path: &str, total_count: u32) -> ClipboardContent {
+    use std::path::Path;
+    if total_count == 0 || first_path.trim().is_empty() {
+        return ClipboardContent::None;
+    }
+    let p = Path::new(first_path.trim());
+    let first_name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first_path.trim())
+        .to_string();
+    let is_folder = p.is_dir();
+    let parent_folder = p
+        .parent()
+        .and_then(|par| {
+            par.file_name()
+                .and_then(|s| s.to_str())
+                .or_else(|| par.to_str())
+        })
+        .unwrap_or("")
+        .trim_end_matches(['\\', '/'])
+        .to_string();
+    let item_label = if total_count == 1 {
+        crate::model::truncate_str(&first_name, 80)
+    } else {
+        crate::model::truncate_str(&format!("{total_count} items ({first_name}, …)"), 80)
+    };
+    ClipboardContent::Files {
+        item_label,
+        is_folder: is_folder && total_count == 1,
+        parent_folder,
+    }
+}
+
 /// Safely reads either copied files/folders (`CF_HDROP` via `DragQueryFileW`) OR plain UTF-16 text
 /// (`CF_UNICODETEXT`) from the Windows clipboard, strictly respecting Windows password-manager
 /// privacy markers (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`,
 /// `Clipboard Viewer Ignore`).
 #[cfg(windows)]
 fn read_clipboard_content() -> ClipboardContent {
-    use std::path::Path;
     use windows::core::w;
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{
@@ -2353,36 +3335,7 @@ fn read_clipboard_content() -> ClipboardContent {
                             if written > 0 {
                                 let first_str =
                                     String::from_utf16_lossy(&buf[..written as usize]);
-                                let p = Path::new(&first_str);
-                                let first_name = p
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(&first_str)
-                                    .to_string();
-                                let is_folder = p.is_dir();
-                                let parent_folder = p
-                                    .parent()
-                                    .and_then(|par| {
-                                        par.file_name()
-                                            .and_then(|s| s.to_str())
-                                            .or_else(|| par.to_str())
-                                    })
-                                    .unwrap_or("")
-                                    .trim_end_matches('\\')
-                                    .to_string();
-                                let item_label = if count == 1 {
-                                    crate::model::truncate_str(&first_name, 80)
-                                } else {
-                                    crate::model::truncate_str(
-                                        &format!("{count} items ({first_name}, …)"),
-                                        80,
-                                    )
-                                };
-                                return ClipboardContent::Files {
-                                    item_label,
-                                    is_folder: is_folder && count == 1,
-                                    parent_folder,
-                                };
+                                return parse_hdrop_paths(&first_str, count);
                             }
                         }
                     }
@@ -2472,5 +3425,804 @@ mod tests {
             clean_location_label("Program Manager", "File Explorer", "en"),
             "Desktop"
         );
+    }
+
+    fn mon_1080() -> MonitorRect {
+        MonitorRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    fn mk_ui(
+        name: &str,
+        ctrl: &str,
+        app: &str,
+        win_title: &str,
+        wr: Option<NormRect>,
+    ) -> UiElementInfo {
+        UiElementInfo {
+            name: name.to_string(),
+            control_type: ctrl.to_string(),
+            app_name: app.to_string(),
+            window_title: win_title.to_string(),
+            is_password: false,
+            element_rect: None,
+            window_rect: wr,
+        }
+    }
+
+    #[test]
+    fn edge_address_bar_click_plus_google_merges_and_labels_address_bar() {
+        let mon = mon_1080();
+        let edge_wr = Some(NormRect::new(0.0, 0.0, 1.0, 0.96));
+        let mut click_ui = mk_ui("", "Pane", "Microsoft Edge", "New Tab - Microsoft Edge", edge_wr);
+        let mut focus_ui = mk_ui(
+            "Address and search bar",
+            "Edit",
+            "Microsoft Edge",
+            "New Tab - Microsoft Edge",
+            edge_wr,
+        );
+        focus_ui.element_rect = Some(NormRect::new(0.14, 0.045, 0.60, 0.032));
+
+        assert!(
+            can_merge_typing_into_click(
+                false,
+                920,
+                62,
+                Duration::from_millis(650),
+                &click_ui,
+                Some(&(focus_ui.clone(), mon)),
+                Some(mon),
+            ),
+            "Clicking Edge address bar + typing 'google' MUST merge into one TypeText step!"
+        );
+
+        maybe_label_browser_address_bar(&mut click_ui, Some((0.48, 0.058)), "en");
+        assert_eq!(click_ui.name, "Address bar");
+
+        let mut nl_ui = focus_ui.clone();
+        maybe_label_browser_address_bar(&mut nl_ui, None, "nl");
+        assert_eq!(nl_ui.name, "Adresbalk");
+
+        let mut ocr_placeholder_ui = mk_ui(
+            "Search or enter web address",
+            "",
+            "Microsoft Edge",
+            "New Tab - Microsoft Edge",
+            edge_wr,
+        );
+        maybe_label_browser_address_bar(&mut ocr_placeholder_ui, Some((0.40, 0.055)), "en");
+        assert_eq!(
+            ocr_placeholder_ui.name, "Address bar",
+            "OCR placeholder text from empty Edge address bar must normalize to 'Address bar'"
+        );
+
+        // Non-address-bar search box in the middle of the page must NEVER be renamed to Address bar!
+        let mut google_box = mk_ui("Zoek", "ComboBox", "Microsoft Edge", "Google - Microsoft Edge", edge_wr);
+        google_box.element_rect = Some(NormRect::new(0.32, 0.44, 0.36, 0.05));
+        maybe_label_browser_address_bar(&mut google_box, None, "en");
+        assert_eq!(google_box.name, "Zoek");
+    }
+
+    #[test]
+    fn typing_after_nav_hyperlink_does_not_merge_unless_inside_focused_input() {
+        let mon = mon_1080();
+        let edge_wr = Some(NormRect::new(0.0, 0.0, 1.0, 0.96));
+        let link_ui = mk_ui("Sign in", "Hyperlink", "Microsoft Edge", "GitHub - Microsoft Edge", edge_wr);
+        let mut focus_ui = mk_ui("Username", "Edit", "Microsoft Edge", "GitHub - Microsoft Edge", edge_wr);
+        focus_ui.element_rect = Some(NormRect::new(0.38, 0.42, 0.24, 0.04));
+
+        // Clicking a hyperlink at top-right (x=1750, y=50) does NOT merge with Username field at center
+        assert!(!can_merge_typing_into_click(
+            false,
+            1750,
+            50,
+            Duration::from_millis(800),
+            &link_ui,
+            Some(&(focus_ui.clone(), mon)),
+            Some(mon),
+        ));
+
+        // Clicking directly inside a wrapper reported as Button over the focused input DOES merge
+        let btn_wrap = mk_ui("", "Button", "Microsoft Edge", "GitHub - Microsoft Edge", edge_wr);
+        assert!(can_merge_typing_into_click(
+            false,
+            900,
+            470,
+            Duration::from_millis(400),
+            &btn_wrap,
+            Some(&(focus_ui.clone(), mon)),
+            Some(mon),
+        ));
+
+        // Right-click or cross-app click NEVER merges
+        assert!(!can_merge_typing_into_click(
+            true,
+            900,
+            470,
+            Duration::from_millis(300),
+            &btn_wrap,
+            Some(&(focus_ui.clone(), mon)),
+            Some(mon),
+        ));
+        let other_app = mk_ui("Search", "Edit", "File Explorer", "Downloads", None);
+        assert!(!can_merge_typing_into_click(
+            false,
+            900,
+            470,
+            Duration::from_millis(300),
+            &other_app,
+            Some(&(focus_ui, mon)),
+            Some(mon),
+        ));
+    }
+
+    #[test]
+    fn drag_drop_explorer_file_to_pinned_sidebar_documents_is_clean_and_active_window() {
+        let mon = mon_1080();
+        let wr = Some(NormRect::new(0.10, 0.10, 0.72, 0.72));
+        let src = mk_ui(
+            "GuideSlide-Setup-0.7.1.exe",
+            "ListItem",
+            "File Explorer",
+            "Downloads - File Explorer",
+            wr,
+        );
+        let dst = mk_ui(
+            "Documents (pinned)",
+            "TreeItem",
+            "File Explorer",
+            "Downloads - File Explorer",
+            wr,
+        );
+        let d = evaluate_drag_drop(
+            false,
+            920,
+            420,
+            mon,
+            &src,
+            310,
+            350,
+            mon,
+            &dst,
+            Duration::from_millis(900),
+            "en",
+        )
+        .expect("Dragging file to sidebar Documents MUST be accepted");
+
+        assert_eq!(d.from_loc, "Downloads");
+        assert_eq!(d.to_loc, "Documents", "Must strip '(pinned)' AND never append '(Downloads)'!");
+        assert_eq!(d.crop_mode, CropMode::ActiveWindow);
+        assert!(d.same_window);
+        assert_eq!(d.title, "Drag 'GuideSlide-Setup-0.7.1.exe' to 'Documents'");
+        assert_eq!(
+            d.description,
+            "Drag 'GuideSlide-Setup-0.7.1.exe' from 'Downloads' to 'Documents' in File Explorer."
+        );
+        assert!(d.start_pos.is_some() && d.end_pos.is_some());
+    }
+
+    #[test]
+    fn drag_drop_cross_window_folder_to_items_view_and_desktop_and_browser_upload() {
+        let mon = mon_1080();
+        let wr_left = Some(NormRect::new(0.02, 0.08, 0.46, 0.80));
+        let wr_right = Some(NormRect::new(0.50, 0.08, 0.48, 0.80));
+
+        // 1. Cross-window Explorer folder drag onto empty Items View in second window
+        let src_folder = mk_ui("goy-android-2.8.0", "ListItem", "File Explorer", "Downloads - File Explorer", wr_left);
+        let dst_empty = mk_ui("Items View", "List", "File Explorer", "Documents - File Explorer", wr_right);
+        let d1 = evaluate_drag_drop(
+            false, 400, 380, mon, &src_folder, 1300, 420, mon, &dst_empty, Duration::from_millis(750), "en",
+        )
+        .expect("Cross-window drag onto Items View must resolve target folder from window title");
+        assert_eq!(d1.from_loc, "Downloads");
+        assert_eq!(d1.to_loc, "Documents");
+        assert_eq!(d1.crop_mode, CropMode::FullScreen);
+        assert!(!d1.same_window);
+
+        // 2. Drag Explorer folder onto Windows Desktop (Program Manager) in Dutch
+        let dst_desktop = mk_ui("FolderView", "List", "Windows Verkenner", "Program Manager", None);
+        let d2 = evaluate_drag_drop(
+            false, 400, 380, mon, &src_folder, 1650, 620, mon, &dst_desktop, Duration::from_millis(820), "nl",
+        )
+        .expect("Drag onto Desktop must succeed");
+        assert_eq!(d2.to_loc, "Bureaublad");
+        assert_eq!(d2.crop_mode, CropMode::FullScreen);
+        assert!(d2.description.contains("vanuit 'Downloads' naar 'Bureaublad'"));
+
+        // 3. Drag file from ZIP archive into Projecten folder
+        let src_zip = mk_ui("factuur.pdf", "ListItem", "Windows Verkenner", "archief.zip - Windows Verkenner", wr_left);
+        let dst_proj = mk_ui("Items View", "List", "Windows Verkenner", "Projecten - Windows Verkenner", wr_right);
+        let d3 = evaluate_drag_drop(
+            false, 350, 320, mon, &src_zip, 1280, 410, mon, &dst_proj, Duration::from_millis(650), "nl",
+        )
+        .expect("Drag from ZIP to folder must succeed");
+        assert_eq!(d3.from_loc, "archief.zip");
+        assert_eq!(d3.to_loc, "Projecten");
+
+        // 4. Drag file from Explorer into Microsoft Edge upload dropzone
+        let dst_edge = mk_ui("Drop files here", "Group", "Microsoft Edge", "Upload - Microsoft Edge", wr_right);
+        let d4 = evaluate_drag_drop(
+            false, 350, 320, mon, &src_zip, 1380, 500, mon, &dst_edge, Duration::from_millis(1100), "en",
+        )
+        .expect("Drag from Explorer to Edge upload zone must succeed");
+        assert_eq!(d4.from_loc, "archief.zip");
+        assert_eq!(d4.to_loc, "Drop files here (Upload)");
+        assert_eq!(d4.crop_mode, CropMode::FullScreen);
+
+        // 5. Drag file onto a subfolder in the SAME Downloads window -> ACCEPTED + ActiveWindow!
+        let dst_sub = mk_ui("Archive", "ListItem", "File Explorer", "Downloads - File Explorer", wr_left);
+        let d5 = evaluate_drag_drop(
+            false, 350, 320, mon, &src_folder, 350, 520, mon, &dst_sub, Duration::from_millis(600), "en",
+        )
+        .expect("Drag onto subfolder in same folder must succeed");
+        assert_eq!(d5.to_loc, "Archive");
+        assert_eq!(d5.crop_mode, CropMode::ActiveWindow);
+        assert!(d5.same_window);
+
+        // 6. Drag file onto a .zip archive in the SAME folder -> ACCEPTED!
+        let dst_zip = mk_ui("bundle.zip", "ListItem", "File Explorer", "Downloads - File Explorer", wr_left);
+        assert!(evaluate_drag_drop(
+            false, 350, 320, mon, &src_folder, 350, 520, mon, &dst_zip, Duration::from_millis(600), "en",
+        ).is_some());
+    }
+
+    #[test]
+    fn drag_drop_strictly_rejects_all_11_false_positive_categories() {
+        let mon = mon_1080();
+        let wr = Some(NormRect::new(0.10, 0.10, 0.72, 0.72));
+        let file = mk_ui("report.pdf", "ListItem", "File Explorer", "Downloads - File Explorer", wr);
+        let docs = mk_ui("Documents", "TreeItem", "File Explorer", "Downloads - File Explorer", wr);
+
+        // 1. Marquee selection starting on 'Items View' (exact STAP 11 bug!)
+        let marquee_src = mk_ui("Items View", "List", "File Explorer", "Downloads - File Explorer", wr);
+        assert!(evaluate_drag_drop(false, 800, 500, mon, &marquee_src, 600, 300, mon, &file, Duration::from_millis(500), "en").is_none());
+
+        // 2. Dropping onto empty 'Items View' in the SAME folder
+        assert!(evaluate_drag_drop(false, 800, 320, mon, &file, 800, 620, mon, &marquee_src, Duration::from_millis(500), "en").is_none());
+
+        // 3. Dropping onto a regular non-folder document file (.apk / .pdf / .docx) in the SAME folder
+        let other_pdf = mk_ui("invoice.pdf", "ListItem", "File Explorer", "Downloads - File Explorer", wr);
+        assert!(evaluate_drag_drop(false, 800, 320, mon, &file, 800, 520, mon, &other_pdf, Duration::from_millis(500), "en").is_none());
+        let other_apk = mk_ui("Goy-2.8.0.apk", "ListItem", "File Explorer", "Downloads - File Explorer", wr);
+        assert!(evaluate_drag_drop(false, 800, 320, mon, &file, 800, 520, mon, &other_apk, Duration::from_millis(500), "en").is_none());
+
+        // 4. Tiny accidental jitter (<55..88px)
+        assert!(evaluate_drag_drop(false, 800, 320, mon, &file, 830, 330, mon, &docs, Duration::from_millis(500), "en").is_none());
+
+        // 5. Too fast accidental flick (<115ms)
+        assert!(evaluate_drag_drop(false, 800, 320, mon, &file, 300, 350, mon, &docs, Duration::from_millis(60), "en").is_none());
+
+        // 6. Right-click drag
+        assert!(evaluate_drag_drop(true, 800, 320, mon, &file, 300, 350, mon, &docs, Duration::from_millis(500), "en").is_none());
+
+        // 7. Window titlebar drag (moving a window by top 30px!)
+        let tb = mk_ui("Downloads", "Text", "File Explorer", "Downloads - File Explorer", wr);
+        assert!(evaluate_drag_drop(false, 600, 120, mon, &tb, 950, 220, mon, &tb, Duration::from_millis(500), "en").is_none());
+
+        // 8. Scrollbar thumb drag
+        let thumb = mk_ui("Position", "Thumb", "Microsoft Edge", "GitHub - Microsoft Edge", wr);
+        assert!(evaluate_drag_drop(false, 1550, 300, mon, &thumb, 1550, 700, mon, &thumb, Duration::from_millis(600), "en").is_none());
+
+        // 9. Text highlight drag inside browser Document or Notepad Edit
+        let edge_doc = mk_ui("GitHub", "Document", "Microsoft Edge", "GitHub - Microsoft Edge", wr);
+        assert!(evaluate_drag_drop(false, 600, 400, mon, &edge_doc, 980, 400, mon, &edge_doc, Duration::from_millis(500), "en").is_none());
+        let notepad_edit = mk_ui("Text Editor", "Edit", "Notepad", "notes.txt - Notepad", wr);
+        assert!(evaluate_drag_drop(false, 400, 300, mon, &notepad_edit, 850, 300, mon, &notepad_edit, Duration::from_millis(500), "en").is_none());
+
+        // 10. Dragging an item onto ITSELF in the same window
+        assert!(evaluate_drag_drop(false, 800, 320, mon, &file, 940, 320, mon, &file, Duration::from_millis(500), "en").is_none());
+
+        // 11. Stale abandoned drag (>25s)
+        assert!(evaluate_drag_drop(false, 800, 320, mon, &file, 300, 350, mon, &docs, Duration::from_secs(30), "en").is_none());
+    }
+
+    #[test]
+    fn drag_drop_cross_monitor_keeps_target_and_uses_fullscreen() {
+        let mon1 = mon_1080();
+        let mon2 = MonitorRect {
+            left: 1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let src = mk_ui("ArchiveFolder", "ListItem", "File Explorer", "Downloads - File Explorer", None);
+        let dst = mk_ui("Items View", "List", "File Explorer", "Backups - File Explorer", None);
+        let d = evaluate_drag_drop(
+            false,
+            600,
+            400,
+            mon1,
+            &src,
+            2400,
+            540,
+            mon2,
+            &dst,
+            Duration::from_millis(1200),
+            "en",
+        )
+        .expect("Cross-monitor drag must succeed");
+        assert_eq!(d.from_loc, "Downloads");
+        assert_eq!(d.to_loc, "Backups");
+        assert_eq!(d.crop_mode, CropMode::FullScreen);
+        assert!(!d.same_window);
+        assert!(d.start_pos.is_some());
+        assert!(d.end_pos.is_none(), "Cross-monitor drag cannot draw single-monitor arrow across two monitors");
+    }
+
+    #[test]
+    fn frame_fingerprint_distinguishes_identical_vs_changed_screens() {
+        let img_a = image::RgbaImage::from_pixel(320, 180, image::Rgba([30, 40, 55, 255]));
+        let mut img_b = img_a.clone();
+        // Tiny 2-unit clock/cursor flicker -> still nearly identical
+        img_b.put_pixel(10, 10, image::Rgba([32, 42, 57, 255]));
+        assert!(frames_nearly_identical(&frame_fingerprint(&img_a), &frame_fingerprint(&img_b)));
+
+        // Launching Edge paints a bright window across the screen -> NOT identical
+        let mut img_c = img_a.clone();
+        for y in 20..160 {
+            for x in 40..280 {
+                img_c.put_pixel(x, y, image::Rgba([240, 244, 250, 255]));
+            }
+        }
+        assert!(!frames_nearly_identical(&frame_fingerprint(&img_a), &frame_fingerprint(&img_c)));
+    }
+
+    #[test]
+    fn parse_hdrop_paths_detects_real_temp_folder_file_and_multi_selection() {
+        let tmp = std::env::temp_dir().join(format!("guideslide-hdrop-test-{}", Uuid::new_v4()));
+        let folder = tmp.join("Facturen2026");
+        let file = folder.join("januari.pdf");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&file, b"pdf-stub").unwrap();
+
+        let dir_res = parse_hdrop_paths(&folder.to_string_lossy(), 1);
+        assert!(matches!(
+            dir_res,
+            ClipboardContent::Files {
+                ref item_label,
+                is_folder: true,
+                ..
+            } if item_label == "Facturen2026"
+        ));
+
+        let file_res = parse_hdrop_paths(&file.to_string_lossy(), 1);
+        assert_eq!(
+            file_res,
+            ClipboardContent::Files {
+                item_label: "januari.pdf".to_string(),
+                is_folder: false,
+                parent_folder: "Facturen2026".to_string(),
+            }
+        );
+
+        let multi_res = parse_hdrop_paths(&folder.to_string_lossy(), 4);
+        assert!(matches!(
+            multi_res,
+            ClipboardContent::Files {
+                ref item_label,
+                is_folder: false,
+                ..
+            } if item_label.starts_with("4 items (Facturen2026")
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pre_commit_capture_gate_stress_50_frames_timeout_guard_and_seq_isolation() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Stress 50 consecutive 1080p BGRA frames (~415 MB total swizzled!) + verify BGRA->RGBA accuracy
+        let counter = Arc::new(AtomicUsize::new(0));
+        let c_worker = Arc::clone(&counter);
+        let gate = PreCommitCaptureGate::start_with_fn(move |target| {
+            let idx = c_worker.fetch_add(1, Ordering::SeqCst) as u8;
+            // Simulate realistic ~4ms GDI BitBlt latency
+            thread::sleep(Duration::from_millis(4));
+            let (w, h) = match target {
+                GateTarget::Foreground => (1920u32, 1080u32),
+                GateTarget::Point(_, _) => (1280u32, 720u32),
+            };
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            // Encode deterministic BGRA pixel [B=10, G=idx, R=240, A=0] at pixel (0,0)
+            bgra[0] = 10;
+            bgra[1] = idx;
+            bgra[2] = 240;
+            bgra[3] = 0;
+            Some(RawBgraFrame {
+                bgra,
+                width: w,
+                height: h,
+                monitor: MonitorRect {
+                    left: 0,
+                    top: 0,
+                    width: w as i32,
+                    height: h as i32,
+                },
+            })
+        });
+
+        let mut latencies_ms = Vec::with_capacity(50);
+        for i in 0..50usize {
+            let target = if i % 2 == 0 {
+                GateTarget::Foreground
+            } else {
+                GateTarget::Point(400, 300)
+            };
+            let settle = if i % 10 == 0 { 12 } else { 0 };
+            let t0 = Instant::now();
+            let raw = gate
+                .capture_blocking(target, settle, Duration::from_millis(75))
+                .expect("Fast pre-commit capture must succeed within 75ms hook budget");
+            latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let cap = raw.into_captured_screen().unwrap();
+            let px = cap.image.get_pixel(0, 0);
+            assert_eq!(px[0], 240, "BGRA->RGBA R channel mismatch at frame {i}");
+            assert_eq!(px[1], i as u8, "Sequence/frame mismatch at frame {i} (stale frame leak!)");
+            assert_eq!(px[2], 10, "BGRA->RGBA B channel mismatch at frame {i}");
+            assert_eq!(px[3], 255, "BGRA->RGBA A channel must be opaque 255");
+        }
+        gate.shutdown();
+        assert!(
+            gate.capture_blocking(GateTarget::Foreground, 0, Duration::from_millis(40)).is_none(),
+            "Post-shutdown capture must return None immediately"
+        );
+        let avg_ms = latencies_ms.iter().sum::<f64>() / latencies_ms.len() as f64;
+        eprintln!("[PreCommitCaptureGate 50-frame 1080p stress] 50/50 OK, avg={avg_ms:.1}ms");
+
+        // 2. Hard timeout & stale-response isolation test (proves Windows 300ms LowLevelHooksTimeout is NEVER breached!)
+        let stall_count = Arc::new(AtomicUsize::new(0));
+        let sc_worker = Arc::clone(&stall_count);
+        let stall_gate = PreCommitCaptureGate::start_with_fn(move |_| {
+            let n = sc_worker.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Simulate severe 160ms GDI stall on request #1
+                thread::sleep(Duration::from_millis(160));
+            }
+            Some(RawBgraFrame {
+                bgra: vec![n as u8; 16 * 16 * 4],
+                width: 16,
+                height: 16,
+                monitor: MonitorRect {
+                    left: 0,
+                    top: 0,
+                    width: 16,
+                    height: 16,
+                },
+            })
+        });
+        let t_stall = Instant::now();
+        let timed_out = stall_gate.capture_blocking(GateTarget::Foreground, 0, Duration::from_millis(45));
+        let wait_ms = t_stall.elapsed().as_millis();
+        assert!(timed_out.is_none(), "Stalled capture must time out cleanly");
+        assert!(
+            wait_ms < 110,
+            "Hook wait {wait_ms}ms exceeded safe bound (must stay far below 300ms LowLevelHooksTimeout)!"
+        );
+        // Wait for stalled worker to finish, then confirm next capture returns frame #1 (NEVER stale frame #0!)
+        thread::sleep(Duration::from_millis(140));
+        let recovered = stall_gate
+            .capture_blocking(GateTarget::Foreground, 0, Duration::from_millis(65))
+            .expect("Gate must recover cleanly after a stalled request");
+        assert_eq!(recovered.bgra[0], 1, "Must return fresh seq #2 frame (1), NEVER stale frame (0)!");
+        stall_gate.shutdown();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pre_commit_capture_gate_live_gdi_when_desktop_unlocked() {
+        let direct = capture_foreground_raw_bgra();
+        let gate = PreCommitCaptureGate::start();
+        if direct.is_err() {
+            // Locked desktop / non-interactive CI session: verify graceful non-panicking None & clean shutdown
+            assert!(gate.capture_blocking(GateTarget::Foreground, 0, Duration::from_millis(65)).is_none());
+            gate.shutdown();
+            eprintln!("[Live GDI] Desktop is locked/headless ({:?}); graceful fallback verified.", direct.err());
+            return;
+        }
+        let mut latencies_ms = Vec::with_capacity(20);
+        let mut successes = 0usize;
+        for i in 0..20 {
+            let target = if i % 2 == 0 {
+                GateTarget::Foreground
+            } else {
+                GateTarget::Point(100, 100)
+            };
+            let t0 = Instant::now();
+            if let Some(raw) = gate.capture_blocking(target, 0, Duration::from_millis(120)) {
+                latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                let cap = raw.into_captured_screen().expect("BGRA -> RGBA conversion must succeed");
+                assert!(cap.image.width() >= 320 && cap.image.height() >= 200);
+                successes += 1;
+            }
+        }
+        gate.shutdown();
+        assert!(successes >= 18, "Expected >=18/20 live GDI captures, got {successes}/20");
+        latencies_ms.sort_by(|a, b| a.total_cmp(b));
+        let avg = latencies_ms.iter().sum::<f64>() / latencies_ms.len().max(1) as f64;
+        eprintln!("[Live GDI 20x] {successes}/20 OK | avg={avg:.1}ms max={:.1}ms", latencies_ms[latencies_ms.len() - 1]);
+        assert!(avg < 75.0, "Live GDI avg {avg:.1}ms too slow for hooks!");
+    }
+
+    #[test]
+    fn drag_drop_1000_iteration_randomized_fuzz_stress_invariants() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u32 = || -> u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed & 0xFFFF_FFFF) as u32
+        };
+
+        let ctrl_types = [
+            "ListItem", "TreeItem", "DataItem", "List", "Pane", "Window", "ScrollBar", "Thumb",
+            "TitleBar", "Edit", "Document", "Button", "Group", "TabItem", "",
+        ];
+        let src_names = [
+            "GuideSlide-Setup-0.7.3.exe", "Projecten", "Items View", "FolderView", "Desktop",
+            "factuur.pdf", "archief.zip", "Documents (pinned)", "Microsoft Edge pinned", "",
+        ];
+        let dst_names = [
+            "Documents (pinned)", "Bureaublad (vastgemaakt)", "Items View", "Archive",
+            "invoice.pdf", "Goy-2.8.0.apk", "bundle.zip", "Drop files here", "Projecten", "",
+        ];
+        let apps = ["File Explorer", "Windows Verkenner", "Microsoft Edge", "Notepad"];
+        let wins = [
+            "Downloads - File Explorer",
+            "Documents - File Explorer",
+            "Program Manager",
+            "Upload - Microsoft Edge",
+            "notes.txt - Notepad",
+        ];
+        let langs = ["en", "nl", "de", "fr", "es"];
+
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+        for _ in 0..1000 {
+            let m1 = if next_u32() % 4 == 0 {
+                MonitorRect { left: 1920, top: 0, width: 2560, height: 1440 }
+            } else {
+                mon_1080()
+            };
+            let m2 = if next_u32() % 5 == 0 {
+                MonitorRect { left: 1920, top: 0, width: 2560, height: 1440 }
+            } else {
+                mon_1080()
+            };
+            let px = m1.left + (next_u32() as i32).rem_euclid(m1.width);
+            let py = m1.top + (next_u32() as i32).rem_euclid(m1.height);
+            let ex = m2.left + (next_u32() as i32).rem_euclid(m2.width);
+            let ey = m2.top + (next_u32() as i32).rem_euclid(m2.height);
+            let wr = Some(NormRect::new(0.08, 0.08, 0.80, 0.80));
+            let src = mk_ui(
+                src_names[next_u32() as usize % src_names.len()],
+                ctrl_types[next_u32() as usize % ctrl_types.len()],
+                apps[next_u32() as usize % apps.len()],
+                wins[next_u32() as usize % wins.len()],
+                wr,
+            );
+            let dst = mk_ui(
+                dst_names[next_u32() as usize % dst_names.len()],
+                ctrl_types[next_u32() as usize % ctrl_types.len()],
+                apps[next_u32() as usize % apps.len()],
+                wins[next_u32() as usize % wins.len()],
+                wr,
+            );
+            let dt = Duration::from_millis((next_u32() % 30_000) as u64);
+            let right_click = next_u32() % 8 == 0;
+            let lang = langs[next_u32() as usize % langs.len()];
+
+            if let Some(dec) = evaluate_drag_drop(right_click, px, py, m1, &src, ex, ey, m2, &dst, dt, lang) {
+                accepted += 1;
+                // Strict invariants on EVERY accepted drag!
+                assert!(!right_click);
+                assert!(!dec.title.contains("Items View"), "Leaked Items View in title: {}", dec.title);
+                assert!(!dec.title.contains("(pinned)"), "Leaked (pinned) in title: {}", dec.title);
+                assert!(!dec.description.contains("(pinned)"), "Leaked (pinned) in desc: {}", dec.description);
+                assert!(!dec.description.contains("(vastgemaakt)"), "Leaked (vastgemaakt) in desc: {}", dec.description);
+                assert!(!dec.to_loc.contains("(pinned)"), "Leaked (pinned) in to_loc: {}", dec.to_loc);
+                if let Some((sx, sy)) = dec.start_pos {
+                    assert!((0.0..=1.0).contains(&sx) && (0.0..=1.0).contains(&sy));
+                }
+                if let Some((tx, ty)) = dec.end_pos {
+                    assert!((0.0..=1.0).contains(&tx) && (0.0..=1.0).contains(&ty));
+                }
+                if dec.same_window {
+                    assert_eq!(dec.crop_mode, CropMode::ActiveWindow);
+                } else {
+                    assert_eq!(dec.crop_mode, CropMode::FullScreen);
+                }
+            } else {
+                rejected += 1;
+            }
+        }
+        eprintln!("[DragDrop 1000-iter fuzz] accepted={accepted}, rejected={rejected} — ALL invariants held!");
+        assert!(accepted > 20 && rejected > 500, "Fuzz distribution unexpected: acc={accepted} rej={rejected}");
+    }
+
+    fn make_solid_bgra_frame(w: u32, h: u32, r: u8, g: u8, b: u8) -> RawBgraFrame {
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = b;
+            px[1] = g;
+            px[2] = r;
+            px[3] = 255;
+        }
+        RawBgraFrame {
+            bgra,
+            width: w,
+            height: h,
+            monitor: MonitorRect {
+                left: 0,
+                top: 0,
+                width: w as i32,
+                height: h as i32,
+            },
+        }
+    }
+
+    #[test]
+    fn capture_worker_e2e_pre_enter_screenshot_taskbar_dedupe_double_click_and_backspace() {
+        // Drives the REAL `run_capture_worker` thread end-to-end with synthetic pre-commit BGRA frames
+        // and verifies the exact saved PNG pixels on disk for EVERY step!
+        let tmp = std::env::temp_dir().join(format!("guideslide-worker-e2e-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let (raw_tx, raw_rx) = mpsc::channel::<RawHookEvent>();
+        let (evt_tx, evt_rx) = mpsc::channel::<RecorderEvent>();
+        let cfg = RecorderConfig {
+            project_dir: tmp.clone(),
+            default_crop_mode: CropMode::SmartZoom,
+            capture_shortcuts: true,
+            capture_typing: true,
+            language: "en".to_string(),
+        };
+
+        HOOK_PAUSED.store(false, Ordering::SeqCst);
+        let worker = thread::spawn(move || run_capture_worker(raw_rx, evt_tx, cfg));
+
+        let t0 = Instant::now();
+        // 1. Taskbar tap #1 (y=1040 > 0.92*1080) with dark frame (R=20,G=30,B=40)
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 420,
+                y: 1040,
+                right_click: false,
+                time: t0,
+                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 20, 30, 40)),
+            })
+            .unwrap();
+        // 2. Duplicate taskbar tap #2 900ms later on identical screen -> MUST be suppressed!
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 422,
+                y: 1041,
+                right_click: false,
+                time: t0 + Duration::from_millis(900),
+                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 20, 30, 40)),
+            })
+            .unwrap();
+        // 3. Click Edge address bar (y=62) with New Tab frame (R=50,G=60,B=70)
+        let t_addr = t0 + Duration::from_secs(2);
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 820,
+                y: 62,
+                right_click: false,
+                time: t_addr,
+                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 50, 60, 70)),
+            })
+            .unwrap();
+        // 4. Type "googl" + typo "x" + Backspace + "e" + Enter with Pre-Enter frame (R=11,G=220,B=33)!
+        for ch in ['g', 'o', 'o', 'g', 'l', 'x'] {
+            raw_tx.send(RawHookEvent::KeyChar(ch)).unwrap();
+        }
+        raw_tx.send(RawHookEvent::KeyBackspace).unwrap();
+        raw_tx.send(RawHookEvent::KeyChar('e')).unwrap();
+        raw_tx
+            .send(RawHookEvent::KeyCommit {
+                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 11, 220, 33)),
+            })
+            .unwrap();
+        // 5. Auto-focused search box: type "github" + Enter with Pre-Enter frame (R=220,G=44,B=99)!
+        for ch in ['g', 'i', 't', 'h', 'u', 'b'] {
+            raw_tx.send(RawHookEvent::KeyChar(ch)).unwrap();
+        }
+        raw_tx
+            .send(RawHookEvent::KeyCommit {
+                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 220, 44, 99)),
+            })
+            .unwrap();
+        // 6. Double-click test (two clicks 180ms apart at (500, 400))
+        let t_dbl = t_addr + Duration::from_secs(2);
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 500,
+                y: 400,
+                right_click: false,
+                time: t_dbl,
+                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 80, 90, 100)),
+            })
+            .unwrap();
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 503,
+                y: 402,
+                right_click: false,
+                time: t_dbl + Duration::from_millis(180),
+                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 80, 90, 100)),
+            })
+            .unwrap();
+        // 7. Stop cleanly
+        raw_tx.send(RawHookEvent::Stop).unwrap();
+        worker.join().expect("Worker thread must shut down cleanly");
+
+        let mut events = Vec::new();
+        while let Ok(e) = evt_rx.try_recv() {
+            events.push(e);
+        }
+
+        // Verify:
+        // - Taskbar duplicate was suppressed (only 1 step for taskbar taps!)
+        // - Edge address bar click + "google" upgraded or emitted with EXACT pre-Enter frame (R=11,G=220,B=33)!
+        // - Standalone "github" emitted with EXACT pre-Enter frame (R=220,G=44,B=99)!
+        // - Double-click upgraded cleanly!
+        let mut saw_google_exact_frame = false;
+        let mut saw_github_exact_frame = false;
+        let mut saw_double_click = false;
+        let mut taskbar_clicks = 0usize;
+
+        for evt in &events {
+            match evt {
+                RecorderEvent::NewStep(s) => {
+                    if s.click_pos.is_some_and(|(_, ny)| ny > 0.92) {
+                        taskbar_clicks += 1;
+                    }
+                    if s.kind == StepKind::TypeText && s.typed_text.as_deref() == Some("google") {
+                        let p = tmp.join(s.screenshot_file.as_ref().unwrap());
+                        let img = image::open(&p).unwrap().to_rgba8();
+                        let px = img.get_pixel(10, 10);
+                        assert_eq!(px.0, [11, 220, 33, 255], "Google step MUST use exact pre-Enter frame!");
+                        saw_google_exact_frame = true;
+                    }
+                    if s.kind == StepKind::TypeText && s.typed_text.as_deref() == Some("github") {
+                        let p = tmp.join(s.screenshot_file.as_ref().unwrap());
+                        let img = image::open(&p).unwrap().to_rgba8();
+                        let px = img.get_pixel(10, 10);
+                        assert_eq!(px.0, [220, 44, 99, 255], "GitHub step MUST use exact pre-Enter frame!");
+                        saw_github_exact_frame = true;
+                    }
+                }
+                RecorderEvent::UpgradeLastToTypedText {
+                    typed_text,
+                    screenshot_file,
+                    ..
+                } => {
+                    if typed_text.as_deref() == Some("google") {
+                        let p = tmp.join(screenshot_file.as_ref().unwrap());
+                        let img = image::open(&p).unwrap().to_rgba8();
+                        let px = img.get_pixel(10, 10);
+                        assert_eq!(px.0, [11, 220, 33, 255], "Merged Google step MUST use exact pre-Enter frame!");
+                        saw_google_exact_frame = true;
+                    }
+                }
+                RecorderEvent::UpgradeLastToDoubleClick { .. } => {
+                    saw_double_click = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(taskbar_clicks, 1, "Duplicate taskbar click on identical frame MUST be suppressed!");
+        assert!(saw_google_exact_frame, "Must capture 'google' (after typo+backspace) with exact pre-Enter frame!");
+        assert!(saw_github_exact_frame, "Must capture 'github' with exact pre-Enter frame!");
+        assert!(saw_double_click, "Rapid second click must upgrade to DoubleClick!");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

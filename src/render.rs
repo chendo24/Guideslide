@@ -1298,6 +1298,49 @@ mod tests {
     }
 
     #[test]
+    fn drag_drop_active_window_crop_maps_both_start_and_end_accurately() {
+        let src = RgbaImage::from_pixel(1920, 1080, Rgba([18, 22, 30, 255]));
+        let mut step = Step::new_manual(
+            "Drag 'GuideSlide-Setup.exe' to 'Documents'",
+            "Drag 'GuideSlide-Setup.exe' from 'Downloads' to 'Documents' in File Explorer.",
+        );
+        step.kind = crate::model::StepKind::DragDrop;
+        step.crop_mode = CropMode::ActiveWindow;
+        step.show_click_indicator = true;
+        step.show_field_highlight = Some(false);
+        // Explorer window centered on screen (x=0.15..0.85, y=0.10..0.80)
+        step.ui_info.window_rect = Some(NormRect::new(0.15, 0.10, 0.70, 0.70));
+        // Drag from right list (0.60, 0.45) to left sidebar Documents (0.25, 0.35)
+        step.click_pos = Some((0.60, 0.45));
+        step.drag_to_pos = Some((0.25, 0.35));
+
+        let branding = BrandingConfig::default();
+        let fonts = FontSet::load();
+        let rendered = render_step_image(&src, &step, 12, &branding, &fonts, true);
+
+        // Cropped image must match ActiveWindow dimensions (70% of 1920 x 1080 = 1344 x 756)
+        assert_eq!(rendered.image.width(), 1344);
+        assert_eq!(rendered.image.height(), 756);
+
+        let (sx, sy) = rendered.click_pos.unwrap();
+        let (tx, ty) = rendered.drag_to_pos.unwrap();
+        assert!((sx - ((0.60 - 0.15) / 0.70)).abs() < 0.01);
+        assert!((sy - ((0.45 - 0.10) / 0.70)).abs() < 0.01);
+        assert!((tx - ((0.25 - 0.15) / 0.70)).abs() < 0.01);
+        assert!((ty - ((0.35 - 0.10) / 0.70)).abs() < 0.01);
+
+        // Midpoint along diagonal shaft inside cropped image MUST be painted!
+        let mx = (((sx + tx) * 0.5) * rendered.image.width() as f32).round() as u32;
+        let my = (((sy + ty) * 0.5) * rendered.image.height() as f32).round() as u32;
+        let mid_px = rendered.image.get_pixel(mx, my);
+        assert_ne!(
+            mid_px,
+            &Rgba([18, 22, 30, 255]),
+            "ActiveWindow DragDrop arrow shaft must be visible at cropped midpoint ({mx},{my})"
+        );
+    }
+
+    #[test]
     fn unicode_middle_dot_and_symbols_never_resolve_to_tofu() {
         let fonts = FontSet::load();
         if fonts.pick(false).is_some() {

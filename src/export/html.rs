@@ -29,16 +29,19 @@ fn prepare_html_step(
     branding: &crate::model::BrandingConfig,
     fonts: &FontSet,
     jq: u8,
+    lang: &str,
 ) -> Result<HtmlStepPayload, String> {
     let mut image_data_uri = None;
     let mut click_x = None;
     let mut click_y = None;
     let mut field_box = None;
+    let bake_drag =
+        step.show_click_indicator && step.click_pos.is_some() && step.drag_to_pos.is_some();
 
     if let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) {
         if let Ok(dyn_img) = image::open(&shot_path) {
             let rgba = dyn_img.to_rgba8();
-            let rendered = render_step_image(&rgba, step, idx + 1, branding, fonts, false);
+            let rendered = render_step_image(&rgba, step, idx + 1, branding, fonts, bake_drag);
             let rgb = image::DynamicImage::ImageRgba8(rendered.image).to_rgb8();
             let mut jpg = Vec::new();
             let mut enc = JpegEncoder::new_with_quality(&mut jpg, jq);
@@ -49,7 +52,7 @@ fn prepare_html_step(
                 click_x = Some(cx);
                 click_y = Some(cy);
             }
-            if step.should_show_field_highlight() {
+            if !bake_drag && step.should_show_field_highlight() {
                 field_box = rendered.element_rect.or_else(|| {
                     if step.kind == StepKind::TypeText {
                         rendered.click_pos.map(|(cx, cy)| {
@@ -75,13 +78,13 @@ fn prepare_html_step(
         title: step.title.clone(),
         description: step.description.clone(),
         tip: step.tip.clone(),
-        action: step.kind.label_nl().to_string(),
+        action: step.kind.label_localized(lang).to_string(),
         app_name: step.ui_info.app_name.clone(),
         image_data_uri,
         click_x,
         click_y,
-        show_click: step.show_click_indicator,
-        show_field: step.should_show_field_highlight() && field_box.is_some(),
+        show_click: step.show_click_indicator && !bake_drag,
+        show_field: !bake_drag && step.should_show_field_highlight() && field_box.is_some(),
         field_box,
     })
 }
@@ -99,6 +102,8 @@ pub fn export_interactive_html(
     let fonts = FontSet::global();
     let jq = jpeg_quality.clamp(60, 98);
     let step_count = project.steps.len();
+    let lang = project.effective_language();
+    let es = project.export_strings();
 
     let results: Vec<Result<HtmlStepPayload, String>> = std::thread::scope(|scope| {
         let workers = std::thread::available_parallelism()
@@ -111,7 +116,9 @@ pub fn export_interactive_html(
                 .steps
                 .iter()
                 .enumerate()
-                .map(|(idx, step)| prepare_html_step(idx, step, project_dir, &project.branding, fonts, jq))
+                .map(|(idx, step)| {
+                    prepare_html_step(idx, step, project_dir, &project.branding, fonts, jq, lang)
+                })
                 .collect());
         }
         let chunk_size = step_count.div_ceil(workers);
@@ -127,7 +134,15 @@ pub fn export_interactive_html(
                         .iter()
                         .enumerate()
                         .map(|(offset, step)| {
-                            prepare_html_step(start_idx + offset, step, project_dir, branding, fonts, jq)
+                            prepare_html_step(
+                                start_idx + offset,
+                                step,
+                                project_dir,
+                                branding,
+                                fonts,
+                                jq,
+                                lang,
+                            )
                         })
                         .collect::<Vec<_>>()
                 })
@@ -163,10 +178,19 @@ pub fn export_interactive_html(
     let sub_esc = html_escape(&project.subtitle);
     let intro_esc = html_escape(&project.introduction);
     let brand_raw = if project.branding.company_name.trim().is_empty() {
-        "Handleiding"
+        es.guide_title
     } else {
         project.branding.company_name.trim()
     };
+    let html_lang = es.lang_code;
+    let all_steps_btn = html_escape(es.all_steps_btn);
+    let theme_btn = html_escape(es.theme_btn);
+    let prev_btn = html_escape(es.prev_btn);
+    let next_btn = html_escape(es.next_btn);
+    let step_upper_esc = html_escape(es.step_upper);
+    let of_upper_esc = html_escape(es.of_upper);
+    let no_steps_title_esc = html_escape(es.no_steps_title);
+    let no_steps_desc_esc = html_escape(es.no_steps_desc);
     let brand_esc = html_escape(brand_raw);
     let font_css: String = project
         .branding
@@ -215,7 +239,7 @@ pub fn export_interactive_html(
 
     let html = format!(
         r##"<!DOCTYPE html>
-<html lang="nl">
+<html lang="{html_lang}">
 <head>
 <meta charset="UTF-8">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,{favicon_b64}">
@@ -394,9 +418,9 @@ pub fn export_interactive_html(
   <div class="header-actions">
     <div class="seg" role="tablist">
       <button class="btn active" id="btnSlides" onclick="setView('slides')">Slides</button>
-      <button class="btn" id="btnList" onclick="setView('list')">Alle stappen</button>
+      <button class="btn" id="btnList" onclick="setView('list')">{all_steps_btn}</button>
     </div>
-    <button class="btn" onclick="toggleTheme()" id="btnTheme">Licht / Donker</button>
+    <button class="btn" onclick="toggleTheme()" id="btnTheme">{theme_btn}</button>
     <button class="btn primary" onclick="window.print()">Print / PDF</button>
   </div>
 </header>
@@ -408,7 +432,7 @@ pub fn export_interactive_html(
     <div class="workspace" id="slideWorkspace">
       <div class="stage-card" id="slideStageCard">
         <div class="stage-inner" id="stageInner">
-          <img id="stepImg" alt="Screenshot stap">
+          <img id="stepImg" alt="Step screenshot">
           <div class="field-highlight" id="fieldHighlight" style="display:none">
             <span class="field-highlight-badge" id="fieldBadge">1</span>
           </div>
@@ -420,15 +444,15 @@ pub fn export_interactive_html(
 
       <div class="info-card">
         <div>
-          <span class="step-pill" id="stepPill">STAP 1</span>
+          <span class="step-pill" id="stepPill">{step_upper_esc} 1</span>
           <span style="margin-left:8px; color:var(--muted); font-size:0.82rem" id="stepMeta"></span>
         </div>
         <h2 class="step-title" id="stepTitle"></h2>
         <p class="step-desc" id="stepDesc"></p>
         <div class="tip-box" id="tipBox" style="display:none"></div>
         <div class="nav-row">
-          <button class="btn" id="prevBtn" onclick="prevStep()">← Vorige</button>
-          <button class="btn primary" id="nextBtn" onclick="nextStep()">Volgende →</button>
+          <button class="btn" id="prevBtn" onclick="prevStep()">{prev_btn}</button>
+          <button class="btn primary" id="nextBtn" onclick="nextStep()">{next_btn}</button>
         </div>
         <div class="step-dots" id="stepDots"></div>
       </div>
@@ -441,6 +465,10 @@ pub fn export_interactive_html(
 <script>
 const STEPS = {steps_json};
 const SHOW_STEP_NUMBERS = {show_step_numbers_js};
+const STEP_UPPER = "{step_upper_esc}";
+const OF_UPPER = "{of_upper_esc}";
+const NO_STEPS_TITLE = "{no_steps_title_esc}";
+const NO_STEPS_DESC = "{no_steps_desc_esc}";
 let idx = 0;
 
 function setView(v) {{
@@ -504,12 +532,12 @@ function applyMarker(markerEl, badgeEl, fieldEl, fieldBadgeEl, s) {{
 function renderSlide() {{
   if (!STEPS.length) {{
     document.getElementById('slideView').innerHTML =
-      '<div class="info-card"><h2 class="step-title">Geen stappen</h2><p class="step-desc">Deze handleiding bevat nog geen stappen.</p></div>';
+      `<div class="info-card"><h2 class="step-title">${{NO_STEPS_TITLE}}</h2><p class="step-desc">${{NO_STEPS_DESC}}</p></div>`;
     return;
   }}
   const s = STEPS[idx];
   document.getElementById('progressFill').style.width = (((idx + 1) / STEPS.length) * 100) + '%';
-  document.getElementById('stepPill').textContent = 'STAP ' + s.num + ' VAN ' + STEPS.length;
+  document.getElementById('stepPill').textContent = STEP_UPPER + ' ' + s.num + ' ' + OF_UPPER + ' ' + STEPS.length;
   document.getElementById('stepMeta').textContent = s.app_name ? (s.action + ' • ' + s.app_name) : s.action;
   document.getElementById('stepTitle').textContent = s.title;
   document.getElementById('stepDesc').textContent = s.description;
@@ -562,7 +590,7 @@ function renderList() {{
   const container = document.getElementById('listView');
   container.innerHTML = '';
   if (!STEPS.length) {{
-    container.innerHTML = '<article class="list-card"><h2 class="step-title">Geen stappen</h2><p class="step-desc">Deze handleiding bevat nog geen stappen.</p></article>';
+    container.innerHTML = `<article class="list-card"><h2 class="step-title">${{NO_STEPS_TITLE}}</h2><p class="step-desc">${{NO_STEPS_DESC}}</p></article>`;
     return;
   }}
   STEPS.forEach((s) => {{
@@ -570,7 +598,7 @@ function renderList() {{
     card.className = 'list-card';
     card.innerHTML = `
       <div class="list-head">
-        <span class="step-pill">STAP ${{s.num}}</span>
+        <span class="step-pill">${{STEP_UPPER}} ${{s.num}}</span>
         <h2 class="step-title"></h2>
         <span class="list-meta" style="margin-left:auto;color:var(--muted);font-size:0.82rem"></span>
       </div>

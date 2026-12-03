@@ -64,14 +64,58 @@ pub enum StepKind {
 
 impl StepKind {
     pub fn label_nl(&self) -> &'static str {
-        match self {
-            StepKind::LeftClick => "Klik",
-            StepKind::RightClick => "Rechtsklik",
-            StepKind::DoubleClick => "Dubbelklik",
-            StepKind::DragDrop => "Slepen",
-            StepKind::TypeText => "Typen",
-            StepKind::Shortcut => "Sneltoets",
-            StepKind::ManualNote => "Notitie",
+        self.label_localized("nl")
+    }
+
+    pub fn label_localized(&self, lang: &str) -> &'static str {
+        let base = lang.to_ascii_lowercase();
+        let base = base.split(['-', '_']).next().unwrap_or("en");
+        match base {
+            "nl" => match self {
+                StepKind::LeftClick => "Klik",
+                StepKind::RightClick => "Rechtsklik",
+                StepKind::DoubleClick => "Dubbelklik",
+                StepKind::DragDrop => "Slepen",
+                StepKind::TypeText => "Typen",
+                StepKind::Shortcut => "Sneltoets",
+                StepKind::ManualNote => "Notitie",
+            },
+            "de" => match self {
+                StepKind::LeftClick => "Klick",
+                StepKind::RightClick => "Rechtsklick",
+                StepKind::DoubleClick => "Doppelklick",
+                StepKind::DragDrop => "Ziehen",
+                StepKind::TypeText => "Tippen",
+                StepKind::Shortcut => "Kürzel",
+                StepKind::ManualNote => "Hinweis",
+            },
+            "fr" => match self {
+                StepKind::LeftClick => "Clic",
+                StepKind::RightClick => "Clic droit",
+                StepKind::DoubleClick => "Double-clic",
+                StepKind::DragDrop => "Glisser",
+                StepKind::TypeText => "Saisie",
+                StepKind::Shortcut => "Raccourci",
+                StepKind::ManualNote => "Note",
+            },
+            "es" => match self {
+                StepKind::LeftClick => "Clic",
+                StepKind::RightClick => "Clic derecho",
+                StepKind::DoubleClick => "Doble clic",
+                StepKind::DragDrop => "Arrastrar",
+                StepKind::TypeText => "Escribir",
+                StepKind::Shortcut => "Atajo",
+                StepKind::ManualNote => "Nota",
+            },
+            _ => match self {
+                StepKind::LeftClick => "Click",
+                StepKind::RightClick => "Right-click",
+                StepKind::DoubleClick => "Double-click",
+                StepKind::DragDrop => "Drag",
+                StepKind::TypeText => "Type",
+                StepKind::Shortcut => "Shortcut",
+                StepKind::ManualNote => "Note",
+            },
         }
     }
 
@@ -245,6 +289,19 @@ impl Step {
         mask_typed: bool,
     ) -> (String, String) {
         Self::build_auto_text_localized("nl", kind, ui, typed_text, mask_typed)
+    }
+
+    /// Default title for a newly created blank guide matching the active UI language.
+    pub fn default_new_guide_title(lang: &str) -> &'static str {
+        match lang.to_ascii_lowercase().split(['-', '_']).next().unwrap_or("en") {
+            "nl" => "Nieuwe handleiding",
+            "de" => "Neue Anleitung",
+            "fr" => "Nouveau guide",
+            "es" => "Nueva guía",
+            "pt" => "Novo guia",
+            "it" => "Nuova guida",
+            _ => "New guide",
+        }
     }
 
     /// Default title for a newly created recording matching the active UI language.
@@ -787,15 +844,19 @@ impl Step {
             && !app_name.trim().eq_ignore_ascii_case(from)
             && !app_name.trim().eq_ignore_ascii_case(to)
         {
-            format!(" ({})", app_name.trim())
+            match base {
+                "fr" => format!(" dans {}", app_name.trim()),
+                "es" => format!(" en {}", app_name.trim()),
+                _ => format!(" in {}", app_name.trim()),
+            }
         } else {
             String::new()
         };
 
         if base == "nl" {
             let title = match (!item.is_empty(), !to.is_empty()) {
-                (true, true) => format!("Sleep '{}' naar '{}'", truncate_str(item, 24), truncate_str(to, 22)),
-                (true, false) => format!("Sleep '{}'", truncate_str(item, 38)),
+                (true, true) => format!("Sleep '{}' naar '{}'", truncate_str(item, 32), truncate_str(to, 24)),
+                (true, false) => format!("Sleep '{}'", truncate_str(item, 40)),
                 (false, true) => format!("Sleep naar '{}'", truncate_str(to, 34)),
                 (false, false) => "Sleep naar de doelmap".to_string(),
             };
@@ -828,8 +889,8 @@ impl Step {
 
         // English & fallback
         let title = match (!item.is_empty(), !to.is_empty()) {
-            (true, true) => format!("Drag '{}' to '{}'", truncate_str(item, 24), truncate_str(to, 22)),
-            (true, false) => format!("Drag '{}'", truncate_str(item, 38)),
+            (true, true) => format!("Drag '{}' to '{}'", truncate_str(item, 32), truncate_str(to, 24)),
+            (true, false) => format!("Drag '{}'", truncate_str(item, 40)),
             (false, true) => format!("Drag to '{}'", truncate_str(to, 34)),
             (false, false) => "Drag to destination".to_string(),
         };
@@ -1456,6 +1517,197 @@ impl AppSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ExportStrings {
+    pub lang_code: &'static str,
+    pub office_locale: &'static str,
+    pub guide_upper: &'static str,
+    pub guide_title: &'static str,
+    pub step_upper: &'static str,
+    pub steps_upper: &'static str,
+    pub step_title: &'static str,
+    pub step_lower: &'static str,
+    pub steps_lower: &'static str,
+    pub page_word: &'static str,
+    pub of_word: &'static str,
+    pub of_upper: &'static str,
+    pub desc_heading_upper: &'static str,
+    pub outro_title: &'static str,
+    pub all_steps_btn: &'static str,
+    pub theme_btn: &'static str,
+    pub prev_btn: &'static str,
+    pub next_btn: &'static str,
+    pub no_steps_title: &'static str,
+    pub no_steps_desc: &'static str,
+}
+
+impl ExportStrings {
+    pub fn for_language(lang: &str) -> Self {
+        let base = lang.to_ascii_lowercase();
+        let base = base.split(['-', '_']).next().unwrap_or("en");
+        match base {
+            "nl" => Self {
+                lang_code: "nl",
+                office_locale: "nl-NL",
+                guide_upper: "HANDLEIDING",
+                guide_title: "Handleiding",
+                step_upper: "STAP",
+                steps_upper: "STAPPEN",
+                step_title: "Stap",
+                step_lower: "stap",
+                steps_lower: "stappen",
+                page_word: "Pagina",
+                of_word: "van",
+                of_upper: "VAN",
+                desc_heading_upper: "UITLEG",
+                outro_title: "Klaar! Alle stappen voltooid",
+                all_steps_btn: "Alle stappen",
+                theme_btn: "Licht / Donker",
+                prev_btn: "← Vorige",
+                next_btn: "Volgende →",
+                no_steps_title: "Geen stappen",
+                no_steps_desc: "Deze handleiding bevat nog geen stappen.",
+            },
+            "de" => Self {
+                lang_code: "de",
+                office_locale: "de-DE",
+                guide_upper: "ANLEITUNG",
+                guide_title: "Anleitung",
+                step_upper: "SCHRITT",
+                steps_upper: "SCHRITTE",
+                step_title: "Schritt",
+                step_lower: "Schritt",
+                steps_lower: "Schritte",
+                page_word: "Seite",
+                of_word: "von",
+                of_upper: "VON",
+                desc_heading_upper: "ERKLÄRUNG",
+                outro_title: "Fertig! Alle Schritte abgeschlossen",
+                all_steps_btn: "Alle Schritte",
+                theme_btn: "Hell / Dunkel",
+                prev_btn: "← Zurück",
+                next_btn: "Weiter →",
+                no_steps_title: "Keine Schritte",
+                no_steps_desc: "Diese Anleitung enthält noch keine Schritte.",
+            },
+            "fr" => Self {
+                lang_code: "fr",
+                office_locale: "fr-FR",
+                guide_upper: "GUIDE",
+                guide_title: "Guide",
+                step_upper: "ÉTAPE",
+                steps_upper: "ÉTAPES",
+                step_title: "Étape",
+                step_lower: "étape",
+                steps_lower: "étapes",
+                page_word: "Page",
+                of_word: "sur",
+                of_upper: "SUR",
+                desc_heading_upper: "EXPLICATION",
+                outro_title: "Terminé ! Toutes les étapes sont achevées",
+                all_steps_btn: "Toutes les étapes",
+                theme_btn: "Clair / Sombre",
+                prev_btn: "← Précédent",
+                next_btn: "Suivant →",
+                no_steps_title: "Aucune étape",
+                no_steps_desc: "Ce guide ne contient pas encore d'étapes.",
+            },
+            "es" => Self {
+                lang_code: "es",
+                office_locale: "es-ES",
+                guide_upper: "GUÍA",
+                guide_title: "Guía",
+                step_upper: "PASO",
+                steps_upper: "PASOS",
+                step_title: "Paso",
+                step_lower: "paso",
+                steps_lower: "pasos",
+                page_word: "Página",
+                of_word: "de",
+                of_upper: "DE",
+                desc_heading_upper: "INSTRUCCIONES",
+                outro_title: "¡Listo! Todos los pasos completados",
+                all_steps_btn: "Todos los pasos",
+                theme_btn: "Claro / Oscuro",
+                prev_btn: "← Anterior",
+                next_btn: "Siguiente →",
+                no_steps_title: "Sin pasos",
+                no_steps_desc: "Esta guía aún no contiene pasos.",
+            },
+            _ => Self {
+                lang_code: "en",
+                office_locale: "en-US",
+                guide_upper: "GUIDE",
+                guide_title: "Guide",
+                step_upper: "STEP",
+                steps_upper: "STEPS",
+                step_title: "Step",
+                step_lower: "step",
+                steps_lower: "steps",
+                page_word: "Page",
+                of_word: "of",
+                of_upper: "OF",
+                desc_heading_upper: "INSTRUCTIONS",
+                outro_title: "Done! All steps completed",
+                all_steps_btn: "All steps",
+                theme_btn: "Light / Dark",
+                prev_btn: "← Previous",
+                next_btn: "Next →",
+                no_steps_title: "No steps",
+                no_steps_desc: "This guide does not contain any steps yet.",
+            },
+        }
+    }
+
+    pub fn outro_subtitle(&self, step_count: usize, title: &str, watched: bool) -> String {
+        match self.lang_code {
+            "nl" => {
+                let verb = if watched { "bekeken" } else { "doorlopen" };
+                let count_phrase = if step_count == 1 {
+                    "de stap".to_string()
+                } else {
+                    format!("alle {step_count} stappen")
+                };
+                format!("Je hebt {count_phrase} van '{title}' {verb}.")
+            }
+            "de" => {
+                let verb = if watched { "angesehen" } else { "abgeschlossen" };
+                let count_phrase = if step_count == 1 {
+                    "den Schritt".to_string()
+                } else {
+                    format!("alle {step_count} Schritte")
+                };
+                format!("Du hast {count_phrase} von '{title}' {verb}.")
+            }
+            "fr" => {
+                let count_phrase = if step_count == 1 {
+                    "l'étape".to_string()
+                } else {
+                    format!("les {step_count} étapes")
+                };
+                format!("Vous avez parcouru {count_phrase} de '{title}'.")
+            }
+            "es" => {
+                let count_phrase = if step_count == 1 {
+                    "el paso".to_string()
+                } else {
+                    format!("los {step_count} pasos")
+                };
+                format!("Has completado {count_phrase} de '{title}'.")
+            }
+            _ => {
+                let verb = if watched { "watched" } else { "completed" };
+                let count_phrase = if step_count == 1 {
+                    "the step".to_string()
+                } else {
+                    format!("all {step_count} steps")
+                };
+                format!("You have {verb} {count_phrase} of '{title}'.")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     #[serde(default = "default_project_id")]
@@ -1466,6 +1718,10 @@ pub struct Project {
     pub subtitle: String,
     #[serde(default)]
     pub introduction: String,
+    /// ISO language code of this guide (e.g. `"nl"`, `"en"`, `"de"`, `"fr"`, `"es"`).
+    /// Empty in legacy saved projects (defaults to `"nl"` for backwards compatibility).
+    #[serde(default)]
+    pub language: String,
     /// Optional per-manual context/goal/audience to steer the local AI writing assistant.
     #[serde(default)]
     pub ai_context: String,
@@ -1485,18 +1741,60 @@ fn default_project_id() -> String {
 
 impl Project {
     pub fn new(title: impl Into<String>, branding: BrandingConfig) -> Self {
+        Self::new_localized(title, branding, "nl")
+    }
+
+    pub fn new_localized(title: impl Into<String>, branding: BrandingConfig, lang: &str) -> Self {
         let now = Local::now();
+        let base = lang.to_ascii_lowercase();
+        let base = base.split(['-', '_']).next().unwrap_or("en");
+        let (subtitle, introduction) = match base {
+            "nl" => (
+                "Stapsgewijze handleiding",
+                "Volg de onderstaande stappen om deze taak snel en foutloos uit te voeren.",
+            ),
+            "de" => (
+                "Schritt-für-Schritt-Anleitung",
+                "Folge den Schritten unten, um diese Aufgabe schnell und fehlerfrei zu erledigen.",
+            ),
+            "fr" => (
+                "Guide étape par étape",
+                "Suivez les étapes ci-dessous pour accomplir cette tâche rapidement et sans erreur.",
+            ),
+            "es" => (
+                "Guía paso a paso",
+                "Sigue los pasos a continuación para completar esta tarea de forma rápida y precisa.",
+            ),
+            _ => (
+                "Step-by-step guide",
+                "Follow the steps below to complete this task quickly and accurately.",
+            ),
+        };
         Self {
             id: Uuid::new_v4().to_string(),
             title: title.into(),
-            subtitle: "Stapsgewijze handleiding".to_string(),
-            introduction: "Volg de onderstaande stappen om deze taak snel en foutloos uit te voeren.".to_string(),
+            subtitle: subtitle.to_string(),
+            introduction: introduction.to_string(),
+            language: base.to_string(),
             ai_context: String::new(),
             created_at: now,
             updated_at: now,
             steps: Vec::new(),
             branding,
         }
+    }
+
+    pub fn effective_language(&self) -> &str {
+        let trimmed = self.language.trim();
+        if trimmed.is_empty() {
+            "nl"
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn export_strings(&self) -> ExportStrings {
+        ExportStrings::for_language(self.effective_language())
     }
 
     /// Resolve screenshot path against a project base directory (cross-platform `/` & `\` safe).

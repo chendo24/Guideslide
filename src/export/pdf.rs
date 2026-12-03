@@ -31,6 +31,8 @@ pub fn export_pdf(
     let fonts = FontSet::global();
     let jq = jpeg_quality.clamp(60, 98);
     let step_count = project.steps.len();
+    let lang = project.effective_language();
+    let es = project.export_strings();
 
     // Prepare annotated screenshots in parallel across CPU cores
     let results: Vec<Result<PreparedStepPdf, String>> = std::thread::scope(|scope| {
@@ -44,7 +46,9 @@ pub fn export_pdf(
                 .steps
                 .iter()
                 .enumerate()
-                .map(|(idx, step)| prepare_pdf_step(idx, step, project_dir, &project.branding, fonts, jq))
+                .map(|(idx, step)| {
+                    prepare_pdf_step(idx, step, project_dir, &project.branding, fonts, jq, lang)
+                })
                 .collect());
         }
         let chunk_size = step_count.div_ceil(workers);
@@ -60,7 +64,15 @@ pub fn export_pdf(
                         .iter()
                         .enumerate()
                         .map(|(offset, step)| {
-                            prepare_pdf_step(start_idx + offset, step, project_dir, branding, fonts, jq)
+                            prepare_pdf_step(
+                                start_idx + offset,
+                                step,
+                                project_dir,
+                                branding,
+                                fonts,
+                                jq,
+                                lang,
+                            )
                         })
                         .collect::<Vec<_>>()
                 })
@@ -268,16 +280,22 @@ pub fn export_pdf(
             let header_text_w = PAGE_W - MARGIN * 2.0 - if logo_data.is_some() { 144.0 } else { 0.0 };
             let date_str = project.updated_at.format("%d-%m-%Y").to_string();
             let brand_lbl = project.branding.company_name.trim();
-            let step_word = if project.steps.len() == 1 { "STAP" } else { "STAPPEN" };
+            let step_word = if project.steps.len() == 1 {
+                es.step_upper
+            } else {
+                es.steps_upper
+            };
             let top_meta = if brand_lbl.is_empty() {
                 format!(
-                    "HANDLEIDING  •  {} {step_word}  •  {}",
+                    "{}  •  {} {step_word}  •  {}",
+                    es.guide_upper,
                     project.steps.len(),
                     date_str
                 )
             } else {
                 format!(
-                    "HANDLEIDING  •  {}  •  {} {step_word}  •  {}",
+                    "{}  •  {}  •  {} {step_word}  •  {}",
+                    es.guide_upper,
                     brand_lbl.to_uppercase(),
                     project.steps.len(),
                     date_str
@@ -371,10 +389,11 @@ pub fn export_pdf(
             c.rect(MARGIN, slot_bottom, content_w, slot_h);
             c.fill_nonzero_and_stroke();
 
-            // Step number badge (scales width cleanly for 3-digit step numbers!)
+            // Step number badge (scales width cleanly for localized labels & 3-digit step numbers!)
+            let badge_text = format!("{} {}", es.step_upper, step.step_num);
             let badge_x = MARGIN + 12.0;
             let badge_y = slot_top - 30.0;
-            let badge_w = if step.step_num >= 100 { 62.0 } else if step.step_num >= 10 { 54.0 } else { 50.0 };
+            let badge_w = ((badge_text.chars().count() as f32 * 6.0) + 16.0).clamp(50.0, 86.0);
             c.set_fill_rgb(accent.0, accent.1, accent.2);
             c.rect(badge_x, badge_y, badge_w, 20.0);
             c.fill_nonzero();
@@ -385,7 +404,7 @@ pub fn export_pdf(
                 badge_x + 7.0,
                 badge_y + 6.5,
                 (1.0, 1.0, 1.0),
-                &format!("STAP {}", step.step_num),
+                &badge_text,
             );
 
             // Step title (constrained so even wide uppercase titles never collide with the right-aligned action/app tag)
@@ -487,7 +506,7 @@ pub fn export_pdf(
         } else {
             format!("{}  •  {}", project.title, brand_lbl)
         };
-        let footer_right = format!("Pagina {} van {}", page_idx + 1, total_pages);
+        let footer_right = format!("{} {} {} {}", es.page_word, page_idx + 1, es.of_word, total_pages);
         draw_pdf_text(&mut c, b"F1", 8.5, MARGIN, 22.0, (0.55, 0.60, 0.67), &truncate_pdf(&footer_left, 75));
         draw_pdf_text(&mut c, b"F1", 8.5, PAGE_W - MARGIN - 65.0, 22.0, (0.55, 0.60, 0.67), &footer_right);
 
@@ -649,6 +668,7 @@ fn prepare_pdf_step(
     branding: &crate::model::BrandingConfig,
     fonts: &FontSet,
     jq: u8,
+    lang: &str,
 ) -> Result<PreparedStepPdf, String> {
     let mut jpeg_bytes = None;
     let mut img_w = 0u32;
@@ -674,7 +694,7 @@ fn prepare_pdf_step(
         title: step.title.clone(),
         description: step.description.clone(),
         tip: step.tip.clone(),
-        action_label: step.kind.label_nl().to_string(),
+        action_label: step.kind.label_localized(lang).to_string(),
         app_name: step.ui_info.app_name.clone(),
         jpeg_bytes,
         img_w,
@@ -694,6 +714,133 @@ mod tests {
         assert!(bytes.contains(&0x95)); // •
         assert!(bytes.contains(&0xE9)); // é
         assert!(bytes.contains(&0xEB)); // ë
+    }
+
+    #[test]
+    fn english_exports_contain_zero_dutch_chrome_across_pdf_docx_pptx_html() {
+        use crate::model::{BrandingConfig, CropMode, Step, StepKind};
+        let tmp = std::env::temp_dir().join(format!("guideslide-i18n-exp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let shot = image::RgbaImage::from_pixel(1280, 720, image::Rgba([22, 27, 34, 255]));
+        shot.save(tmp.join("screenshots/s1.png")).unwrap();
+
+        let mut proj = Project::new_localized("New recording", BrandingConfig::default(), "en");
+        assert_eq!(proj.subtitle, "Step-by-step guide");
+        assert!(proj.introduction.starts_with("Follow the steps"));
+
+        let mut s1 = Step::new_manual("Type in the 'Address bar' field", "Type 'google' in the 'Address bar' field in Microsoft Edge.");
+        s1.kind = StepKind::TypeText;
+        s1.screenshot_file = Some("screenshots/s1.png".to_string());
+        s1.ui_info.app_name = "Microsoft Edge".to_string();
+        s1.click_pos = Some((0.40, 0.06));
+
+        let mut s2 = Step::new_manual("Drag 'GuideSlide.exe' to 'Documents'", "Drag 'GuideSlide.exe' from 'Downloads' to 'Documents' in File Explorer.");
+        s2.kind = StepKind::DragDrop;
+        s2.crop_mode = CropMode::ActiveWindow;
+        s2.show_click_indicator = true;
+        s2.show_field_highlight = Some(false);
+        s2.screenshot_file = Some("screenshots/s1.png".to_string());
+        s2.ui_info.app_name = "File Explorer".to_string();
+        s2.ui_info.window_rect = Some(crate::model::NormRect::new(0.1, 0.1, 0.8, 0.8));
+        s2.click_pos = Some((0.65, 0.45));
+        s2.drag_to_pos = Some((0.22, 0.36));
+
+        proj.steps = vec![s1, s2];
+
+        // 1. PDF check (decode BOTH ASCII literal (...) AND WinAnsi hex <...> strings emitted by pdf-writer!)
+        let pdf_path = tmp.join("guide_en.pdf");
+        export_pdf(&proj, &tmp, &pdf_path, 88).unwrap();
+        let pdf_bytes = std::fs::read(&pdf_path).unwrap();
+        let mut pdf_txt = String::from_utf8_lossy(&pdf_bytes).into_owned();
+        // Also append decoded hex strings <47554944...> from content streams so non-ASCII WinAnsi lines (with `•`) are verified!
+        let mut i = 0usize;
+        while i < pdf_bytes.len() {
+            if pdf_bytes[i] == b'<' && pdf_bytes.get(i + 1) != Some(&b'<') {
+                if let Some(end_rel) = pdf_bytes[i + 1..].iter().position(|&b| b == b'>') {
+                    let hex_slice = &pdf_bytes[i + 1..i + 1 + end_rel];
+                    if hex_slice.len() >= 4
+                        && hex_slice.len() % 2 == 0
+                        && hex_slice.iter().all(|b| b.is_ascii_hexdigit())
+                    {
+                        let mut decoded = String::with_capacity(hex_slice.len() / 2);
+                        for pair in hex_slice.chunks_exact(2) {
+                            if let Ok(s) = std::str::from_utf8(pair) {
+                                if let Ok(v) = u8::from_str_radix(s, 16) {
+                                    decoded.push(v as char);
+                                }
+                            }
+                        }
+                        pdf_txt.push('\n');
+                        pdf_txt.push_str(&decoded);
+                    }
+                    i += end_rel + 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        assert!(pdf_txt.contains("GUIDE"), "English PDF must contain 'GUIDE'");
+        assert!(pdf_txt.contains("2 STEPS"), "English PDF must contain '2 STEPS'");
+        assert!(pdf_txt.contains("STEP 1"), "English PDF must contain 'STEP 1'");
+        assert!(pdf_txt.contains("STEP 2"), "English PDF must contain 'STEP 2'");
+        assert!(pdf_txt.contains("Drag"), "English PDF must contain 'Drag'");
+        assert!(pdf_txt.contains("Type"), "English PDF must contain 'Type'");
+        assert!(pdf_txt.contains("Page 1 of 2"), "English PDF must contain 'Page 1 of 2'");
+        for forbidden in ["HANDLEIDING", "STAP 1", "STAPPEN", "Pagina 1", "Slepen", "Typen", "Windows Verkenner"] {
+            assert!(!pdf_txt.contains(forbidden), "English PDF leaked Dutch string '{forbidden}'!");
+        }
+
+        // 2. HTML check (also verifies DragDrop arrow baked into image -> show_click == false for step 2!)
+        let html_path = tmp.join("guide_en.html");
+        crate::export::html::export_interactive_html(&proj, &tmp, &html_path, 88).unwrap();
+        let html_txt = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html_txt.contains("<html lang=\"en\">"));
+        assert!(html_txt.contains("All steps"));
+        assert!(html_txt.contains("Light / Dark"));
+        assert!(html_txt.contains("\"action\":\"Drag\""));
+        assert!(html_txt.contains("\"show_click\":false"), "DragDrop HTML step must bake arrow and not double-draw click dot!");
+        for forbidden in ["Alle stappen", "Licht / Donker", "← Vorige", "Volgende →", "\"action\":\"Slepen\""] {
+            assert!(!html_txt.contains(forbidden), "English HTML leaked Dutch string '{forbidden}'!");
+        }
+
+        // 3. DOCX XML check
+        let docx_path = tmp.join("guide_en.docx");
+        crate::export::docx::export_docx(&proj, &tmp, &docx_path, 88).unwrap();
+        let mut docx_zip = zip::ZipArchive::new(std::fs::File::open(&docx_path).unwrap()).unwrap();
+        let mut doc_xml = String::new();
+        std::io::Read::read_to_string(&mut docx_zip.by_name("word/document.xml").unwrap(), &mut doc_xml).unwrap();
+        let mut ftr_xml = String::new();
+        std::io::Read::read_to_string(&mut docx_zip.by_name("word/footer1.xml").unwrap(), &mut ftr_xml).unwrap();
+        assert!(doc_xml.contains("GUIDE"));
+        assert!(doc_xml.contains("Step 1"));
+        assert!(doc_xml.contains("Drag"));
+        assert!(ftr_xml.contains("Page "));
+        for forbidden in ["HANDLEIDING", "Stap 1", "Slepen", "Pagina "] {
+            assert!(!doc_xml.contains(forbidden) && !ftr_xml.contains(forbidden), "English DOCX leaked '{forbidden}'!");
+        }
+
+        // 4. PPTX XML check
+        let pptx_path = tmp.join("guide_en.pptx");
+        crate::export::pptx::export_pptx(&proj, &tmp, &pptx_path).unwrap();
+        let mut pptx_zip = zip::ZipArchive::new(std::fs::File::open(&pptx_path).unwrap()).unwrap();
+        let mut slide1 = String::new();
+        let mut slide3 = String::new();
+        let mut slide4 = String::new();
+        std::io::Read::read_to_string(&mut pptx_zip.by_name("ppt/slides/slide1.xml").unwrap(), &mut slide1).unwrap();
+        std::io::Read::read_to_string(&mut pptx_zip.by_name("ppt/slides/slide3.xml").unwrap(), &mut slide3).unwrap();
+        std::io::Read::read_to_string(&mut pptx_zip.by_name("ppt/slides/slide4.xml").unwrap(), &mut slide4).unwrap();
+        assert!(slide1.contains("GUIDE"));
+        assert!(slide1.contains("2 steps"));
+        assert!(slide3.contains("STEP 2"));
+        assert!(slide3.contains("INSTRUCTIONS"));
+        assert!(slide3.contains("Drag"));
+        assert!(slide4.contains("Done! All steps completed"));
+        for forbidden in ["HANDLEIDING", "STAP 2", "UITLEG", "Klaar!", "Slepen"] {
+            assert!(!slide1.contains(forbidden) && !slide3.contains(forbidden) && !slide4.contains(forbidden), "English PPTX leaked '{forbidden}'!");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

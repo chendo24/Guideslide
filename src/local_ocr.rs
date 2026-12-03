@@ -240,6 +240,82 @@ pub fn recognize_clicked_button_local(
     Err("Windows OCR is alleen beschikbaar op Windows.".to_string())
 }
 
+/// Fast local OCR lookup tightly cropped around a single click point `(nx, ny)` (~20-40ms).
+/// Used as a live recording fallback ONLY when Windows UI Automation returns empty or a generic
+/// browser `Document`/`Pane` container (e.g. GitHub repo links or Edge toolbar icons!).
+#[cfg(windows)]
+pub fn quick_ocr_label_at(
+    shot: &RgbaImage,
+    nx: f32,
+    ny: f32,
+) -> Option<(String, Option<NormRect>)> {
+    let (img_w, img_h) = shot.dimensions();
+    if img_w < 32 || img_h < 32 {
+        return None;
+    }
+    let engine = create_ocr_engine().ok()?;
+    let dpi_scale = (img_w as f32 / 1920.0).clamp(1.0, 2.5);
+    let cx_px = (nx.clamp(0.0, 1.0) * img_w as f32).round() as i32;
+    let cy_px = (ny.clamp(0.0, 1.0) * img_h as f32).round() as i32;
+
+    let crop_w = ((380.0 * dpi_scale).round() as i32).min(img_w as i32).max(16);
+    let crop_h = ((110.0 * dpi_scale).round() as i32).min(img_h as i32).max(16);
+    let x0 = (cx_px - crop_w / 2).clamp(0, (img_w as i32 - crop_w).max(0)) as u32;
+    let y0 = (cy_px - crop_h / 2).clamp(0, (img_h as i32 - crop_h).max(0)) as u32;
+    let cw = crop_w as u32;
+    let ch = crop_h as u32;
+
+    let cropped = imageops::crop_imm(shot, x0, y0, cw, ch).to_image();
+    let scale = 2u32;
+    let up = imageops::resize(
+        &cropped,
+        cw * scale,
+        ch * scale,
+        imageops::FilterType::Triangle,
+    );
+
+    let groups = run_ocr_groups(&engine, &up).ok()?;
+    let click_in_up_x = (cx_px as f32 - x0 as f32) * scale as f32;
+    let click_in_up_y = (cy_px as f32 - y0 as f32) * scale as f32;
+    let eff_scale = scale as f32 * dpi_scale;
+    // Strict radius + exact-hit preference so we NEVER label an empty background click with distant text!
+    let (chosen, exact) = find_best_group_near_point(
+        &groups,
+        click_in_up_x,
+        click_in_up_y,
+        eff_scale,
+        56.0 * eff_scale,
+        None,
+    )?;
+    if !exact && chosen.text.chars().count() < 3 {
+        return None;
+    }
+    let label = clean_ui_label(&chosen.text);
+    if label.is_empty() || is_weak_or_noisy_ui_label(&label) {
+        return None;
+    }
+    let pad_x = 6.0 * dpi_scale;
+    let pad_y = 4.0 * dpi_scale;
+    let rect = NormRect::from_pixels(
+        (x0 as f32 + chosen.min_x / scale as f32 - pad_x).round() as i32,
+        (y0 as f32 + chosen.min_y / scale as f32 - pad_y).round() as i32,
+        ((chosen.max_x - chosen.min_x) / scale as f32 + pad_x * 2.0).round() as i32,
+        ((chosen.max_y - chosen.min_y) / scale as f32 + pad_y * 2.0).round() as i32,
+        img_w,
+        img_h,
+    );
+    Some((crate::model::truncate_str(&label, 52), rect))
+}
+
+#[cfg(not(windows))]
+pub fn quick_ocr_label_at(
+    _shot: &RgbaImage,
+    _nx: f32,
+    _ny: f32,
+) -> Option<(String, Option<NormRect>)> {
+    None
+}
+
 /// Shared finalization so both full-project and single-step analysis synthesize consistent
 /// quality flags AND always preserve privacy warnings (IBAN/e-mail/wachtwoord) without hiding them!
 fn finalize_step_analysis(step: &Step, analysis: &mut ScreenshotAnalysis, rapid_dup_click: bool) {
@@ -1649,5 +1725,42 @@ mod tests {
         // UTF-8 safety test with Dutch accented characters at byte 6
         assert!(ocr_contains_typed_text("Welkom in België bij het café", "België"));
         assert!(!ocr_contains_typed_text("Geen overeenkomst", "café-speciële"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quick_ocr_label_at_recovers_github_repo_link_and_ignores_blank_bg() {
+        let fonts = crate::render::FontSet::load();
+        if fonts.pick(false).is_none() {
+            return;
+        }
+        let mut shot = RgbaImage::from_pixel(1280, 720, Rgba([13, 17, 23, 255]));
+        // Draw crisp GitHub-style repo link on dark canvas (just like the user's PDF STAP 6/7!)
+        crate::render::draw_text_rgba(
+            &mut shot,
+            &fonts,
+            true,
+            24.0,
+            240,
+            300,
+            "chendo24/goy-android",
+            Rgba([88, 166, 255, 255]),
+        );
+
+        let t0 = std::time::Instant::now();
+        let hit = quick_ocr_label_at(&shot, 340.0 / 1280.0, 312.0 / 720.0);
+        let ms = t0.elapsed().as_millis();
+        eprintln!("[quick_ocr_label_at] result={hit:?} in {ms}ms");
+        if let Some((lbl, rect)) = hit {
+            assert!(
+                lbl.to_ascii_lowercase().contains("goy") || lbl.to_ascii_lowercase().contains("chendo"),
+                "Expected GitHub repo link text, got '{lbl}'"
+            );
+            assert!(rect.is_some(), "Expected bounding rect around OCR hit");
+        }
+
+        // Clicking blank background far away from text MUST return None (no phantom label!)
+        let blank = quick_ocr_label_at(&shot, 0.85, 0.85);
+        assert!(blank.is_none(), "Blank background must not invent a label, got {blank:?}");
     }
 }

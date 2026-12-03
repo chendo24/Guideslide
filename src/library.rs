@@ -168,9 +168,17 @@ pub fn create_new_guide(
     title: &str,
     branding: BrandingConfig,
 ) -> Result<(Project, PathBuf), String> {
+    create_new_guide_localized(title, branding, "nl")
+}
+
+pub fn create_new_guide_localized(
+    title: &str,
+    branding: BrandingConfig,
+    lang: &str,
+) -> Result<(Project, PathBuf), String> {
     let stamp = Local::now().format("%Y%m%d_%H%M%S");
     let slug = slugify(title);
-    let mut proj = Project::new(title, branding);
+    let mut proj = Project::new_localized(title, branding, lang);
     let short_id = &proj.id[..6];
     let dir = library_root_dir().join(format!("{slug}_{stamp}_{short_id}"));
     proj.save_to_dir(&dir)?;

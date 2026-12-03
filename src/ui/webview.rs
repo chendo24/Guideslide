@@ -1152,7 +1152,7 @@ fn handle_ipc(
                 let created_new = if force_new || is_demo {
                     let branding = st.settings.branding.clone();
                     let default_title = Step::default_new_recording_title(&eff_lang);
-                    match library::create_new_guide(default_title, branding) {
+                    match library::create_new_guide_localized(default_title, branding, &eff_lang) {
                         Ok((proj, dir)) => {
                             st.project = proj;
                             st.project_dir = dir;
@@ -1166,6 +1166,9 @@ fn handle_ipc(
                         ),
                     }
                 } else {
+                    if st.project.language.trim().is_empty() && st.project.steps.is_empty() {
+                        st.project.language = eff_lang.clone();
+                    }
                     false
                 };
                 Ok((
@@ -1750,14 +1753,17 @@ fn handle_ipc(
             if recorder.is_some() {
                 return;
             }
-            let title = msg.payload["title"]
+            let custom_title = msg.payload["title"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Nieuwe handleiding");
+                .map(str::to_string);
             let ok = {
                 let Ok(mut st) = shared.lock() else { return };
+                let eff_lang = i18n::resolve_effective_language(&st.settings.language).to_string();
+                let title = custom_title
+                    .unwrap_or_else(|| Step::default_new_guide_title(&eff_lang).to_string());
                 let branding = st.settings.branding.clone();
-                match library::create_new_guide(title, branding) {
+                match library::create_new_guide_localized(&title, branding, &eff_lang) {
                     Ok((proj, dir)) => {
                         st.project = proj;
                         st.project_dir = dir;
@@ -1840,10 +1846,13 @@ fn handle_ipc(
                                     st.clear_caches_and_history();
                                 }
                             } else {
+                                let eff_lang = i18n::resolve_effective_language(&st.settings.language).to_string();
                                 let branding = st.settings.branding.clone();
-                                if let Ok((p, d)) =
-                                    library::create_new_guide("Nieuwe handleiding", branding)
-                                {
+                                if let Ok((p, d)) = library::create_new_guide_localized(
+                                    Step::default_new_guide_title(&eff_lang),
+                                    branding,
+                                    &eff_lang,
+                                ) {
                                     st.project = p;
                                     st.project_dir = d;
                                     st.clear_caches_and_history();
@@ -2769,6 +2778,9 @@ fn handle_ipc(
                 let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
+                if pr.language.trim().is_empty() {
+                    pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
+                }
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
@@ -2832,6 +2844,9 @@ fn handle_ipc(
                 let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
+                if pr.language.trim().is_empty() {
+                    pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
+                }
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
@@ -2890,6 +2905,9 @@ fn handle_ipc(
                 let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
+                if pr.language.trim().is_empty() {
+                    pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
+                }
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
@@ -2959,6 +2977,9 @@ fn handle_ipc(
                 let _ = st.settings.save();
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
+                if pr.language.trim().is_empty() {
+                    pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
+                }
                 (pr, st.project_dir.clone(), q, pace)
             };
             if proj.steps.is_empty() {
@@ -3031,6 +3052,9 @@ fn handle_ipc(
                 let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
+                if pr.language.trim().is_empty() {
+                    pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
+                }
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {
@@ -3089,6 +3113,9 @@ fn handle_ipc(
                 let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
                 let mut pr = st.project.clone();
                 pr.branding = st.settings.branding.clone();
+                if pr.language.trim().is_empty() {
+                    pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
+                }
                 (pr, st.project_dir.clone())
             };
             if proj.steps.is_empty() {

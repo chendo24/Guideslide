@@ -59,11 +59,28 @@ impl UiaInspector {
                 .unwrap_or(UIA_CONTROLTYPE_ID(0));
             let mut is_password = elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
 
-            // Walk up control view ancestors when clicking an unnamed child (e.g. SVG/image inside a Button)
-            // OR when clicking a Windows File Explorer details column cell ("Name", "Naam", "Size", "Date modified")
-            // whose parent ListItem/DataItem holds the ACTUAL file or folder name!
+            let is_explorer = info.app_name.eq_ignore_ascii_case("Windows Verkenner")
+                || info.app_name.eq_ignore_ascii_case("File Explorer")
+                || info.app_name.eq_ignore_ascii_case("Explorer");
             let hit_generic_cell = is_generic_column_cell_name(&best_name);
-            if best_name.is_empty() || !is_interactive_control(best_ctrl_id.0) || hit_generic_cell {
+            let hit_container = matches!(best_ctrl_id.0, 50030 | 50032 | 50033);
+            if hit_container {
+                best_name.clear();
+            }
+
+            // In Windows Explorer Details/Tiles view, clicking ANY column cell ("Name", "Date modified",
+            // "12/3/2026", "4,529 KB", "File folder") or file icon inside a row must resolve to the
+            // enclosing ListItem / DataItem / TreeItem holding the real file or folder name!
+            let check_explorer_row = is_explorer
+                && !matches!(best_ctrl_id.0, 50007 | 50024 | 50029 | 50000 | 50011 | 50019);
+
+            // Walk up control view ancestors when clicking an unnamed child (e.g. SVG/image inside a Button),
+            // a generic column cell, or any inner cell of an Explorer file/folder row!
+            if best_name.is_empty()
+                || !is_interactive_control(best_ctrl_id.0)
+                || hit_generic_cell
+                || check_explorer_row
+            {
                 if hit_generic_cell && !is_password {
                     if let Some(val) = read_value_pattern(&elem) {
                         let v_trim = val.trim();
@@ -96,14 +113,16 @@ impl UiaInspector {
                             is_password = true;
                         }
 
-                        // Stop climbing if we hit Window top-level container
-                        if p_ctrl.0 == 50032 {
+                        // Stop climbing if we hit Window top-level container or Browser Document root
+                        if matches!(p_ctrl.0, 50032 | 50030) {
                             break;
                         }
 
-                        // For Explorer/DataGrid column cells ("Name"/"Date modified"/"Size"),
-                        // prefer the enclosing ListItem / DataItem / TreeItem carrying the real file/folder name!
-                        if hit_generic_cell && matches!(p_ctrl.0, 50007 | 50024 | 50029) {
+                        // Always promote Explorer row cells (Name / Date / Type / Size / Icon) to the
+                        // enclosing ListItem / DataItem / TreeItem carrying the actual file or folder name!
+                        if (hit_generic_cell || check_explorer_row)
+                            && matches!(p_ctrl.0, 50007 | 50024 | 50029)
+                        {
                             if !p_name.is_empty() && !is_generic_column_cell_name(&p_name) {
                                 best_elem = parent.clone();
                                 best_ctrl_id = p_ctrl;
@@ -112,15 +131,32 @@ impl UiaInspector {
                             }
                         }
 
+                        // If we were ONLY probing for an Explorer row ancestor on an actual Edit/ComboBox
+                        // (e.g. Explorer Search box or Address bar), stop once we exit out of item level.
+                        if check_explorer_row
+                            && !hit_generic_cell
+                            && !best_name.is_empty()
+                            && is_interactive_control(best_ctrl_id.0)
+                        {
+                            cur = parent;
+                            continue;
+                        }
+
                         let p_interactive = is_interactive_control(p_ctrl.0);
-                        if !hit_generic_cell && p_interactive && (!p_name.is_empty() || best_name.is_empty()) {
+                        if !hit_generic_cell
+                            && p_interactive
+                            && (!p_name.is_empty() || best_name.is_empty())
+                        {
                             best_elem = parent.clone();
                             best_ctrl_id = p_ctrl;
                             if !p_name.is_empty() {
                                 best_name = p_name;
                                 break;
                             }
-                        } else if best_name.is_empty() && !p_name.is_empty() && p_ctrl.0 != 50033 {
+                        } else if best_name.is_empty()
+                            && !p_name.is_empty()
+                            && !matches!(p_ctrl.0, 50033 | 50030 | 50032)
+                        {
                             best_elem = parent.clone();
                             best_ctrl_id = p_ctrl;
                             best_name = p_name;
@@ -129,6 +165,11 @@ impl UiaInspector {
                         cur = parent;
                     }
                 }
+            }
+
+            // Never emit raw page/window containers as button names (let fast local OCR label links/icons!)
+            if matches!(best_ctrl_id.0, 50030 | 50032 | 50033) {
+                best_name.clear();
             }
 
             info.name = sanitize_uia_name(&best_name);
@@ -432,7 +473,7 @@ fn is_generic_column_cell_name(name: &str) -> bool {
     )
 }
 
-fn sanitize_uia_name(raw: &str) -> String {
+pub(crate) fn sanitize_uia_name(raw: &str) -> String {
     let mut cleaned = raw
         .replace('\r', " ")
         .replace('\n', " ")
@@ -440,7 +481,7 @@ fn sanitize_uia_name(raw: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
 
-    // Strip Chromium/Edge/Brave noisy browser tab suffixes
+    // Strip Chromium/Edge/Brave & Windows 11 Taskbar/Explorer noisy suffixes
     for noisy in [
         " - Geheugengebruik",
         " - Memory usage",
@@ -448,12 +489,35 @@ fn sanitize_uia_name(raw: &str) -> String {
         " - Audio playing",
         " - Gedempt",
         " - Muted",
+        " - 1 running window",
+        " - 2 running windows",
+        " - 3 running windows",
+        " - 1 actief venster",
+        " - 2 actieve vensters",
+        " (pinned)",
+        " (Pinned)",
+        " (vastgemaakt)",
+        " (Vastgemaakt)",
+        " (angeheftet)",
+        " (épinglé)",
+        " (anclado)",
     ] {
         if let Some(idx) = cleaned.find(noisy) {
             cleaned.truncate(idx);
         }
     }
-    let cleaned = cleaned.trim().to_string();
+    let mut trimmed = cleaned.trim().to_string();
+    // Strip trailing Windows 11 taskbar " pinned" / " vastgemaakt" suffix (e.g. "Microsoft Edge pinned" -> "Microsoft Edge")
+    for trail in [" pinned", " Pinned", " vastgemaakt", " Vastgemaakt"] {
+        if let Some(base) = trimmed.strip_suffix(trail) {
+            let b = base.trim();
+            if !b.is_empty() {
+                trimmed = b.to_string();
+                break;
+            }
+        }
+    }
+    let cleaned = trimmed;
 
     // Cap overly verbose web ARIA labels cleanly
     let chars: Vec<char> = cleaned.chars().collect();
@@ -589,5 +653,20 @@ mod tests {
         assert!(!is_reasonable_element_rect(50030, 1280, 740, mon));
         // Expanded omnibox + autocomplete dropdown (Edit 50004): 780x420 -> REJECTED (triggers top-strip clamp)
         assert!(!is_reasonable_input_rect(50004, 780, 420, mon));
+    }
+
+    #[test]
+    fn sanitize_uia_name_strips_pinned_taskbar_and_browser_noise() {
+        assert_eq!(sanitize_uia_name("Microsoft Edge pinned"), "Microsoft Edge");
+        assert_eq!(sanitize_uia_name("Documents (pinned)"), "Documents");
+        assert_eq!(sanitize_uia_name("Documenten (vastgemaakt)"), "Documenten");
+        assert_eq!(
+            sanitize_uia_name("Microsoft Edge - 2 running windows"),
+            "Microsoft Edge"
+        );
+        assert_eq!(
+            sanitize_uia_name("GitHub - Memory usage"),
+            "GitHub"
+        );
     }
 }

@@ -130,6 +130,7 @@ fn export_pptx_to_file(
         pres_rels.push('\n');
     }
 
+    let office_locale = project.export_strings().office_locale;
     let presentation_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -144,7 +145,7 @@ fn export_pptx_to_file(
   <p:sldSz cx="{SLIDE_W_EMU}" cy="{SLIDE_H_EMU}"/>
   <p:notesSz cx="{SLIDE_H_EMU}" cy="{SLIDE_W_EMU}"/>
   <p:defaultTextStyle>
-    <a:defPPr><a:defRPr lang="nl-NL"/></a:defPPr>
+    <a:defPPr><a:defRPr lang="{office_locale}"/></a:defPPr>
     <a:lvl1pPr marL="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1">
       <a:defRPr sz="1800" kern="1200">
         <a:solidFill><a:schemeClr val="tx1"/></a:solidFill>
@@ -416,13 +417,18 @@ fn build_cover_slide_xml(
     accent: &str,
     logo_dim: Option<(u32, u32)>,
 ) -> String {
+    let es = project.export_strings();
     let date_str = project.updated_at.format("%d-%m-%Y").to_string();
     let company = if project.branding.company_name.trim().is_empty() {
         "GuideSlide"
     } else {
         project.branding.company_name.trim()
     };
-    let step_word = if project.steps.len() == 1 { "stap" } else { "stappen" };
+    let step_word = if project.steps.len() == 1 {
+        es.step_lower
+    } else {
+        es.steps_lower
+    };
     let meta = format!("{company}  •  {} {step_word}  •  {date_str}", project.steps.len());
 
     let mut shapes = String::new();
@@ -437,7 +443,7 @@ fn build_cover_slide_xml(
         440_000,
         accent,
         "FFFFFF",
-        "HANDLEIDING",
+        es.guide_upper,
         1300,
         true,
         "ctr",
@@ -563,16 +569,18 @@ fn build_step_slide_xml(
     next_id += 1;
 
     // Step pill
+    let es = project.export_strings();
+    let lang = project.effective_language();
     shapes.push_str(&round_rect_text(
         next_id,
         "StepPill",
         380_000,
         215_000,
-        1_300_000,
+        1_380_000,
         460_000,
         accent,
         "FFFFFF",
-        &format!("STAP {step_num}"),
+        &format!("{} {step_num}", es.step_upper),
         1350,
         true,
         "ctr",
@@ -831,11 +839,11 @@ fn build_step_slide_xml(
         "ActionBadge",
         card_x + 220_000,
         card_y + 240_000,
-        1_250_000,
+        1_350_000,
         350_000,
         &kind_hex,
         "FFFFFF",
-        step.kind.label_nl(),
+        step.kind.label_localized(lang),
         1100,
         true,
         "ctr",
@@ -849,7 +857,7 @@ fn build_step_slide_xml(
         card_y + 740_000,
         card_w - 440_000,
         300_000,
-        "UITLEG",
+        es.desc_heading_upper,
         1050,
         true,
         "64748B",
@@ -951,6 +959,7 @@ fn build_step_slide_xml(
 }
 
 fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
+    let es = project.export_strings();
     let mut shapes = String::new();
     shapes.push_str(&rect_shape(2, "BG", 0, 0, SLIDE_W_EMU, SLIDE_H_EMU, "090B12", None, 0));
     shapes.push_str(&rect_shape(3, "AccentTop", 0, 0, SLIDE_W_EMU, 130_000, accent, None, 0));
@@ -961,7 +970,7 @@ fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
         2_250_000,
         9_800_000,
         1_000_000,
-        "Klaar! Alle stappen voltooid",
+        es.outro_title,
         3600,
         true,
         "FFFFFF",
@@ -974,15 +983,7 @@ fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
         3_420_000,
         9_000_000,
         800_000,
-        &format!(
-            "Je hebt {} van '{}' doorlopen.",
-            if project.steps.len() == 1 {
-                "de stap".to_string()
-            } else {
-                format!("alle {} stappen", project.steps.len())
-            },
-            project.title
-        ),
+        &es.outro_subtitle(project.steps.len(), &project.title, false),
         1800,
         false,
         "CBD5E1",
