@@ -46,7 +46,7 @@ jobs:
             $code = $LASTEXITCODE
             $out | ForEach-Object { Write-Host $_ }
             if ($code -ne 0) {
-              $out | Select-String -Pattern "FAILED|panicked at|assertion|left:|right:|error\[|error:" |
+              $out | Select-String -Pattern "FAILED|panicked at|assertion .* failed|left:|right:|error\[E" |
                 Select-Object -First 12 |
                 ForEach-Object { Write-Host "::error::$($_.Line)" }
               exit $code
