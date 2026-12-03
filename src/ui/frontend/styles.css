@@ -2623,3 +2623,237 @@ dialog::backdrop {
 :root[dir="rtl"] .toast.success { border-right-color: var(--emerald); }
 :root[dir="rtl"] .toast.error { border-right-color: var(--rec-red); }
 :root[dir="rtl"] .toast.info { border-right-color: var(--ink-primary); }
+
+/* ============================================================================
+   NATIVE ACCESSIBLE SPINNER (<progress class="gs-spinner">) & LOADING STATES
+   ============================================================================ */
+@property --arc-start {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+@property --arc-end {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+@property --progress-dash-animation {
+  syntax: "*";
+  inherits: false;
+  initial-value: , gsProgressDash 2.6s ease-in-out infinite;
+}
+
+progress.gs-spinner:indeterminate::-webkit-progress-bar { display: none; background: none; }
+progress.gs-spinner:indeterminate::-webkit-progress-value { display: none; background: none; }
+progress.gs-spinner:indeterminate::-moz-progress-bar { display: none; background: none; }
+progress.gs-spinner:indeterminate::slider-fill { display: none; background: none; }
+
+progress.gs-spinner:indeterminate {
+  --_from: calc(90deg + var(--arc-start, 0deg));
+  --_to: calc(90deg + var(--arc-end, 158deg));
+  --size: 28px;
+  --thickness: 2.5px;
+  --spinner-color: var(--accent-ui, #2b59f0);
+  --track-color: rgba(128, 128, 128, 0.20);
+  --spinner-duration: 1.15s;
+  --_used-spinner-duration: var(--spinner-duration);
+
+  display: inline-block;
+  position: relative;
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  appearance: none;
+  flex-shrink: 0;
+  background: conic-gradient(
+      from var(--_from),
+      var(--spinner-color) calc(var(--_to) - var(--_from)),
+      transparent 0
+    )
+    var(--track-color);
+  animation:
+    gsProgressSpin var(--_used-spinner-duration) linear infinite
+    var(--progress-dash-animation, );
+}
+
+@supports (background-clip: border-area) {
+  progress.gs-spinner:indeterminate {
+    background-clip: border-area;
+    border: var(--thickness) solid transparent;
+    background-origin: border-box;
+  }
+}
+
+@supports not (background-clip: border-area) {
+  progress.gs-spinner:indeterminate {
+    --clip-boundary: calc(100% - var(--thickness));
+    mask-image: radial-gradient(
+      farthest-side,
+      transparent var(--clip-boundary),
+      black var(--clip-boundary)
+    );
+    border: 0;
+  }
+}
+
+progress.gs-spinner.sm:indeterminate {
+  --size: 18px;
+  --thickness: 2px;
+}
+
+progress.gs-spinner.xs:indeterminate {
+  --size: 13px;
+  --thickness: 1.8px;
+}
+
+progress.gs-spinner.on-dark:indeterminate {
+  --spinner-color: var(--ink-inverse, #ffffff);
+  --track-color: rgba(255, 255, 255, 0.28);
+}
+
+@media (forced-colors: active) {
+  progress.gs-spinner:indeterminate {
+    forced-color-adjust: none;
+    --spinner-color: CanvasText;
+    --track-color: Canvas;
+  }
+}
+
+@keyframes gsProgressSpin {
+  to { rotate: 1turn; }
+}
+
+@keyframes gsProgressDash {
+  from { --arc-start: 0deg; --arc-end: 115deg; }
+  50% { --arc-start: 110deg; --arc-end: 350deg; }
+  to { --arc-start: 360deg; --arc-end: 475deg; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.gs-spinner:indeterminate {
+    --_used-spinner-duration: 6s;
+    --progress-dash-animation: ;
+    --arc-end: 158deg;
+  }
+}
+
+/* Studio Boot Loading Overlay */
+.app-boot-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: grid;
+  place-items: center;
+  background: var(--bg-desk);
+  opacity: 1;
+  transition: opacity 180ms ease;
+}
+.app-boot-overlay.is-fading {
+  opacity: 0;
+  pointer-events: none;
+}
+.app-boot-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 24px 32px;
+  border-radius: 16px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 12px 32px -12px rgba(25, 23, 21, 0.14);
+}
+.app-boot-text {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+/* Stop Button Busy State */
+.pill-btn.stop:disabled {
+  opacity: 0.86;
+  cursor: wait;
+}
+
+/* Shimmer Skeleton & Stage Image Loading Overlay */
+@keyframes gsShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.shot-crop-mask.is-loading {
+  height: min(41dvh, 340px);
+  width: auto;
+  max-width: 100%;
+  min-width: min(100%, 360px);
+  background: linear-gradient(
+    110deg,
+    var(--bg-inset) 20%,
+    var(--bg-hover) 50%,
+    var(--bg-inset) 80%
+  );
+  background-size: 220% 100%;
+  animation: gsShimmer 1.35s ease-in-out infinite;
+}
+.shot-crop-mask.is-loading > :not(#stageLoadingOverlay) {
+  visibility: hidden;
+  opacity: 0;
+}
+#stageImage {
+  transition: opacity 140ms ease;
+}
+
+.stage-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+.stage-loading-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 15px;
+  border-radius: 99px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 8px 22px -6px rgba(25, 23, 21, 0.18);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.outline-thumb.is-loading,
+.guide-cover.is-loading,
+.doc-step-shot.is-loading {
+  background: linear-gradient(
+    110deg,
+    var(--bg-inset) 20%,
+    var(--bg-hover) 50%,
+    var(--bg-inset) 80%
+  );
+  background-size: 220% 100%;
+  animation: gsShimmer 1.35s ease-in-out infinite;
+}
+.outline-thumb img,
+.guide-cover img,
+.doc-step-shot img {
+  transition: opacity 160ms ease;
+}
+.outline-thumb.is-loading img,
+.guide-cover.is-loading img,
+.doc-step-shot.is-loading img {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shot-crop-mask.is-loading,
+  .outline-thumb.is-loading,
+  .guide-cover.is-loading,
+  .doc-step-shot.is-loading {
+    animation: none;
+  }
+}

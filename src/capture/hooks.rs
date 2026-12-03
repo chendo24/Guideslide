@@ -1,6 +1,6 @@
 use crate::capture::screen::{
-    capture_foreground_monitor, capture_foreground_raw_bgra, capture_monitor_at,
-    capture_monitor_at_raw_bgra, foreground_monitor_rect, foreground_window_pid,
+    capture_foreground_monitor, capture_foreground_two_stage, capture_monitor_at,
+    capture_monitor_at_two_stage, foreground_monitor_rect, foreground_window_pid,
     get_monitor_rect_at, localize_app_name, localize_caption_button, pre_click_window_snapshot,
     root_hwnd_at, window_pid_at, CapturedScreen, MonitorRect, PreClickWindowSnap, RawBgraFrame,
 };
@@ -60,6 +60,111 @@ pub struct RecorderConfig {
     pub language: String,
 }
 
+/// Two-stage asynchronous pre-commit screenshot handle:
+/// - Stage 1 (`wait_frozen`): unblocks `WH_MOUSE_LL` / `WH_KEYBOARD_LL` the millisecond the GPU
+///   `CopyResource` or GDI `BitBlt(CAPTUREBLT)` has frozen the screen (~1-4ms on DXGI!).
+/// - Stage 2 (`take_frame`): awaited by `run_capture_worker` completely OFF the hook thread so
+///   4K (33MB) CPU readback NEVER breaches hook deadlines AND NEVER throws away a pre-click menu frame!
+#[derive(Clone, Debug)]
+struct PendingFrame {
+    inner: Arc<(Mutex<PendingFrameState>, Condvar)>,
+}
+
+#[derive(Debug)]
+struct PendingFrameState {
+    frozen: bool,
+    frame: Option<Option<RawBgraFrame>>,
+}
+
+impl PendingFrame {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(PendingFrameState {
+                    frozen: false,
+                    frame: None,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    fn ready(frame: RawBgraFrame) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(PendingFrameState {
+                    frozen: true,
+                    frame: Some(Some(frame)),
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn mark_frozen(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            if !st.frozen {
+                st.frozen = true;
+                cvar.notify_all();
+            }
+        }
+    }
+
+    fn finish(&self, frame: Option<RawBgraFrame>) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            st.frozen = true;
+            st.frame = Some(frame);
+            cvar.notify_all();
+        }
+    }
+
+    fn wait_frozen(&self, deadline: Instant) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return false;
+        };
+        while !st.frozen {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let Ok((next, wait_res)) = cvar.wait_timeout(st, rem) else {
+                return false;
+            };
+            st = next;
+            if wait_res.timed_out() {
+                return st.frozen;
+            }
+        }
+        true
+    }
+
+    fn take_frame(&self, timeout: Duration) -> Option<RawBgraFrame> {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return None;
+        };
+        let deadline = Instant::now() + timeout;
+        while st.frame.is_none() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let Ok((next, wait_res)) = cvar.wait_timeout(st, rem) else {
+                return None;
+            };
+            st = next;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        st.frame.take().flatten()
+    }
+}
+
 #[derive(Debug)]
 enum RawHookEvent {
     MouseDown {
@@ -67,7 +172,7 @@ enum RawHookEvent {
         y: i32,
         right_click: bool,
         time: Instant,
-        pre_shot: Option<RawBgraFrame>,
+        pre_shot: Option<PendingFrame>,
         pre_win: Option<PreClickWindowSnap>,
         pre_ui: Option<UiElementInfo>,
     },
@@ -75,7 +180,7 @@ enum RawHookEvent {
         x: i32,
         y: i32,
         time: Instant,
-        pre_drop_shot: Option<RawBgraFrame>,
+        pre_drop_shot: Option<PendingFrame>,
         pre_drop_win: Option<PreClickWindowSnap>,
         pre_drop_ui: Option<UiElementInfo>,
     },
@@ -90,12 +195,12 @@ enum RawHookEvent {
     KeyDelete,
     KeySelectAll,
     KeyCommit {
-        pre_shot: Option<RawBgraFrame>,
+        pre_shot: Option<PendingFrame>,
     }, // Enter / Tab
     Pause,
     Shortcut {
         keys: String,
-        pre_typing_shot: Option<RawBgraFrame>,
+        pre_typing_shot: Option<PendingFrame>,
     },
     ManualScreenshot,
     Stop,
@@ -108,22 +213,24 @@ enum GateTarget {
 }
 
 struct GateRequest {
-    seq: u64,
     target: GateTarget,
     settle_delay_ms: u64,
+    pending: PendingFrame,
 }
 
 struct GateState {
-    seq: u64,
     request: Option<GateRequest>,
-    response: Option<(u64, Option<RawBgraFrame>)>,
     shutdown: bool,
 }
 
-/// Dedicated ultra-fast raw BGRA capture gate (~6-15ms) allowing `WH_KEYBOARD_LL` & `WH_MOUSE_LL`
-/// to snapshot the exact pre-Enter / pre-Click / pre-Drop framebuffer BEFORE calling `CallNextHookEx`,
-/// bounded by a hard timeout (<75ms, well below Windows' 300ms `LowLevelHooksTimeout`) so hooks
-/// NEVER stall or get dropped by Windows!
+/// Dedicated 2-stage Freeze-then-Readback capture gate + live idle DXGI GPU pump.
+///
+/// While recording is active, keeps `latest_gpu` warm via ~0.2ms GPU-only `CopyResource` ticks
+/// (zero CPU readback while idle!). When `WH_MOUSE_LL` or `WH_KEYBOARD_LL` submits a capture:
+/// 1. Stage 1 freezes the exact pre-click DWM pixels (including Windows 11 right-click menus!)
+///    in ~1–4ms and IMMEDIATELY signals `pending.mark_frozen()` to unblock `CallNextHookEx`!
+/// 2. Stage 2 performs the 33MB 4K CPU readback off the hook thread into `pending`, which
+///    `run_capture_worker` consumes without EVER losing an in-flight pre-click frame!
 struct PreCommitCaptureGate {
     inner: Arc<(Mutex<GateState>, Condvar)>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
@@ -131,15 +238,10 @@ struct PreCommitCaptureGate {
 
 impl PreCommitCaptureGate {
     fn start() -> Arc<Self> {
-        Self::start_with_setup(
-            || {
-                // Prime DXGI Desktop Duplication on the foreground monitor BEFORE Click #1
-                // so Windows 11 Acrylic right-click menus capture in ~5-12ms from the very first click!
-                crate::capture::dxgi::warmup_monitor(foreground_monitor_rect());
-            },
-            |target| match target {
-                GateTarget::Foreground => capture_foreground_raw_bgra().ok(),
-                GateTarget::Point(x, y) => capture_monitor_at_raw_bgra(x, y).ok(),
+        Self::start_two_stage(
+            |target, on_frozen| match target {
+                GateTarget::Foreground => capture_foreground_two_stage(on_frozen).ok(),
+                GateTarget::Point(x, y) => capture_monitor_at_two_stage(x, y, on_frozen).ok(),
             },
             true,
         )
@@ -150,19 +252,23 @@ impl PreCommitCaptureGate {
     where
         F: Fn(GateTarget) -> Option<RawBgraFrame> + Send + 'static,
     {
-        Self::start_with_setup(|| {}, capture_fn, false)
+        Self::start_two_stage(
+            move |target, on_frozen| {
+                let res = capture_fn(target);
+                on_frozen();
+                res
+            },
+            false,
+        )
     }
 
-    fn start_with_setup<S, F>(setup_fn: S, capture_fn: F, owns_dxgi: bool) -> Arc<Self>
+    fn start_two_stage<F>(capture_fn: F, enable_live_pump: bool) -> Arc<Self>
     where
-        S: FnOnce() + Send + 'static,
-        F: Fn(GateTarget) -> Option<RawBgraFrame> + Send + 'static,
+        F: Fn(GateTarget, Box<dyn FnOnce() + Send>) -> Option<RawBgraFrame> + Send + 'static,
     {
         let inner = Arc::new((
             Mutex::new(GateState {
-                seq: 0,
                 request: None,
-                response: None,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -171,16 +277,50 @@ impl PreCommitCaptureGate {
         let handle = thread::Builder::new()
             .name("guideslide-precommit-cap".to_string())
             .spawn(move || {
-                setup_fn();
+                let mut dxgi_backoff_until: Option<Instant> = None;
+                let mut last_target_mon = foreground_monitor_rect();
+                if enable_live_pump {
+                    if !crate::capture::dxgi::pump_monitor_gpu(last_target_mon, 20) {
+                        dxgi_backoff_until = Some(Instant::now() + Duration::from_secs(3));
+                    }
+                }
                 let (lock, cvar) = &*worker_inner;
                 loop {
                     let req = {
                         let Ok(mut st) = lock.lock() else { break };
                         while st.request.is_none() && !st.shutdown {
-                            st = match cvar.wait(st) {
-                                Ok(g) => g,
-                                Err(_) => return,
-                            };
+                            if enable_live_pump
+                                && dxgi_backoff_until.map_or(true, |t| Instant::now() >= t)
+                            {
+                                // Brief 12ms condvar wait wakes INSTANTLY on clicks; otherwise pumps 1 GPU frame!
+                                let Ok((next, wait_res)) =
+                                    cvar.wait_timeout(st, Duration::from_millis(12))
+                                else {
+                                    return;
+                                };
+                                st = next;
+                                if st.request.is_some() || st.shutdown {
+                                    break;
+                                }
+                                if wait_res.timed_out() {
+                                    drop(st);
+                                    if !crate::capture::dxgi::pump_monitor_gpu(last_target_mon, 8) {
+                                        dxgi_backoff_until =
+                                            Some(Instant::now() + Duration::from_secs(3));
+                                    } else {
+                                        dxgi_backoff_until = None;
+                                    }
+                                    st = match lock.lock() {
+                                        Ok(g) => g,
+                                        Err(_) => return,
+                                    };
+                                }
+                            } else {
+                                st = match cvar.wait(st) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            }
                         }
                         if st.shutdown {
                             break;
@@ -188,17 +328,27 @@ impl PreCommitCaptureGate {
                         st.request.take()
                     };
                     let Some(req) = req else { continue };
+                    if enable_live_pump {
+                        last_target_mon = match req.target {
+                            GateTarget::Foreground => foreground_monitor_rect(),
+                            GateTarget::Point(x, y) => get_monitor_rect_at(x, y),
+                        };
+                    }
                     if req.settle_delay_ms > 0 {
                         thread::sleep(Duration::from_millis(req.settle_delay_ms.min(25)));
                     }
-                    let frame = capture_fn(req.target);
-                    if let Ok(mut st) = lock.lock() {
-                        st.response = Some((req.seq, frame));
-                        cvar.notify_all();
-                    }
+                    let pending_freeze = req.pending.clone();
+                    let frame = capture_fn(
+                        req.target,
+                        Box::new(move || {
+                            pending_freeze.mark_frozen();
+                        }),
+                    );
+                    req.pending.finish(frame);
                 }
-                if owns_dxgi {
+                if enable_live_pump {
                     crate::capture::dxgi::shutdown_pool();
+                    crate::capture::screen::shutdown_gdi_cache();
                 }
             })
             .ok();
@@ -208,7 +358,7 @@ impl PreCommitCaptureGate {
         })
     }
 
-    fn submit(&self, target: GateTarget, settle_delay_ms: u64) -> Option<u64> {
+    fn submit(&self, target: GateTarget, settle_delay_ms: u64) -> Option<PendingFrame> {
         let (lock, cvar) = &*self.inner;
         let Ok(mut st) = lock.lock() else {
             return None;
@@ -216,59 +366,47 @@ impl PreCommitCaptureGate {
         if st.shutdown {
             return None;
         }
-        st.seq = st.seq.wrapping_add(1).max(1);
-        let my_seq = st.seq;
-        st.request = Some(GateRequest {
-            seq: my_seq,
+        let pending = PendingFrame::new();
+        if let Some(prev) = st.request.replace(GateRequest {
             target,
             settle_delay_ms,
-        });
-        cvar.notify_all();
-        Some(my_seq)
-    }
-
-    fn wait_until(&self, my_seq: u64, deadline: Instant) -> Option<RawBgraFrame> {
-        let (lock, cvar) = &*self.inner;
-        let Ok(mut st) = lock.lock() else {
-            return None;
-        };
-        while !st.shutdown {
-            if st.response.as_ref().is_some_and(|(s, _)| *s == my_seq) {
-                return st.response.take().and_then(|(_, f)| f);
-            }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return None;
-            }
-            let Ok((next, wait_res)) = cvar.wait_timeout(st, rem) else {
-                return None;
-            };
-            st = next;
-            if wait_res.timed_out() {
-                if st.response.as_ref().is_some_and(|(s, _)| *s == my_seq) {
-                    return st.response.take().and_then(|(_, f)| f);
-                }
-                return None;
-            }
+            pending: pending.clone(),
+        }) {
+            // Superseded unstarted request: unblock cleanly with None so no waiter stalls
+            prev.pending.finish(None);
         }
-        None
+        cvar.notify_all();
+        Some(pending)
     }
 
+    fn capture_freeze(&self, target: GateTarget, settle_delay_ms: u64, timeout: Duration) -> Option<PendingFrame> {
+        let pending = self.submit(target, settle_delay_ms)?;
+        let _ = pending.wait_frozen(Instant::now() + timeout);
+        Some(pending)
+    }
+
+    #[cfg(test)]
     fn capture_blocking(
         &self,
         target: GateTarget,
         settle_delay_ms: u64,
         timeout: Duration,
     ) -> Option<RawBgraFrame> {
-        let my_seq = self.submit(target, settle_delay_ms)?;
-        self.wait_until(my_seq, Instant::now() + timeout)
+        let pending = self.submit(target, settle_delay_ms)?;
+        let deadline = Instant::now() + timeout;
+        if !pending.wait_frozen(deadline) {
+            return None;
+        }
+        pending.take_frame(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))
     }
 
     fn shutdown(&self) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
             st.shutdown = true;
-            st.request = None;
+            if let Some(prev) = st.request.take() {
+                prev.pending.finish(None);
+            }
             cvar.notify_all();
         }
         if let Ok(mut j) = self.join.lock() {
@@ -525,17 +663,18 @@ fn capture_pre_commit(
     target: GateTarget,
     settle_delay_ms: u64,
     timeout: Duration,
-) -> Option<RawBgraFrame> {
+) -> Option<PendingFrame> {
     let gate = GLOBAL_CAPTURE_GATE
         .get()
         .and_then(|m| m.try_lock().ok())
         .and_then(|g| g.clone())?;
-    gate.capture_blocking(target, settle_delay_ms, timeout)
+    gate.capture_freeze(target, settle_delay_ms, timeout)
 }
 
-/// Runs raw BGRA framebuffer capture AND COM-STA pre-click UIA + Win32 window snapshot
+/// Runs 2-stage Freeze-then-Readback capture AND COM-STA pre-click UIA + Win32 window snapshot
 /// **simultaneously in parallel** BEFORE `CallNextHookEx` delivers a click or drop!
-/// Bounded by a single shared deadline (65ms) so Windows' 300ms `LowLevelHooksTimeout` is NEVER breached.
+/// The hook ONLY waits for Stage 1 GPU/BitBlt freeze (~1-4ms on DXGI), returning a `PendingFrame`
+/// that NEVER discards an in-flight pre-click capture even on 4K fallback!
 #[cfg(windows)]
 fn capture_pre_commit_parallel(
     x: i32,
@@ -543,7 +682,7 @@ fn capture_pre_commit_parallel(
     settle_delay_ms: u64,
     timeout: Duration,
 ) -> (
-    Option<RawBgraFrame>,
+    Option<PendingFrame>,
     Option<PreClickWindowSnap>,
     Option<UiElementInfo>,
 ) {
@@ -557,20 +696,19 @@ fn capture_pre_commit_parallel(
         .and_then(|g| g.clone());
 
     let deadline = Instant::now() + timeout;
-    let cap_seq = cap_gate
+    let pending = cap_gate
         .as_ref()
         .and_then(|g| g.submit(GateTarget::Point(x, y), settle_delay_ms));
     let uia_seq = uia_gate.as_ref().and_then(|g| g.submit(x, y));
 
-    let frame = match (cap_gate.as_ref(), cap_seq) {
-        (Some(g), Some(s)) => g.wait_until(s, deadline),
-        _ => None,
-    };
+    if let Some(ref p) = pending {
+        let _ = p.wait_frozen(deadline);
+    }
     let (win_snap, ui_info) = match (uia_gate.as_ref(), uia_seq) {
         (Some(g), Some(s)) => g.wait_until(s, deadline),
         _ => (None, None),
     };
-    (frame, win_snap, ui_info)
+    (pending, win_snap, ui_info)
 }
 
 /// Pure, unit-testable click-target resolver fusing pre-click UIA, pre-click Win32 window snap
@@ -907,7 +1045,11 @@ fn save_fast_png(img: &image::RgbaImage, path: &std::path::Path) -> Result<(), S
         img.height(),
         image::ExtendedColorType::Rgba8,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // Immediately write the tiny ~8KB JPEG sidebar thumbnail while `img` is already in RAM (~8ms on 4K!),
+    // so Stop Recording & App Startup NEVER have to decode 4K PNGs to render thumbnails!
+    let _ = crate::library::encode_and_cache_thumbnail_from_rgba(img, path, 320, 200, "", 82);
+    Ok(())
 }
 
 struct LastClickState {
@@ -2094,7 +2236,9 @@ fn run_capture_worker(
                 if typing.has_pending() {
                     // Use the EXACT pre-Enter screenshot frozen BEFORE Enter reached the target app!
                     // NEVER call `typing.capture_now()` or live `uia.inspect_focused()` after Enter!
-                    if let Some(raw) = pre_shot {
+                    if let Some(raw) =
+                        pre_shot.and_then(|p| p.take_frame(Duration::from_millis(650)))
+                    {
                         if let Ok(cap) = raw.into_captured_screen() {
                             let n = typing.buf.chars().count();
                             typing.latest_shot = Some((cap, Instant::now(), n));
@@ -2125,7 +2269,9 @@ fn run_capture_worker(
                     continue;
                 }
                 if typing.has_pending() {
-                    if let Some(raw) = pre_typing_shot {
+                    if let Some(raw) =
+                        pre_typing_shot.and_then(|p| p.take_frame(Duration::from_millis(650)))
+                    {
                         if let Ok(cap) = raw.into_captured_screen() {
                             let n = typing.buf.chars().count();
                             typing.latest_shot = Some((cap, Instant::now(), n));
@@ -2469,7 +2615,9 @@ fn run_capture_worker(
                     continue;
                 };
                 let dt = time.saturating_duration_since(prev_ref.time);
-                let dst_mon = pre_drop_shot
+                let pre_drop_raw =
+                    pre_drop_shot.and_then(|p| p.take_frame(Duration::from_millis(650)));
+                let dst_mon = pre_drop_raw
                     .as_ref()
                     .map(|f| f.monitor)
                     .unwrap_or_else(|| crate::capture::screen::get_monitor_rect_at(x, y));
@@ -2552,7 +2700,7 @@ fn run_capture_worker(
                 // (so the dragged file is STILL at start_pos AND Explorer's drop target is highlighted!).
                 // If pre_drop_shot timed out on a same-window drag, keep `prev`'s original pre-drop shot
                 // so the dragged file NEVER disappears from the screenshot!
-                let new_shot = if let Some(raw) = pre_drop_shot {
+                let new_shot = if let Some(raw) = pre_drop_raw {
                     if let Ok(dst_cap) = raw.into_captured_screen() {
                         let rel_path = format!("screenshots/step_{}_drag.png", &prev.step_id[..8]);
                         let full_path = config.project_dir.join(&rel_path);
@@ -2622,8 +2770,11 @@ fn run_capture_worker(
                     let _ = event_tx.send(RecorderEvent::ElevatedWindowChanged(None));
                 }
 
-                // Convert pre-click frozen framebuffer ONCE (captured BEFORE click mutated the UI!)
-                let pre_cap_opt = pre_shot.and_then(|raw| raw.into_captured_screen().ok());
+                // Await the already-frozen pre-click frame (Stage 2 CPU readback finishes off the hook
+                // thread so 4K captures NEVER time out and lose an open right-click context menu!)
+                let pre_cap_opt = pre_shot
+                    .and_then(|p| p.take_frame(Duration::from_millis(650)))
+                    .and_then(|raw| raw.into_captured_screen().ok());
 
                 // Flush any pending typed text BEFORE recording the new click — using the frozen
                 // pre-click screenshot so fast typists clicking a submit button NEVER get an empty box!
@@ -3162,11 +3313,11 @@ unsafe extern "system" fn low_level_mouse_proc(
                 } else {
                     0
                 };
-                // Snapshot exact pre-click framebuffer (DXGI Desktop Duplication + CAPTUREBLT fallback)
-                // AND pre-click UIA/window identity IN PARALLEL (<95ms cap, typically ~8-22ms; well below
-                // Windows' 300ms LowLevelHooksTimeout) BEFORE CallNextHookEx delivers the click & closes menus!
+                // Stage 1: Freeze exact pre-click DWM framebuffer (DXGI ~1-4ms / reusable GDI CAPTUREBLT)
+                // AND pre-click UIA/window identity IN PARALLEL BEFORE CallNextHookEx closes context menus!
+                // Stage 2 (33MB 4K CPU readback) finishes completely off the hook thread into `PendingFrame`.
                 let (pre_shot, pre_win, pre_ui) =
-                    capture_pre_commit_parallel(x, y, settle_ms, Duration::from_millis(95));
+                    capture_pre_commit_parallel(x, y, settle_ms, Duration::from_millis(160));
                 send_hook_event(RawHookEvent::MouseDown {
                     x,
                     y,
@@ -3197,7 +3348,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                 {
                     // Freeze framebuffer AND inspect drop target IN PARALLEL BEFORE WM_LBUTTONUP completes!
                     let (shot, win, ui) =
-                        capture_pre_commit_parallel(x, y, 0, Duration::from_millis(95));
+                        capture_pre_commit_parallel(x, y, 0, Duration::from_millis(160));
                     pre_drop_shot = shot;
                     pre_drop_win = win;
                     pre_drop_ui = ui;
@@ -3318,7 +3469,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     capture_pre_commit(
                         GateTarget::Foreground,
                         settle_ms,
-                        Duration::from_millis(95),
+                        Duration::from_millis(160),
                     )
                 } else {
                     None
@@ -4348,7 +4499,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn pre_commit_capture_gate_live_gdi_when_desktop_unlocked() {
-        let direct = capture_foreground_raw_bgra();
+        let direct = crate::capture::screen::capture_foreground_raw_bgra();
         let gate = PreCommitCaptureGate::start();
         if direct.is_err() {
             // Locked desktop / non-interactive CI session: verify graceful non-panicking None & clean shutdown
@@ -4526,7 +4677,7 @@ mod tests {
                 y: 1040,
                 right_click: false,
                 time: t0,
-                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 20, 30, 40)),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 20, 30, 40))),
                 pre_win: None,
                 pre_ui: None,
             })
@@ -4538,7 +4689,7 @@ mod tests {
                 y: 1041,
                 right_click: false,
                 time: t0 + Duration::from_millis(900),
-                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 20, 30, 40)),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 20, 30, 40))),
                 pre_win: None,
                 pre_ui: None,
             })
@@ -4551,7 +4702,7 @@ mod tests {
                 y: 62,
                 right_click: false,
                 time: t_addr,
-                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 50, 60, 70)),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 50, 60, 70))),
                 pre_win: None,
                 pre_ui: None,
             })
@@ -4564,7 +4715,7 @@ mod tests {
         raw_tx.send(RawHookEvent::KeyChar('e')).unwrap();
         raw_tx
             .send(RawHookEvent::KeyCommit {
-                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 11, 220, 33)),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 11, 220, 33))),
             })
             .unwrap();
         // 5. Auto-focused search box: type "github" + Enter with Pre-Enter frame (R=220,G=44,B=99)!
@@ -4573,7 +4724,7 @@ mod tests {
         }
         raw_tx
             .send(RawHookEvent::KeyCommit {
-                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 220, 44, 99)),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 220, 44, 99))),
             })
             .unwrap();
         // 6. Double-click test (two clicks 180ms apart at (500, 400))
@@ -4584,7 +4735,7 @@ mod tests {
                 y: 400,
                 right_click: false,
                 time: t_dbl,
-                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 80, 90, 100)),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 80, 90, 100))),
                 pre_win: None,
                 pre_ui: None,
             })
@@ -4595,7 +4746,7 @@ mod tests {
                 y: 402,
                 right_click: false,
                 time: t_dbl + Duration::from_millis(180),
-                pre_shot: Some(make_solid_bgra_frame(1920, 1080, 80, 90, 100)),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 80, 90, 100))),
                 pre_win: None,
                 pre_ui: None,
             })
@@ -4836,7 +4987,7 @@ mod tests {
                 y: 100,
                 right_click: false,
                 time: Instant::now(),
-                pre_shot: Some(pre_shot),
+                pre_shot: Some(PendingFrame::ready(pre_shot)),
                 pre_win: Some(pre_win),
                 pre_ui: Some(pre_ui),
             })
@@ -4858,7 +5009,8 @@ mod tests {
         assert_eq!(s.ui_info.window_title, "Guideslide-0.7.3");
         assert_eq!(s.ui_info.window_rect, Some(union_rect));
 
-        // Verify the saved PNG contains the actual context menu pixels at the click spot (180, 100)!
+        // Verify the saved PNG contains the actual context menu pixels at the click spot (180, 100)
+        // AND the pre-generated JPEG sidebar thumbnail was cached cleanly on disk!
         let shot_path = tmp.join(s.screenshot_file.as_ref().unwrap());
         let saved = image::open(&shot_path).unwrap().to_rgba8();
         let px = saved.get_pixel(180, 100);
@@ -4866,6 +5018,47 @@ mod tests {
             px[0] >= 230 && px[1] >= 230 && px[2] >= 230,
             "Saved screenshot must preserve the context menu pixels at click point, got {px:?}"
         );
+        let thumb_bytes = crate::library::read_cached_thumbnail_jpg(&shot_path, "")
+            .expect("save_fast_png must immediately populate .thumbs JPEG cache");
+        assert!(thumb_bytes.starts_with(&[0xFF, 0xD8]));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn two_stage_freeze_unblocks_hook_fast_and_preserves_right_click_menu_across_slow_4k_readback() {
+        // Simulates clicking 'Extract All...' on a 4K monitor where Stage 1 GPU CopyResource freezes
+        // the open right-click menu in 3ms, unblocks CallNextHookEx immediately, and Stage 2 CPU readback
+        // takes 120ms in the background — proving the hook NEVER stalls AND the worker STILL gets
+        // the exact pre-click right-click menu frame (NEVER the post-click Extract dialog)!
+        let gate = PreCommitCaptureGate::start_two_stage(
+            |_target, on_frozen| {
+                // Stage 1 (~3ms): GPU CopyResource freezes open context menu
+                thread::sleep(Duration::from_millis(3));
+                on_frozen();
+                // Stage 2 (~120ms): heavy 4K CPU Map/copy runs completely off the hook thread
+                thread::sleep(Duration::from_millis(120));
+                Some(make_solid_bgra_frame(64, 64, 245, 240, 235))
+            },
+            false,
+        );
+
+        let t0 = Instant::now();
+        let pending = gate
+            .capture_freeze(GateTarget::Point(500, 500), 0, Duration::from_millis(160))
+            .expect("PendingFrame handle returned");
+        let hook_ms = t0.elapsed().as_millis();
+        assert!(
+            hook_ms < 55,
+            "Stage 1 freeze must unblock hook fast (not wait 120ms for Stage 2 CPU readback!), took {hook_ms}ms"
+        );
+
+        // Worker awaits Stage 2 off-hook and STILL receives the exact frozen pre-click menu pixels!
+        let raw = pending
+            .take_frame(Duration::from_millis(500))
+            .expect("Worker must receive the completed pre-click menu frame");
+        let cap = raw.into_captured_screen().unwrap();
+        let px = cap.image.get_pixel(10, 10);
+        assert_eq!([px[0], px[1], px[2]], [245, 240, 235]);
+        gate.shutdown();
     }
 }

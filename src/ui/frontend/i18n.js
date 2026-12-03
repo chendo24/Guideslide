@@ -30,7 +30,8 @@
 
   const DICT = {
     nl: {
-      rec_label: 'Opname', rec_paused: 'Pauze', rec_stop: 'Stop',
+      rec_label: 'Opname', rec_paused: 'Pauze', rec_stop: 'Stop', rec_stopping: 'Afronden…',
+      loading_guide: 'Handleiding laden…', loading_image: 'Afbeelding laden…',
       rec_hint: "Klik op het scherm om dia's vast te leggen",
       dia_one: 'dia', dia_many: "dia's", dia_badge: 'Dia',
       new_recording: 'Nieuwe opname', library: 'Bibliotheek', this_manual: 'Deze handleiding',
@@ -167,7 +168,8 @@
     },
 
     en: {
-      rec_label: 'Recording', rec_paused: 'Paused', rec_stop: 'Stop',
+      rec_label: 'Recording', rec_paused: 'Paused', rec_stop: 'Stop', rec_stopping: 'Finalizing…',
+      loading_guide: 'Loading guide…', loading_image: 'Loading image…',
       rec_hint: 'Click on the screen to capture slides',
       dia_one: 'slide', dia_many: 'slides', dia_badge: 'Slide',
       new_recording: 'New recording', library: 'Library', this_manual: 'This guide',
@@ -304,7 +306,8 @@
     },
 
     de: {
-      rec_label: 'Aufnahme', rec_paused: 'Pause', rec_stop: 'Stopp', rec_hint: 'Klicke auf den Bildschirm, um Folien aufzunehmen',
+      rec_label: 'Aufnahme', rec_paused: 'Pause', rec_stop: 'Stopp', rec_stopping: 'Wird beendet…',
+      loading_guide: 'Anleitung wird geladen…', loading_image: 'Bild wird geladen…', rec_hint: 'Klicke auf den Bildschirm, um Folien aufzunehmen',
       dia_one: 'Folie', dia_many: 'Folien', dia_badge: 'Folie',
       new_recording: 'Neue Aufnahme', library: 'Bibliothek', this_manual: 'Diese Anleitung', add_note: '+ Notiz',
       cover_page: 'Deckblatt', continue_recording: 'Weiter aufnehmen', settings: 'Einstellungen', light: 'Hell', dark: 'Dunkel',
@@ -339,7 +342,8 @@
     },
 
     fr: {
-      rec_label: 'Enregistrement', rec_paused: 'Pause', rec_stop: 'Arrêter', rec_hint: 'Cliquez sur l’écran pour capturer des diapositives',
+      rec_label: 'Enregistrement', rec_paused: 'Pause', rec_stop: 'Arrêter', rec_stopping: 'Finalisation…',
+      loading_guide: 'Chargement du guide…', loading_image: 'Chargement de l’image…', rec_hint: 'Cliquez sur l’écran pour capturer des diapositives',
       dia_one: 'diapositive', dia_many: 'diapositives', dia_badge: 'Diapo',
       new_recording: 'Nouvel enregistrement', library: 'Bibliothèque', this_manual: 'Ce guide', add_note: '+ Note',
       cover_page: 'Couverture', continue_recording: 'Continuer', settings: 'Paramètres', light: 'Clair', dark: 'Sombre',

@@ -26,7 +26,7 @@ use std::ffi::OsString;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 static AI_TASK_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -38,7 +38,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Icon, Window, WindowBuilder};
 use wry::http::{header::CONTENT_TYPE, Response, StatusCode};
-use wry::{DragDropEvent, WebContext, WebViewBuilder};
+use wry::{DragDropEvent, RequestAsyncResponder, WebContext, WebViewBuilder};
 
 const INDEX_HTML: &str = include_str!("frontend/index.html");
 const STYLES_CSS: &str = include_str!("frontend/styles.css");
@@ -216,6 +216,9 @@ impl ActiveRecorder {
 enum UserEvent {
     Ipc(String),
     RecorderWake,
+    RecordingStopped {
+        drained: Vec<RecorderEvent>,
+    },
     DragHover(bool),
     ExternalFiles(Vec<PathBuf>),
     BgProgress {
@@ -405,11 +408,26 @@ pub fn run_app() -> Result<(), String> {
     let _ = std::fs::create_dir_all(&wv_data_dir);
     let mut web_context = WebContext::new(Some(wv_data_dir));
 
+    // Bounded 2-lane async protocol worker pool:
+    // - High-priority lane: hero stage screenshots & brand logos ALWAYS jump ahead of thumbnails!
+    // - Background lane: sidebar thumbnails & library covers decode across multiple CPU cores
+    //   without EVER freezing the Windows WebView2 UI thread!
+    let proto_pool = Arc::new(ProtocolWorkerPool::start(Arc::clone(&proto_shared)));
+    let proto_pool_cb = Arc::clone(&proto_pool);
+
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color(init_bg)
         .with_devtools(cfg!(debug_assertions))
-        .with_custom_protocol("guideslide".into(), move |_wid, request| {
-            handle_protocol(&proto_shared, request.uri().path(), request.uri().query())
+        .with_asynchronous_custom_protocol("guideslide".into(), move |_wid, request, responder| {
+            let path = request.uri().path();
+            if let Some(static_resp) = try_serve_static_asset(path) {
+                responder.respond(static_resp);
+                return;
+            }
+            let path_owned = path.to_string();
+            let query_owned = request.uri().query().map(str::to_string);
+            let high_prio = is_high_priority_protocol_request(&path_owned, query_owned.as_deref());
+            proto_pool_cb.enqueue(high_prio, path_owned, query_owned, responder);
         })
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().clone()));
@@ -444,6 +462,7 @@ pub fn run_app() -> Result<(), String> {
         .map_err(|e| format!("Kon WebView2 niet starten: {e}"))?;
 
     let mut recorder: Option<ActiveRecorder> = None;
+    let mut stopping_recording = false;
     let mut pre_record_size = LogicalSize::new(init_w, init_h);
     let mut pre_record_maximized = false;
 
@@ -456,7 +475,7 @@ pub fn run_app() -> Result<(), String> {
                 ..
             } => {
                 // Only dequeue pending Explorer-opened files when NOT recording, so files are never discarded mid-recording!
-                if recorder.is_none() {
+                if recorder.is_none() && !stopping_recording {
                     let pending = library::take_pending_open_files();
                     if !pending.is_empty() {
                         handle_external_files(&pending, &shared, &webview, recorder.as_ref());
@@ -482,17 +501,18 @@ pub fn run_app() -> Result<(), String> {
                     let _ = st.settings.save();
                 }
                 ai::shutdown_builtin_ai();
+                proto_pool.shutdown();
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(user_evt) => match user_evt {
                 UserEvent::DragHover(active) => {
-                    if recorder.is_none() {
+                    if recorder.is_none() && !stopping_recording {
                         push_js(&webview, "drag_hover", json!({ "active": active }));
                     }
                 }
                 UserEvent::ExternalFiles(paths) => {
                     push_js(&webview, "drag_hover", json!({ "active": false }));
-                    if recorder.is_none() {
+                    if recorder.is_none() && !stopping_recording {
                         handle_external_files(&paths, &shared, &webview, recorder.as_ref());
                     }
                 }
@@ -508,11 +528,13 @@ pub fn run_app() -> Result<(), String> {
                         &webview,
                         &proxy,
                         &mut recorder,
+                        &mut stopping_recording,
                         &mut pre_record_size,
                         &mut pre_record_maximized,
                         &mut should_exit,
                     );
                     if should_exit {
+                        proto_pool.shutdown();
                         *control_flow = ControlFlow::Exit;
                     }
                 }
@@ -522,6 +544,53 @@ pub fn run_app() -> Result<(), String> {
                         if !events.is_empty() {
                             handle_recorder_events(events, &shared, &webview, recorder.as_ref());
                         }
+                    }
+                }
+                UserEvent::RecordingStopped { drained } => {
+                    stopping_recording = false;
+                    exit_floating_bar_mode(&window, pre_record_size, pre_record_maximized);
+
+                    let (count, save_err, elev_app) = {
+                        let Ok(mut st) = shared.lock() else { return };
+                        for evt in drained {
+                            let _ = apply_recorder_event_locked(&mut st, evt);
+                        }
+                        let elev = st.encountered_elevated_app.take();
+                        st.cover_cache.clear();
+                        let dir = st.project_dir.clone();
+                        let err = st.project.save_to_dir(&dir).err();
+                        (st.project.steps.len(), err, elev)
+                    };
+                    push_snapshot_with_sync(&shared, &webview, recorder.as_ref(), true);
+                    if let Some(e) = save_err {
+                        push_js(
+                            &webview,
+                            "error",
+                            json!({ "message": format!("Opname opslaan mislukt: {e}") }),
+                        );
+                    } else if let Some(app_name) = elev_app {
+                        push_js(
+                            &webview,
+                            "recording_elevated_notice",
+                            json!({ "app": app_name, "count": count }),
+                        );
+                    } else {
+                        push_js(
+                            &webview,
+                            "toast",
+                            json!({
+                                "kind": "success",
+                                "title": "Opname opgeslagen in Bibliotheek",
+                                "message": format!(
+                                    "{count} {} vastgelegd — klaar om te bewerken of exporteren!",
+                                    if count == 1 { "dia" } else { "dia's" }
+                                )
+                            }),
+                        );
+                    }
+                    let pending = library::take_pending_open_files();
+                    if !pending.is_empty() {
+                        handle_external_files(&pending, &shared, &webview, recorder.as_ref());
                     }
                 }
                 UserEvent::BgProgress {
@@ -745,48 +814,163 @@ pub fn run_app() -> Result<(), String> {
     });
 }
 
+struct ProtocolJob {
+    path: String,
+    query: Option<String>,
+    responder: RequestAsyncResponder,
+}
+
+struct ProtocolPoolState {
+    high: VecDeque<ProtocolJob>,
+    bg: VecDeque<ProtocolJob>,
+    shutdown: bool,
+}
+
+/// Bounded 2-lane async worker pool for WebView2 `guideslide://` image requests.
+/// Hero stage images (`high` lane) ALWAYS run ahead of thumbnails & library covers (`bg` lane),
+/// and multiple 4K images decode concurrently off the Windows UI thread!
+struct ProtocolWorkerPool {
+    inner: Arc<(Mutex<ProtocolPoolState>, Condvar)>,
+    workers: Mutex<Vec<thread::JoinHandle<()>>>,
+}
+
+impl ProtocolWorkerPool {
+    fn start(shared: Arc<Mutex<SharedState>>) -> Self {
+        let inner = Arc::new((
+            Mutex::new(ProtocolPoolState {
+                high: VecDeque::new(),
+                bg: VecDeque::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let n_workers = thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 6))
+            .unwrap_or(4);
+        let mut workers = Vec::with_capacity(n_workers);
+        for idx in 0..n_workers {
+            let st_arc = Arc::clone(&inner);
+            let sh_arc = Arc::clone(&shared);
+            if let Ok(h) = thread::Builder::new()
+                .name(format!("guideslide-proto-{idx}"))
+                .spawn(move || {
+                    let (lock, cvar) = &*st_arc;
+                    loop {
+                        let job = {
+                            let Ok(mut st) = lock.lock() else { break };
+                            while st.high.is_empty() && st.bg.is_empty() && !st.shutdown {
+                                st = match cvar.wait(st) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            }
+                            if let Some(j) = st.high.pop_front() {
+                                j
+                            } else if let Some(j) = st.bg.pop_front() {
+                                j
+                            } else if st.shutdown {
+                                break;
+                            } else {
+                                continue;
+                            }
+                        };
+                        let resp = handle_protocol(&sh_arc, &job.path, job.query.as_deref());
+                        job.responder.respond(resp);
+                    }
+                })
+            {
+                workers.push(h);
+            }
+        }
+        Self {
+            inner,
+            workers: Mutex::new(workers),
+        }
+    }
+
+    fn enqueue(
+        &self,
+        high_prio: bool,
+        path: String,
+        query: Option<String>,
+        responder: RequestAsyncResponder,
+    ) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            if st.shutdown {
+                responder.respond(
+                    Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(Cow::Borrowed(&b"Shutting down"[..]))
+                        .unwrap(),
+                );
+                return;
+            }
+            let job = ProtocolJob {
+                path,
+                query,
+                responder,
+            };
+            if high_prio {
+                st.high.push_back(job);
+            } else {
+                st.bg.push_back(job);
+            }
+            cvar.notify_one();
+        }
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            st.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Ok(mut ws) = self.workers.lock() {
+            for h in ws.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+fn is_high_priority_protocol_request(path: &str, query: Option<&str>) -> bool {
+    if path.starts_with("/api/shot/") {
+        return !query.unwrap_or("").contains("thumb=1");
+    }
+    !path.starts_with("/api/cover/")
+}
+
+fn try_serve_static_asset(path: &str) -> Option<Response<Cow<'static, [u8]>>> {
+    let (mime, bytes): (&str, &'static [u8]) = match path {
+        "/" | "/index.html" => ("text/html; charset=utf-8", INDEX_HTML.as_bytes()),
+        "/styles.css" => ("text/css; charset=utf-8", STYLES_CSS.as_bytes()),
+        "/i18n.js" => ("application/javascript; charset=utf-8", I18N_JS.as_bytes()),
+        "/app.js" => ("application/javascript; charset=utf-8", APP_JS.as_bytes()),
+        "/favicon.svg" => ("image/svg+xml; charset=utf-8", FAVICON_SVG.as_bytes()),
+        "/logo-icon.svg" => ("image/svg+xml; charset=utf-8", LOGO_ICON_SVG.as_bytes()),
+        "/logo-icon-blue.svg" => ("image/svg+xml; charset=utf-8", LOGO_ICON_BLUE_SVG.as_bytes()),
+        "/logo-full.svg" => ("image/svg+xml; charset=utf-8", LOGO_FULL_SVG.as_bytes()),
+        "/logo-full-dark.svg" => ("image/svg+xml; charset=utf-8", LOGO_FULL_DARK_SVG.as_bytes()),
+        _ => return None,
+    };
+    Some(
+        Response::builder()
+            .header(CONTENT_TYPE, mime)
+            .body(Cow::Borrowed(bytes))
+            .unwrap(),
+    )
+}
+
 fn handle_protocol(
     shared: &Arc<Mutex<SharedState>>,
     path: &str,
     query: Option<&str>,
 ) -> Response<Cow<'static, [u8]>> {
+    if let Some(static_resp) = try_serve_static_asset(path) {
+        return static_resp;
+    }
     match path {
-        "/" | "/index.html" => Response::builder()
-            .header(CONTENT_TYPE, "text/html; charset=utf-8")
-            .body(Cow::Borrowed(INDEX_HTML.as_bytes()))
-            .unwrap(),
-        "/styles.css" => Response::builder()
-            .header(CONTENT_TYPE, "text/css; charset=utf-8")
-            .body(Cow::Borrowed(STYLES_CSS.as_bytes()))
-            .unwrap(),
-        "/i18n.js" => Response::builder()
-            .header(CONTENT_TYPE, "application/javascript; charset=utf-8")
-            .body(Cow::Borrowed(I18N_JS.as_bytes()))
-            .unwrap(),
-        "/app.js" => Response::builder()
-            .header(CONTENT_TYPE, "application/javascript; charset=utf-8")
-            .body(Cow::Borrowed(APP_JS.as_bytes()))
-            .unwrap(),
-        "/favicon.svg" => Response::builder()
-            .header(CONTENT_TYPE, "image/svg+xml; charset=utf-8")
-            .body(Cow::Borrowed(FAVICON_SVG.as_bytes()))
-            .unwrap(),
-        "/logo-icon.svg" => Response::builder()
-            .header(CONTENT_TYPE, "image/svg+xml; charset=utf-8")
-            .body(Cow::Borrowed(LOGO_ICON_SVG.as_bytes()))
-            .unwrap(),
-        "/logo-icon-blue.svg" => Response::builder()
-            .header(CONTENT_TYPE, "image/svg+xml; charset=utf-8")
-            .body(Cow::Borrowed(LOGO_ICON_BLUE_SVG.as_bytes()))
-            .unwrap(),
-        "/logo-full.svg" => Response::builder()
-            .header(CONTENT_TYPE, "image/svg+xml; charset=utf-8")
-            .body(Cow::Borrowed(LOGO_FULL_SVG.as_bytes()))
-            .unwrap(),
-        "/logo-full-dark.svg" => Response::builder()
-            .header(CONTENT_TYPE, "image/svg+xml; charset=utf-8")
-            .body(Cow::Borrowed(LOGO_FULL_DARK_SVG.as_bytes()))
-            .unwrap(),
         p if p.starts_with("/api/shot/") => {
             let step_id = p.trim_start_matches("/api/shot/");
             let q = query.unwrap_or("");
@@ -823,7 +1007,9 @@ fn handle_protocol(
                     (shot_path, if apply_blur { step.blur_rects } else { Vec::new() }, key)
                 };
 
-                // Fast zero-re-encode path: untouched full-res screenshots are served straight from disk (no RAM cache duplication!)
+                // Fast zero-re-encode paths:
+                // 1) Untouched full-res stage screenshots -> straight from disk!
+                // 2) Untouched thumbnails -> persistent 8KB `.thumbs/<stem>.jpg` disk cache (~0.2ms, zero 4K PNG decode!)
                 let result: (Vec<u8>, &'static str) = if !is_thumb && blur_rects.is_empty() {
                     let raw_bytes = std::fs::read(&shot_path).ok()?;
                     let mime = if raw_bytes.starts_with(&[0xFF, 0xD8]) {
@@ -834,6 +1020,9 @@ fn handle_protocol(
                         "image/png"
                     };
                     return Some((raw_bytes, mime));
+                } else if is_thumb && blur_rects.is_empty() {
+                    let jpg = library::load_or_generate_thumbnail_jpg(&shot_path, 320, 200, "", 82)?;
+                    (jpg, "image/jpeg")
                 } else {
                     // Check raw_cache under brief lock, decode OUTSIDE the mutex so parallel requests never stall!
                     let cached_arc = shared
@@ -854,58 +1043,58 @@ fn handle_protocol(
                         }
                     };
 
-                    if is_thumb && blur_rects.is_empty() {
-                        // Thumbnail directly without cloning full 4K RGBA buffer!
-                        let rgb = image::imageops::thumbnail(img_arc.as_ref(), 280, 200);
-                        let rgb_img = image::DynamicImage::ImageRgba8(rgb).to_rgb8();
+                    let mut img = (*img_arc).clone();
+                    if !blur_rects.is_empty() {
+                        let (ow, oh) = (img.width(), img.height());
+                        for br in &blur_rects {
+                            apply_privacy_blur(
+                                &mut img,
+                                (br.x * ow as f32).round() as u32,
+                                (br.y * oh as f32).round() as u32,
+                                (br.w * ow as f32).round() as u32,
+                                (br.h * oh as f32).round() as u32,
+                            );
+                        }
+                    }
+
+                    if is_thumb {
+                        let (sw, sh) = img.dimensions();
+                        let scale = (320.0 / sw.max(1) as f32)
+                            .min(200.0 / sh.max(1) as f32)
+                            .min(1.0);
+                        let tw = ((sw as f32 * scale).round() as u32).max(1);
+                        let th = ((sh as f32 * scale).round() as u32).max(1);
+                        let small = image::imageops::resize(
+                            &img,
+                            tw,
+                            th,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        let rgb = image::DynamicImage::ImageRgba8(small).to_rgb8();
                         let mut out = Vec::new();
-                        let mut enc = JpegEncoder::new_with_quality(&mut out, 80);
-                        enc.encode_image(&rgb_img).ok()?;
+                        let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
+                        enc.encode_image(&rgb).ok()?;
                         (out, "image/jpeg")
                     } else {
-                        let mut img = (*img_arc).clone();
-                        if !blur_rects.is_empty() {
-                            let (ow, oh) = (img.width(), img.height());
-                            for br in &blur_rects {
-                                apply_privacy_blur(
-                                    &mut img,
-                                    (br.x * ow as f32).round() as u32,
-                                    (br.y * oh as f32).round() as u32,
-                                    (br.w * ow as f32).round() as u32,
-                                    (br.h * oh as f32).round() as u32,
-                                );
-                            }
-                        }
-
-                        if is_thumb {
-                            let rgb = image::DynamicImage::ImageRgba8(img)
-                                .thumbnail(280, 200)
-                                .to_rgb8();
-                            let mut out = Vec::new();
-                            let mut enc = JpegEncoder::new_with_quality(&mut out, 80);
-                            enc.encode_image(&rgb).ok()?;
-                            (out, "image/jpeg")
-                        } else {
-                            let mut out = Vec::new();
-                            let enc = PngEncoder::new_with_quality(
-                                Cursor::new(&mut out),
-                                CompressionType::Fast,
-                                PngFilterType::NoFilter,
-                            );
-                            enc.write_image(
-                                img.as_raw(),
-                                img.width(),
-                                img.height(),
-                                image::ExtendedColorType::Rgba8,
-                            )
-                            .ok()?;
-                            (out, "image/png")
-                        }
+                        let mut out = Vec::new();
+                        let enc = PngEncoder::new_with_quality(
+                            Cursor::new(&mut out),
+                            CompressionType::Fast,
+                            PngFilterType::NoFilter,
+                        );
+                        enc.write_image(
+                            img.as_raw(),
+                            img.width(),
+                            img.height(),
+                            image::ExtendedColorType::Rgba8,
+                        )
+                        .ok()?;
+                        (out, "image/png")
                     }
                 };
 
                 if let Ok(mut st) = shared.lock() {
-                    if st.encoded_shot_cache.len() >= 48 {
+                    if st.encoded_shot_cache.len() >= 64 {
                         st.encoded_shot_cache.clear();
                     }
                     st.encoded_shot_cache.insert(cache_key, result.clone());
@@ -981,11 +1170,13 @@ fn handle_protocol(
                 .and_then(|st| st.cover_cache.get(&cache_key).cloned());
             let bytes_opt = cached.or_else(|| {
                 let cover_path = library::find_cover_image_path(&decoded)?;
-                let img = image::open(cover_path).ok()?;
-                let rgb = img.thumbnail(560, 380).to_rgb8();
-                let mut out = Vec::new();
-                let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
-                enc.encode_image(&rgb).ok()?;
+                let out = library::load_or_generate_thumbnail_jpg(
+                    &cover_path,
+                    560,
+                    380,
+                    "_cover",
+                    82,
+                )?;
                 if let Ok(mut st) = shared.lock() {
                     if st.cover_cache.len() >= 40 {
                         st.cover_cache.clear();
@@ -1023,6 +1214,7 @@ fn handle_ipc(
     webview: &wry::WebView,
     proxy: &EventLoopProxy<UserEvent>,
     recorder: &mut Option<ActiveRecorder>,
+    stopping_recording: &mut bool,
     pre_record_size: &mut LogicalSize<f64>,
     pre_record_maximized: &mut bool,
     should_exit: &mut bool,
@@ -1106,6 +1298,7 @@ fn handle_ipc(
                     webview,
                     proxy,
                     recorder,
+                    stopping_recording,
                     pre_record_size,
                     pre_record_maximized,
                     should_exit,
@@ -1113,7 +1306,7 @@ fn handle_ipc(
             }
         }
         "start_recording" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
             if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
@@ -1216,55 +1409,30 @@ fn handle_ipc(
             }
         }
         "stop_recording" => {
-            let drained = if let Some(rec) = recorder.take() {
-                rec.stop_and_drain()
-            } else {
-                Vec::new()
-            };
-            exit_floating_bar_mode(window, *pre_record_size, *pre_record_maximized);
-
-            let (count, save_err, elev_app) = {
-                let Ok(mut st) = shared.lock() else { return };
-                for evt in drained {
-                    let _ = apply_recorder_event_locked(&mut st, evt);
-                }
-                let elev = st.encountered_elevated_app.take();
-                st.cover_cache.clear();
-                let dir = st.project_dir.clone();
-                let err = st.project.save_to_dir(&dir).err();
-                (st.project.steps.len(), err, elev)
-            };
-            push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
-            if let Some(e) = save_err {
-                push_js(
-                    webview,
-                    "error",
-                    json!({ "message": format!("Opname opslaan mislukt: {e}") }),
-                );
-            } else if let Some(app_name) = elev_app {
-                push_js(
-                    webview,
-                    "recording_elevated_notice",
-                    json!({ "app": app_name, "count": count }),
-                );
-            } else {
-                push_js(
-                    webview,
-                    "toast",
-                    json!({
-                        "kind": "success",
-                        "title": "Opname opgeslagen in Bibliotheek",
-                        "message": format!(
-                            "{count} {} vastgelegd — klaar om te bewerken of exporteren!",
-                            if count == 1 { "dia" } else { "dia's" }
-                        )
-                    }),
-                );
+            if *stopping_recording {
+                return;
             }
-            // Pick up any Explorer-opened files queued while recording was active
-            let pending = library::take_pending_open_files();
-            if !pending.is_empty() {
-                handle_external_files(&pending, shared, webview, recorder.as_ref());
+            if let Some(rec) = recorder.take() {
+                *stopping_recording = true;
+                // Offload hook teardown + last PNG flush onto a background thread so the
+                // floating top bar stays 100% responsive and smoothly animates its spinner!
+                let p = proxy.clone();
+                if thread::Builder::new()
+                    .name("guideslide-rec-stop".to_string())
+                    .spawn(move || {
+                        let drained = rec.stop_and_drain();
+                        let _ = p.send_event(UserEvent::RecordingStopped { drained });
+                    })
+                    .is_err()
+                {
+                    let _ = proxy.send_event(UserEvent::RecordingStopped {
+                        drained: Vec::new(),
+                    });
+                }
+            } else {
+                let _ = proxy.send_event(UserEvent::RecordingStopped {
+                    drained: Vec::new(),
+                });
             }
         }
         "undo" => {
@@ -3332,10 +3500,15 @@ fn apply_image_bytes_to_step(
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
     let id_frag: String = target_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
     let rel_path = format!("screenshots/step_{id_frag}_{stamp}.png");
-    std::fs::write(pdir.join(&rel_path), &png_bytes)
+    let full_path = pdir.join(&rel_path);
+    std::fs::write(&full_path, &png_bytes)
         .map_err(|e| format!("Kon afbeelding niet opslaan: {e}"))?;
+    let _ = library::encode_and_cache_thumbnail_from_rgba(&decoded, &full_path, 320, 200, "", 82);
 
     if let Some(step) = st.project.steps.iter_mut().find(|s| s.id == target_id) {
+        if let Some(old_path) = Project::resolve_screenshot_path(&pdir, step) {
+            library::remove_thumbnails_for_shot(&old_path);
+        }
         step.screenshot_file = Some(rel_path);
         step.image_width = iw;
         step.image_height = ih;

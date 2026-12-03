@@ -204,7 +204,7 @@ pub fn duplicate_guide(dir_name: &str) -> Result<(Project, PathBuf), String> {
     let new_dir = library_root_dir().join(format!("{}_{stamp}_{short_id}", slugify(&orig.title)));
     fs::create_dir_all(new_dir.join("screenshots")).map_err(|e| e.to_string())?;
 
-    // Copy screenshots cleanly
+    // Copy screenshots cleanly (including pre-generated .thumbs cache when present)
     let src_shots = orig_dir.join("screenshots");
     if src_shots.exists() {
         if let Ok(read) = fs::read_dir(&src_shots) {
@@ -213,6 +213,21 @@ pub fn duplicate_guide(dir_name: &str) -> Result<(Project, PathBuf), String> {
                 if p.is_file() {
                     if let Some(fname) = p.file_name() {
                         let _ = fs::copy(&p, new_dir.join("screenshots").join(fname));
+                    }
+                }
+            }
+        }
+        let src_thumbs = src_shots.join(".thumbs");
+        if src_thumbs.is_dir() {
+            let dst_thumbs = new_dir.join("screenshots").join(".thumbs");
+            let _ = fs::create_dir_all(&dst_thumbs);
+            if let Ok(read) = fs::read_dir(&src_thumbs) {
+                for ent in read.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        if let Some(fname) = p.file_name() {
+                            let _ = fs::copy(&p, dst_thumbs.join(fname));
+                        }
                     }
                 }
             }
@@ -270,5 +285,129 @@ pub fn slugify(s: &str) -> String {
         "handleiding".to_string()
     } else {
         trimmed.chars().take(40).collect()
+    }
+}
+
+/// Returns the persistent disk thumbnail path inside `screenshots/.thumbs/<stem><suffix>.jpg`.
+pub fn thumbnail_cache_path(shot_path: &Path, suffix: &str) -> Option<PathBuf> {
+    let parent = shot_path.parent()?;
+    let stem = shot_path.file_stem()?.to_str()?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(parent.join(".thumbs").join(format!("{stem}{suffix}.jpg")))
+}
+
+/// Fast aspect-preserving resize (`FilterType::Triangle` — ~15x faster than Lanczos on 4K!)
+/// and JPEG encoding into an in-memory buffer + persistent `.thumbs/` cache file.
+pub fn encode_and_cache_thumbnail_from_rgba(
+    img: &image::RgbaImage,
+    shot_path: &Path,
+    max_w: u32,
+    max_h: u32,
+    suffix: &str,
+    quality: u8,
+) -> Option<Vec<u8>> {
+    use image::codecs::jpeg::JpegEncoder;
+    let (sw, sh) = img.dimensions();
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let scale = (max_w as f32 / sw as f32)
+        .min(max_h as f32 / sh as f32)
+        .min(1.0);
+    let tw = ((sw as f32 * scale).round() as u32).max(1);
+    let th = ((sh as f32 * scale).round() as u32).max(1);
+    let resized = if tw == sw && th == sh {
+        img.clone()
+    } else {
+        image::imageops::resize(img, tw, th, image::imageops::FilterType::Triangle)
+    };
+    let rgb = image::DynamicImage::ImageRgba8(resized).to_rgb8();
+    let mut out = Vec::with_capacity(12 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
+    enc.encode_image(&rgb).ok()?;
+
+    if let Some(cache_path) = thumbnail_cache_path(shot_path, suffix) {
+        if let Some(dir) = cache_path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let tmp_path = cache_path.with_extension(format!("tmp.{}", std::process::id()));
+        if fs::write(&tmp_path, &out).is_ok() {
+            let _ = fs::rename(&tmp_path, &cache_path).or_else(|_| {
+                let _ = fs::remove_file(&cache_path);
+                fs::rename(&tmp_path, &cache_path)
+            });
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+    Some(out)
+}
+
+/// Reads an up-to-date cached JPEG thumbnail from `screenshots/.thumbs/` (~0.2ms, zero PNG decode!).
+/// Returns `None` if missing or older than `shot_path`.
+pub fn read_cached_thumbnail_jpg(shot_path: &Path, suffix: &str) -> Option<Vec<u8>> {
+    let cache_path = thumbnail_cache_path(shot_path, suffix)?;
+    let src_meta = fs::metadata(shot_path).ok()?;
+    let cache_meta = fs::metadata(&cache_path).ok()?;
+    if cache_meta.len() < 128 {
+        return None;
+    }
+    if let (Ok(src_t), Ok(cache_t)) = (src_meta.modified(), cache_meta.modified()) {
+        if cache_t < src_t {
+            return None;
+        }
+    }
+    fs::read(&cache_path).ok()
+}
+
+/// Loads a cached JPEG thumbnail from disk (~0.2ms) or lazily generates & caches it once.
+pub fn load_or_generate_thumbnail_jpg(
+    shot_path: &Path,
+    max_w: u32,
+    max_h: u32,
+    suffix: &str,
+    quality: u8,
+) -> Option<Vec<u8>> {
+    if let Some(bytes) = read_cached_thumbnail_jpg(shot_path, suffix) {
+        return Some(bytes);
+    }
+    let decoded = image::open(shot_path).ok()?.to_rgba8();
+    encode_and_cache_thumbnail_from_rgba(&decoded, shot_path, max_w, max_h, suffix, quality)
+}
+
+/// Removes any cached `.thumbs/` variants when a screenshot is replaced or deleted.
+pub fn remove_thumbnails_for_shot(shot_path: &Path) {
+    for suffix in ["", "_cover"] {
+        if let Some(p) = thumbnail_cache_path(shot_path, suffix) {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_thumbnail_cache_writes_reads_and_invalidates_cleanly() {
+        let dir = std::env::temp_dir().join(format!("gs_thumb_cache_{}", uuid::Uuid::new_v4()));
+        let shots = dir.join("screenshots");
+        fs::create_dir_all(&shots).unwrap();
+        let shot = shots.join("step_demo.png");
+        let img = image::RgbaImage::from_pixel(640, 360, image::Rgba([43, 89, 240, 255]));
+        img.save(&shot).unwrap();
+
+        assert!(read_cached_thumbnail_jpg(&shot, "").is_none());
+        let jpg = encode_and_cache_thumbnail_from_rgba(&img, &shot, 320, 200, "", 82)
+            .expect("thumbnail generated");
+        assert!(jpg.starts_with(&[0xFF, 0xD8]), "valid JPEG header");
+
+        let hit = read_cached_thumbnail_jpg(&shot, "").expect("disk cache hit");
+        assert_eq!(hit, jpg);
+
+        remove_thumbnails_for_shot(&shot);
+        assert!(read_cached_thumbnail_jpg(&shot, "").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -18,7 +18,7 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.7.5',
+  appVersion: '0.7.6',
   installModeLabel: '',
   isMsix: false,
   isElevated: false,
@@ -51,6 +51,8 @@ const state = {
   lastRecordedLabel: '',
   outlineSignature: '',
   stageLoadToken: 0,
+  bootReady: false,
+  stoppingRecording: false,
 };
 
 function t(key, fallback) {
@@ -102,6 +104,8 @@ function preloadShot(url) {
   if (!url || preloadedShots.has(url)) return;
   const loader = new Image();
   loader.decoding = 'async';
+  // Deprioritize hidden adjacent slides so they never compete with the active hero image
+  loader.fetchPriority = 'low';
   loader.src = url;
   const markReady = () => setPreloadedShot(url, loader);
   if (typeof loader.decode === 'function') {
@@ -111,6 +115,80 @@ function preloadShot(url) {
   } else {
     loader.onload = markReady;
   }
+}
+
+function dismissBootOverlay() {
+  if (state.bootReady) return;
+  state.bootReady = true;
+  const overlay = document.getElementById('appBootOverlay');
+  if (!overlay || overlay.hidden) return;
+  overlay.setAttribute('aria-busy', 'false');
+  overlay.classList.add('is-fading');
+  setTimeout(() => {
+    overlay.hidden = true;
+    overlay.classList.remove('is-fading');
+  }, 190);
+}
+
+function setStopButtonBusy(busy) {
+  state.stoppingRecording = Boolean(busy);
+  const btn = document.getElementById('btnRecStop');
+  const icon = document.getElementById('recStopIcon');
+  const spin = document.getElementById('recStopSpinner');
+  const lbl = document.getElementById('recStopLabel');
+  if (!btn) return;
+  btn.disabled = state.stoppingRecording;
+  btn.setAttribute('aria-busy', state.stoppingRecording ? 'true' : 'false');
+  if (icon) icon.style.display = state.stoppingRecording ? 'none' : '';
+  if (spin) spin.hidden = !state.stoppingRecording;
+  if (lbl) {
+    lbl.textContent = state.stoppingRecording
+      ? t('rec_stopping', 'Afronden…')
+      : t('rec_stop', 'Stop');
+  }
+}
+
+function setStageLoading(loading, step) {
+  const mask = document.getElementById('shotCropMask');
+  const overlay = document.getElementById('stageLoadingOverlay');
+  if (mask) {
+    mask.classList.toggle('is-loading', Boolean(loading));
+    mask.setAttribute('aria-busy', loading ? 'true' : 'false');
+    if (loading && step && step.image_width > 0 && step.image_height > 0) {
+      const crop = computeNormalizedCrop(step);
+      const natAspect = step.image_width / step.image_height;
+      const cropAspect = Math.max(0.45, Math.min(2.6, (crop.w / Math.max(0.01, crop.h)) * natAspect));
+      mask.style.aspectRatio = cropAspect.toFixed(4);
+    } else if (!loading) {
+      mask.style.aspectRatio = '';
+    }
+  }
+  if (overlay) {
+    overlay.hidden = !loading;
+  }
+  if (loading) {
+    const marker = document.getElementById('clickMarker');
+    const dragSvg = document.getElementById('stageDragSvg');
+    const fieldBox = document.getElementById('fieldHighlight');
+    if (marker) marker.hidden = true;
+    if (dragSvg) {
+      dragSvg.style.display = 'none';
+      dragSvg.innerHTML = '';
+    }
+    if (fieldBox) fieldBox.hidden = true;
+  }
+}
+
+function wireProgressiveImg(imgEl, wrapperEl) {
+  if (!imgEl || !wrapperEl) return;
+  if (imgEl.complete && imgEl.naturalWidth > 0) {
+    wrapperEl.classList.remove('is-loading');
+    return;
+  }
+  wrapperEl.classList.add('is-loading');
+  const done = () => wrapperEl.classList.remove('is-loading');
+  imgEl.addEventListener('load', done, { once: true });
+  imgEl.addEventListener('error', done, { once: true });
 }
 
 function prefetchAdjacentShots(steps, idx) {
@@ -367,6 +445,8 @@ window.__gs_receive = function (msg) {
         reapplyPendingEditsToProject();
       }
       if (!prevRecording && state.recording) {
+        setStopButtonBusy(false);
+        dismissBootOverlay();
         dismissOverlaysForRecording();
         state.lastRecordedLabel = '';
         state.elevatedWindowApp = null;
@@ -376,7 +456,10 @@ window.__gs_receive = function (msg) {
           recLastEl.textContent = t('rec_hint', "Klik op het scherm om dia's vast te leggen");
         }
       } else if (prevRecording && !state.recording) {
+        setStopButtonBusy(false);
         state.elevatedWindowApp = null;
+      } else if (!state.recording && state.stoppingRecording) {
+        setStopButtonBusy(false);
       }
 
       // If Settings modal is currently open, preserve user's unsaved draft fields while
@@ -739,6 +822,9 @@ function renderAll() {
   const adminPill = document.getElementById('adminModePill');
   if (adminPill) adminPill.hidden = !state.isElevated;
   syncRailClasses();
+  if (state.view === 'library') {
+    dismissBootOverlay();
+  }
   renderViewVisibility();
   renderLibrary();
   renderEditor();
@@ -885,14 +971,14 @@ function renderLibrary() {
 
     const coverVer = encodeURIComponent(item.updated_at || item.updated_label || '1');
     const coverHtml = item.has_cover
-      ? `<img src="/api/cover/${encodeURIComponent(item.dir_name)}?u=${coverVer}" alt="" loading="lazy">`
+      ? `<img src="/api/cover/${encodeURIComponent(item.dir_name)}?u=${coverVer}" alt="" loading="lazy" decoding="async">`
       : `<div class="guide-cover-placeholder">
            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="12" cy="12" r="3"/></svg>
            <span>${escapeHtml(t('empty_page', 'Lege pagina'))}</span>
          </div>`;
 
     card.innerHTML = `
-      <div class="guide-cover">
+      <div class="guide-cover${item.has_cover ? ' is-loading' : ''}">
         ${coverHtml}
         <span class="guide-step-pill">${item.step_count} ${escapeHtml(diaWord(item.step_count))}</span>
         <div class="guide-hover-actions">
@@ -911,6 +997,9 @@ function renderLibrary() {
     `;
 
     card.querySelector('.guide-card-title').textContent = item.title;
+    if (item.has_cover) {
+      wireProgressiveImg(card.querySelector('.guide-cover img'), card.querySelector('.guide-cover'));
+    }
 
     const openFn = () => {
       flushAllPendingSaves();
@@ -982,16 +1071,19 @@ function renderEditor() {
 
   syncActiveStepIdToBackend();
   syncAiMenuState();
-  renderOutlineList(steps);
 
   const emptyEl = document.getElementById('emptyStage');
   const focusEl = document.getElementById('focusStage');
   const docEl = document.getElementById('documentStage');
 
+  // Render the active hero stage BEFORE sidebar thumbnails so the hero LCP image
+  // always enters WebView2's async protocol pool at high priority first!
   if (steps.length === 0 && !state.editingOverview) {
     emptyEl.hidden = false;
     focusEl.hidden = true;
     docEl.hidden = true;
+    dismissBootOverlay();
+    renderOutlineList(steps);
     return;
   }
 
@@ -1001,11 +1093,13 @@ function renderEditor() {
     focusEl.hidden = true;
     docEl.hidden = false;
     renderDocumentView(steps);
+    dismissBootOverlay();
   } else {
     docEl.hidden = true;
     focusEl.hidden = false;
     renderFocusStage(steps);
   }
+  renderOutlineList(steps);
 }
 
 function renderOutlineList(steps) {
@@ -1046,7 +1140,7 @@ function renderOutlineList(steps) {
 
     const hasShot = Boolean(step.screenshot_file);
     const thumbInner = hasShot
-      ? `<img src="${escapeHtml(stepShotUrl(step, true))}" alt="" loading="lazy">` +
+      ? `<img src="${escapeHtml(stepShotUrl(step, true))}" alt="" loading="lazy" decoding="async">` +
         (step.show_click_indicator && step.click_pos
           ? `<span class="outline-thumb-dot" style="left:${step.click_pos[0] * 100}%;top:${step.click_pos[1] * 100}%"></span>`
           : '')
@@ -1056,7 +1150,7 @@ function renderOutlineList(steps) {
     if (step.blur_rects?.length) metaParts.push(`${step.blur_rects.length} ${t('outline_blurred_suffix', 'vervaagd')}`);
 
     item.innerHTML = `
-      <div class="outline-thumb">
+      <div class="outline-thumb${hasShot ? ' is-loading' : ''}">
         ${thumbInner}
         <span class="outline-num">${idx + 1}</span>
       </div>
@@ -1070,6 +1164,9 @@ function renderOutlineList(steps) {
     `;
 
     item.querySelector('.outline-title').textContent = step.title || `${t('dia_badge', 'Dia')} ${idx + 1}`;
+    if (hasShot) {
+      wireProgressiveImg(item.querySelector('.outline-thumb img'), item.querySelector('.outline-thumb'));
+    }
 
     const selectThisStep = () => {
       flushAllPendingSaves();
@@ -1245,6 +1342,7 @@ function renderFocusStage(steps) {
     document.getElementById('ovPreviewFooter').textContent =
       `${steps.length} ${diaWord(steps.length)} · ${t('ready_for_exports', 'Klaar voor Word, PDF, PowerPoint, Video & Web')}`;
     document.getElementById('btnJumpFirstStep').hidden = steps.length === 0;
+    dismissBootOverlay();
     refreshFallbackTextareas(ovSheet);
     return;
   }
@@ -1254,6 +1352,7 @@ function renderFocusStage(steps) {
   if (!sel) {
     stSheet.hidden = true;
     stepper.hidden = true;
+    dismissBootOverlay();
     return;
   }
 
@@ -1298,8 +1397,10 @@ function renderFocusStage(steps) {
   const emptyShotCard = document.getElementById('emptyShotCard');
   if (!step.screenshot_file) {
     ++state.stageLoadToken;
+    setStageLoading(false, null);
     mediaBlock.hidden = true;
     if (emptyShotCard) emptyShotCard.hidden = false;
+    dismissBootOverlay();
     refreshFallbackTextareas(stSheet);
     return;
   }
@@ -1359,28 +1460,39 @@ function renderFocusStage(steps) {
   const token = ++state.stageLoadToken;
 
   if (img.dataset.srcKey === nextSrc) {
+    setStageLoading(false, step);
     applyStageOverlays(step, idx + 1);
+    dismissBootOverlay();
   } else if (preloadedShots.has(nextSrc)) {
+    setStageLoading(false, step);
     img.dataset.srcKey = nextSrc;
     img.src = nextSrc;
     applyStageOverlays(step, idx + 1);
+    dismissBootOverlay();
   } else {
+    // Show smooth shimmer + accessible loading spinner immediately while the hero image decodes
+    setStageLoading(true, step);
     const loader = new Image();
     loader.decoding = 'async';
+    loader.fetchPriority = 'high';
     loader.src = nextSrc;
     const commit = () => {
       setPreloadedShot(nextSrc, loader);
       if (token !== state.stageLoadToken) return;
       img.dataset.srcKey = nextSrc;
       img.src = nextSrc;
+      setStageLoading(false, step);
       applyStageOverlays(step, idx + 1);
+      dismissBootOverlay();
     };
     if (typeof loader.decode === 'function') {
       loader.decode().then(commit).catch(() => {
         if (token !== state.stageLoadToken) return;
         img.dataset.srcKey = nextSrc;
         img.src = nextSrc;
+        setStageLoading(false, step);
         applyStageOverlays(step, idx + 1);
+        dismissBootOverlay();
       });
     } else {
       loader.onload = commit;
@@ -1795,8 +1907,8 @@ function renderDocumentView(steps) {
       }
 
       shotHtml = `
-        <div class="doc-step-shot" data-edit-step="${escapeHtml(step.id)}" style="aspect-ratio:${cropAspect}" title="${escapeHtml(t('doc_hover_edit', 'Klik om afbeelding te bewerken'))}">
-          <img src="${escapeHtml(stepShotUrl(step, false))}" alt="" loading="lazy" style="${imgStyle}">
+        <div class="doc-step-shot is-loading" data-edit-step="${escapeHtml(step.id)}" style="aspect-ratio:${cropAspect}" title="${escapeHtml(t('doc_hover_edit', 'Klik om afbeelding te bewerken'))}">
+          <img src="${escapeHtml(stepShotUrl(step, false))}" alt="" loading="lazy" decoding="async" style="${imgStyle}">
           ${fieldBoxHtml}
           ${dragSvgHtml}
           ${markerHtml}
@@ -1831,6 +1943,10 @@ function renderDocumentView(steps) {
 
     const titleField = card.querySelector('[data-doc-title]');
     const descField = card.querySelector('[data-doc-desc]');
+    const docShotEl = card.querySelector('.doc-step-shot');
+    if (docShotEl) {
+      wireProgressiveImg(docShotEl.querySelector('img'), docShotEl);
+    }
     titleField.value = step.title || '';
     descField.value = step.description || '';
 
@@ -2670,7 +2786,11 @@ function wireEvents() {
   document.getElementById('dragGrip').addEventListener('mousedown', () => sendIpc('drag_window'));
   document.getElementById('btnRecPause').addEventListener('click', () => sendIpc('toggle_pause'));
   document.getElementById('btnRecShot').addEventListener('click', () => sendIpc('manual_screenshot'));
-  document.getElementById('btnRecStop').addEventListener('click', () => sendIpc('stop_recording'));
+  document.getElementById('btnRecStop').addEventListener('click', () => {
+    if (state.stoppingRecording) return;
+    setStopButtonBusy(true);
+    sendIpc('stop_recording');
+  });
 
   // Left Craft Rail Toggle & Narrow Backdrop
   document.getElementById('btnRailToggle').addEventListener('click', toggleRail);
@@ -3802,5 +3922,7 @@ function stepBy(delta) {
 
 document.addEventListener('DOMContentLoaded', () => {
   wireEvents();
+  // Safety net: never leave the boot overlay stuck even if an image fails on startup
+  setTimeout(dismissBootOverlay, 1800);
   sendIpc('init');
 });

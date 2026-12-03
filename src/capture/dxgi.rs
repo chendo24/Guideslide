@@ -1,18 +1,141 @@
-//! GPU-composited Windows 10/11 DXGI Desktop Duplication capturer (`IDXGIOutput1::DuplicateOutput`).
+//! Live GPU-composited Windows 10/11 DXGI Desktop Duplication engine (`IDXGIOutput1::DuplicateOutput`)
+//! with 2-stage **Freeze-then-Readback** capture and full SDR / 10-bit ACM / HDR format support.
 //!
-//! Captures the final Desktop Window Manager (DWM) compositor output directly from the GPU,
-//! guaranteeing 100% WYSIWYG capture of:
-//! - Windows 11 modern WinUI 3 / XAML Acrylic right-click context menus (`PopupHost`,
-//!   `Microsoft.UI.Content.PopupWindowSiteBridge`, `WS_EX_NOREDIRECTIONBITMAP`)
-//! - Classic Win32 `#32768` context menus, submenus, tooltips, and ComboBox popups
-//! - Browser/Electron/Office dropdowns, Start menu flyouts, and layered windows (`WS_EX_LAYERED`)
-//! - `WDA_EXCLUDEFROMCAPTURE` (GuideSlide's own recording toolbar stays invisible!)
-//!
-//! Falls back transparently to GDI `CreateDIBSection` + `BitBlt(SRCCOPY | CAPTUREBLT)` when
-//! DXGI is unavailable (RDP sessions, HDR non-BGRA8 formats, rotated monitors, or mode switches).
+//! Why 2-stage Freeze-then-Readback matters on 4K (3840x2160) 120Hz Windows 11 desktops:
+//! - Stage 1 (BEFORE `CallNextHookEx`): GPU-to-GPU `CopyResource` freezes the exact DWM-composited
+//!   framebuffer — including Windows 11 modern WinUI 3 / XAML Acrylic right-click context menus
+//!   (`PopupHost`, `Xaml_WindowedPopupClass`, `WS_EX_NOREDIRECTIONBITMAP`) — in ~1–4 ms!
+//! - Stage 2 (AFTER `CallNextHookEx`, off the hook thread): CPU `Map()` + pixel format conversion
+//!   runs with ZERO hook-timeout pressure so pre-click frames are NEVER dropped on 4K displays!
+//! - Supports `B8G8R8A8_UNORM` (SDR), `R8G8B8A8_UNORM`, `R10G10B10A2_UNORM` (Windows 11 10-bit /
+//!   Auto Color Management), and `R16G16B16A16_FLOAT` (Windows 11 HDR via 64KB LUT f16->sRGB)!
+
+use std::sync::OnceLock;
+
+/// Pure, unit-testable helper validating whether a DXGI `AcquireNextFrame` metadata tuple
+/// represents a populated desktop image (vs a cursor-only update that would yield an all-black frame).
+pub fn dxgi_frame_has_desktop_image(last_present_time: i64, accumulated_frames: u32) -> bool {
+    last_present_time != 0 || accumulated_frames > 0
+}
+
+/// Converts IEEE-754 binary16 (half-float) bit pattern to `f32`.
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let mant = (bits & 0x03FF) as u32;
+
+    let f_bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            // Subnormal half-float -> normalize
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            let f_exp = ((e + 127) as u32) << 23;
+            (sign << 31) | f_exp | (m << 13)
+        }
+    } else if exp == 31 {
+        // Inf / NaN -> treat as saturated / zero safely
+        (sign << 31) | (0xFF << 23) | (mant << 13)
+    } else {
+        let f_exp = ((exp - 15 + 127) as u32) << 23;
+        (sign << 31) | f_exp | (mant << 13)
+    };
+    f32::from_bits(f_bits)
+}
+
+/// Fast 64 KB lookup table mapping every IEEE-754 f16 scRGB linear value directly to sRGB `u8`.
+/// Avoids 25 million `powf()` calls per 4K HDR frame (~6ms instead of ~200ms!).
+fn f16_scrgb_to_srgb_lut() -> &'static [u8; 65536] {
+    static LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = vec![0u8; 65536].into_boxed_slice();
+        for i in 0..65536usize {
+            let v = f16_bits_to_f32(i as u16);
+            let u = if !v.is_finite() || v <= 0.0 {
+                0u8
+            } else {
+                let lin = v.clamp(0.0, 1.0);
+                let srgb = if lin <= 0.0031308 {
+                    12.92 * lin
+                } else {
+                    1.055 * lin.powf(1.0 / 2.4) - 0.055
+                };
+                (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+            table[i] = u;
+        }
+        table.try_into().expect("65536-byte LUT")
+    })
+}
+
+/// Pure, unit-testable row converter: `R10G10B10A2_UNORM` (4 bytes/px) -> tightly-packed `BGRA8`.
+pub fn convert_r10g10b10a2_to_bgra8(src: &[u8], width: usize, height: usize, pitch: usize) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let row = &src[y * pitch..y * pitch + width * 4];
+        let dst_row = &mut out[y * width * 4..(y + 1) * width * 4];
+        for (px_in, px_out) in row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            let v = u32::from_le_bytes([px_in[0], px_in[1], px_in[2], px_in[3]]);
+            let r = ((v & 0x3FF) >> 2) as u8;
+            let g = (((v >> 10) & 0x3FF) >> 2) as u8;
+            let b = (((v >> 20) & 0x3FF) >> 2) as u8;
+            px_out[0] = b;
+            px_out[1] = g;
+            px_out[2] = r;
+            px_out[3] = 255;
+        }
+    }
+    out
+}
+
+/// Pure, unit-testable row converter: `R8G8B8A8_UNORM` (4 bytes/px) -> tightly-packed `BGRA8`.
+pub fn convert_rgba8_to_bgra8(src: &[u8], width: usize, height: usize, pitch: usize) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let row = &src[y * pitch..y * pitch + width * 4];
+        let dst_row = &mut out[y * width * 4..(y + 1) * width * 4];
+        for (px_in, px_out) in row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            px_out[0] = px_in[2];
+            px_out[1] = px_in[1];
+            px_out[2] = px_in[0];
+            px_out[3] = 255;
+        }
+    }
+    out
+}
+
+/// Pure, unit-testable row converter: `R16G16B16A16_FLOAT` HDR (8 bytes/px) -> tightly-packed `BGRA8`.
+pub fn convert_rgba16f_to_bgra8(src: &[u8], width: usize, height: usize, pitch: usize) -> Vec<u8> {
+    let lut = f16_scrgb_to_srgb_lut();
+    let mut out = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let row = &src[y * pitch..y * pitch + width * 8];
+        let dst_row = &mut out[y * width * 4..(y + 1) * width * 4];
+        for (px_in, px_out) in row.chunks_exact(8).zip(dst_row.chunks_exact_mut(4)) {
+            let r_bits = u16::from_le_bytes([px_in[0], px_in[1]]) as usize;
+            let g_bits = u16::from_le_bytes([px_in[2], px_in[3]]) as usize;
+            let b_bits = u16::from_le_bytes([px_in[4], px_in[5]]) as usize;
+            px_out[0] = lut[b_bits];
+            px_out[1] = lut[g_bits];
+            px_out[2] = lut[r_bits];
+            px_out[3] = 255;
+        }
+    }
+    out
+}
 
 #[cfg(windows)]
 mod imp {
+    use super::{
+        convert_r10g10b10a2_to_bgra8, convert_rgba16f_to_bgra8, convert_rgba8_to_bgra8,
+        dxgi_frame_has_desktop_image,
+    };
     use crate::capture::screen::{MonitorRect, RawBgraFrame};
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -26,11 +149,14 @@ mod imp {
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_USAGE_STAGING,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
-        DXGI_SAMPLE_DESC,
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_MODE_ROTATION_IDENTITY,
+        DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
@@ -83,14 +209,34 @@ mod imp {
         }
     }
 
-    struct MonitorDuplicator {
-        _device: ID3D11Device,
-        context: ID3D11DeviceContext,
-        dupl: IDXGIOutputDuplication,
+    fn is_supported_format(fmt: DXGI_FORMAT) -> bool {
+        matches!(
+            fmt,
+            DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                | DXGI_FORMAT_R8G8B8A8_UNORM
+                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                | DXGI_FORMAT_R10G10B10A2_UNORM
+                | DXGI_FORMAT_R16G16B16A16_FLOAT
+        )
+    }
+
+    struct SurfacePair {
+        latest_gpu: ID3D11Texture2D,
         staging: ID3D11Texture2D,
         width: u32,
         height: u32,
+        format: DXGI_FORMAT,
+    }
+
+    struct MonitorDuplicator {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        dupl: IDXGIOutputDuplication,
+        surfaces: Option<SurfacePair>,
         has_valid_frame: bool,
+        expected_w: u32,
+        expected_h: u32,
     }
 
     // All D3D11/DXGI access is serialized behind `DXGI_POOL`'s single Mutex so only one thread
@@ -197,35 +343,67 @@ mod imp {
                     .DuplicateOutput(&device)
                     .map_err(|e| DxgiCaptureError::Api(format!("DuplicateOutput: {e}")))?;
 
-                let dupl_desc = dupl.GetDesc();
-                if dupl_desc.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-                    // HDR (R16G16B16A16_FLOAT / R10G10B10A2): let GDI CAPTUREBLT tonemap cleanly to SDR!
-                    return Err(DxgiCaptureError::Unsupported("non-BGRA8/HDR format"));
-                }
-                let width = dupl_desc.ModeDesc.Width;
-                let height = dupl_desc.ModeDesc.Height;
-                if width == 0
-                    || height == 0
-                    || width != monitor.width as u32
-                    || height != monitor.height as u32
-                {
-                    return Err(DxgiCaptureError::Unsupported("dimension mismatch"));
-                }
+                Ok(Self {
+                    device,
+                    context,
+                    dupl,
+                    surfaces: None,
+                    has_valid_frame: false,
+                    expected_w: monitor.width as u32,
+                    expected_h: monitor.height as u32,
+                })
+            }
+        }
 
-                let staging_desc = D3D11_TEXTURE2D_DESC {
-                    Width: width,
-                    Height: height,
+        fn ensure_surfaces(
+            device: &ID3D11Device,
+            surfaces: &mut Option<SurfacePair>,
+            expected_w: u32,
+            expected_h: u32,
+            tex_desc: &D3D11_TEXTURE2D_DESC,
+        ) -> Result<(), DxgiCaptureError> {
+            if tex_desc.Width != expected_w || tex_desc.Height != expected_h {
+                return Err(DxgiCaptureError::Unsupported("texture dimension mismatch"));
+            }
+            if !is_supported_format(tex_desc.Format) {
+                return Err(DxgiCaptureError::Unsupported("unsupported DXGI format"));
+            }
+            let needs_create = surfaces.as_ref().map_or(true, |s| {
+                s.width != tex_desc.Width
+                    || s.height != tex_desc.Height
+                    || s.format != tex_desc.Format
+            });
+            if !needs_create {
+                return Ok(());
+            }
+
+            unsafe {
+                let gpu_desc = D3D11_TEXTURE2D_DESC {
+                    Width: tex_desc.Width,
+                    Height: tex_desc.Height,
                     MipLevels: 1,
                     ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Format: tex_desc.Format,
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,
                     },
-                    Usage: D3D11_USAGE_STAGING,
+                    Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    CPUAccessFlags: 0,
                     MiscFlags: 0,
+                };
+                let mut latest_gpu: Option<ID3D11Texture2D> = None;
+                device
+                    .CreateTexture2D(&gpu_desc, None, Some(&mut latest_gpu))
+                    .map_err(|e| DxgiCaptureError::Api(format!("CreateTexture2D gpu: {e}")))?;
+                let latest_gpu =
+                    latest_gpu.ok_or(DxgiCaptureError::Api("null gpu texture".into()))?;
+
+                let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Usage: D3D11_USAGE_STAGING,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..gpu_desc
                 };
                 let mut staging: Option<ID3D11Texture2D> = None;
                 device
@@ -234,22 +412,19 @@ mod imp {
                 let staging =
                     staging.ok_or(DxgiCaptureError::Api("null staging texture".into()))?;
 
-                Ok(Self {
-                    _device: device,
-                    context,
-                    dupl,
+                *surfaces = Some(SurfacePair {
+                    latest_gpu,
                     staging,
-                    width,
-                    height,
-                    has_valid_frame: false,
-                })
+                    width: tex_desc.Width,
+                    height: tex_desc.Height,
+                    format: tex_desc.Format,
+                });
+                Ok(())
             }
         }
 
-        /// Attempts one `AcquireNextFrame(timeout_ms)`.
-        /// Distinguishes real desktop presents (`LastPresentTime != 0 || AccumulatedFrames > 0`),
-        /// pointer-only updates (never treated as valid initial desktop pixels!), and timeouts.
-        fn poll_once(&mut self, timeout_ms: u32) -> Result<PollOutcome, DxgiCaptureError> {
+        /// GPU-only update (`~0.2ms` VRAM->VRAM `CopyResource` into `latest_gpu`, ZERO CPU Map!).
+        fn poll_into_latest_gpu(&mut self, timeout_ms: u32) -> Result<PollOutcome, DxgiCaptureError> {
             unsafe {
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut desktop_res: Option<IDXGIResource> = None;
@@ -259,9 +434,7 @@ mod imp {
                 {
                     Ok(()) => {
                         let _lease = FrameLease(&self.dupl);
-                        // CRITICAL: ignore pointer-only updates (`LastPresentTime == 0 && AccumulatedFrames == 0`)
-                        // so we NEVER capture an uninitialized all-black desktop surface!
-                        if !super::dxgi_frame_has_desktop_image(
+                        if !dxgi_frame_has_desktop_image(
                             frame_info.LastPresentTime,
                             frame_info.AccumulatedFrames,
                         ) {
@@ -273,8 +446,19 @@ mod imp {
                         let desktop_tex: ID3D11Texture2D = res.cast().map_err(|e| {
                             DxgiCaptureError::Api(format!("cast ID3D11Texture2D: {e}"))
                         })?;
-                        self.context.CopyResource(&self.staging, &desktop_tex);
-                        self.has_valid_frame = true;
+                        let mut td = D3D11_TEXTURE2D_DESC::default();
+                        desktop_tex.GetDesc(&mut td);
+                        Self::ensure_surfaces(
+                            &self.device,
+                            &mut self.surfaces,
+                            self.expected_w,
+                            self.expected_h,
+                            &td,
+                        )?;
+                        if let Some(ref s) = self.surfaces {
+                            self.context.CopyResource(&s.latest_gpu, &desktop_tex);
+                            self.has_valid_frame = true;
+                        }
                         Ok(PollOutcome::DesktopUpdated)
                     }
                     Err(e) => {
@@ -294,80 +478,97 @@ mod imp {
             }
         }
 
-        fn warmup(&mut self) -> Result<(), DxgiCaptureError> {
-            let deadline = Instant::now() + Duration::from_millis(32);
-            while !self.has_valid_frame && Instant::now() < deadline {
-                if self.poll_once(14)? == PollOutcome::DesktopUpdated {
-                    break;
-                }
-            }
-            Ok(())
-        }
-
-        fn grab(&mut self, monitor: MonitorRect) -> Result<RawBgraFrame, DxgiCaptureError> {
+        /// Stage 1 (called BEFORE `CallNextHookEx`, ~1-4ms!):
+        /// Catches the freshest DWM desktop present (e.g. open Windows 11 right-click menu + hover!)
+        /// and freezes it into `staging` via a GPU-only `CopyResource` + `Flush()`.
+        /// ZERO 33MB CPU Map happens here, so hooks unblock almost instantaneously!
+        fn freeze_for_readback(&mut self) -> Result<(), DxgiCaptureError> {
             if !self.has_valid_frame {
-                // Brand-new duplicator: wait briefly (<=28ms) for first real DWM present;
-                // if screen is 100% static, return `NoFrameYet` so GDI CAPTUREBLT handles it without delay!
-                let deadline = Instant::now() + Duration::from_millis(28);
+                let deadline = Instant::now() + Duration::from_millis(24);
                 while !self.has_valid_frame && Instant::now() < deadline {
-                    if self.poll_once(12)? == PollOutcome::DesktopUpdated {
+                    if self.poll_into_latest_gpu(10)? == PollOutcome::DesktopUpdated {
                         break;
                     }
                 }
                 if !self.has_valid_frame {
                     return Err(DxgiCaptureError::NoFrameYet);
                 }
-            } else {
-                // Warm duplicator: catch any pending DWM present (e.g. freshly opened right-click menu or hover!)
-                if self.poll_once(8)? == PollOutcome::PointerOnly {
-                    let _ = self.poll_once(6)?;
-                }
+            } else if self.poll_into_latest_gpu(4)? == PollOutcome::PointerOnly {
+                let _ = self.poll_into_latest_gpu(4)?;
             }
 
-            // Drain up to 2 immediate queued presents so we NEVER lag behind a just-painted menu/hover!
+            // Drain up to 2 immediate queued presents so we NEVER lag 1 frame behind a menu/hover
             for _ in 0..2 {
-                if self.poll_once(0)? == PollOutcome::Timeout {
+                if self.poll_into_latest_gpu(0)? == PollOutcome::Timeout {
                     break;
                 }
             }
 
-            // Copy staging texture from GPU-readable system memory into tightly-packed RawBgraFrame
+            let Some(ref s) = self.surfaces else {
+                return Err(DxgiCaptureError::NoFrameYet);
+            };
+            unsafe {
+                self.context.CopyResource(&s.staging, &s.latest_gpu);
+                self.context.Flush();
+            }
+            Ok(())
+        }
+
+        /// Stage 2 (called AFTER `CallNextHookEx` unblocked!):
+        /// Maps the already-frozen `staging` texture and converts SDR / 10-bit / HDR -> `RawBgraFrame`.
+        fn readback_frozen(&mut self, monitor: MonitorRect) -> Result<RawBgraFrame, DxgiCaptureError> {
+            let Some(ref s) = self.surfaces else {
+                return Err(DxgiCaptureError::NoFrameYet);
+            };
             unsafe {
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
-                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .Map(&s.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .map_err(|e| DxgiCaptureError::Api(format!("Map staging: {e}")))?;
                 let _unmap = MapGuard {
                     context: &self.context,
-                    tex: &self.staging,
+                    tex: &s.staging,
                 };
 
-                let w = self.width as usize;
-                let h = self.height as usize;
-                let row_bytes = w * 4;
+                let w = s.width as usize;
+                let h = s.height as usize;
                 let pitch = mapped.RowPitch as usize;
+                let bpp = if s.format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
+                let row_bytes = w * bpp;
                 if mapped.pData.is_null() || pitch < row_bytes {
                     return Err(DxgiCaptureError::Api("invalid staging RowPitch".into()));
                 }
 
-                let mut bgra = vec![0u8; row_bytes * h];
-                let src = mapped.pData as *const u8;
-                if pitch == row_bytes {
-                    std::ptr::copy_nonoverlapping(src, bgra.as_mut_ptr(), bgra.len());
-                } else {
-                    for y in 0..h {
-                        std::ptr::copy_nonoverlapping(
-                            src.add(y * pitch),
-                            bgra.as_mut_ptr().add(y * row_bytes),
-                            row_bytes,
-                        );
+                let src_slice = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h);
+                let bgra = match s.format {
+                    DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                        let mut out = vec![0u8; w * h * 4];
+                        if pitch == row_bytes {
+                            out.copy_from_slice(&src_slice[..w * h * 4]);
+                        } else {
+                            for y in 0..h {
+                                out[y * row_bytes..(y + 1) * row_bytes]
+                                    .copy_from_slice(&src_slice[y * pitch..y * pitch + row_bytes]);
+                            }
+                        }
+                        out
                     }
-                }
+                    DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                        convert_rgba8_to_bgra8(src_slice, w, h, pitch)
+                    }
+                    DXGI_FORMAT_R10G10B10A2_UNORM => {
+                        convert_r10g10b10a2_to_bgra8(src_slice, w, h, pitch)
+                    }
+                    DXGI_FORMAT_R16G16B16A16_FLOAT => {
+                        convert_rgba16f_to_bgra8(src_slice, w, h, pitch)
+                    }
+                    _ => return Err(DxgiCaptureError::Unsupported("unexpected DXGI format")),
+                };
 
                 Ok(RawBgraFrame {
                     bgra,
-                    width: self.width,
-                    height: self.height,
+                    width: s.width,
+                    height: s.height,
                     monitor,
                 })
             }
@@ -376,7 +577,6 @@ mod imp {
 
     struct DxgiPool {
         monitors: HashMap<MonitorKey, MonitorDuplicator>,
-        /// Backoff per monitor if DXGI creation fails (e.g. RDP/HDR/rotated) so we don't retry every click.
         failed_until: HashMap<MonitorKey, Instant>,
     }
 
@@ -416,25 +616,57 @@ mod imp {
                 .ok_or(DxgiCaptureError::Unsupported("missing entry"))
         }
 
-        fn warmup(&mut self, monitor: MonitorRect) {
+        fn pump_once(&mut self, monitor: MonitorRect, timeout_ms: u32) -> bool {
             let key = MonitorKey::from(monitor);
-            if let Ok(dupl) = self.ensure_duplicator(monitor) {
-                if matches!(dupl.warmup(), Err(DxgiCaptureError::AccessLost)) {
+            let Ok(dupl) = self.ensure_duplicator(monitor) else {
+                return false;
+            };
+            match dupl.poll_into_latest_gpu(timeout_ms) {
+                Ok(_) => true,
+                Err(DxgiCaptureError::AccessLost) => {
                     self.monitors.remove(&key);
+                    false
                 }
+                Err(_) => false,
             }
         }
 
-        fn capture(&mut self, monitor: MonitorRect) -> Result<RawBgraFrame, DxgiCaptureError> {
+        /// Runs Stage 1 (fast GPU freeze), calls `on_frozen()` IMMEDIATELY to unblock `CallNextHookEx`,
+        /// and then performs Stage 2 (CPU readback) completely off the hook critical path!
+        fn capture_two_stage<F>(
+            &mut self,
+            monitor: MonitorRect,
+            on_frozen: F,
+        ) -> Result<RawBgraFrame, DxgiCaptureError>
+        where
+            F: FnOnce(),
+        {
             let key = MonitorKey::from(monitor);
-            let res = {
+            let freeze_res = {
                 let dupl = self.ensure_duplicator(monitor)?;
-                dupl.grab(monitor)
+                dupl.freeze_for_readback()
             };
-            if matches!(res, Err(DxgiCaptureError::AccessLost)) {
+            if let Err(e) = freeze_res {
+                if matches!(e, DxgiCaptureError::AccessLost) {
+                    self.monitors.remove(&key);
+                }
+                return Err(e);
+            }
+            // GPU staging texture NOW holds the exact pre-click DWM screen (with right-click menu!).
+            // Unblock the mouse/keyboard hook IMMEDIATELY before doing the 33MB CPU Map/copy!
+            on_frozen();
+
+            let read_res = {
+                let dupl = self
+                    .monitors
+                    .get_mut(&key)
+                    .ok_or(DxgiCaptureError::AccessLost)?;
+                dupl.readback_frozen(monitor)
+            };
+            if matches!(read_res, Err(DxgiCaptureError::AccessLost)) {
                 self.monitors.remove(&key);
             }
-            res
+            read_res
         }
 
         fn clear(&mut self) {
@@ -449,17 +681,28 @@ mod imp {
         DXGI_POOL.get_or_init(|| Mutex::new(DxgiPool::new()))
     }
 
-    pub fn warmup_monitor(monitor: MonitorRect) {
+    /// Background live pump tick: keeps `latest_gpu` continuously up-to-date (~0.2ms GPU-only copy,
+    /// zero CPU readback) whenever DWM presents a frame (like opening a right-click menu!).
+    pub fn pump_monitor_gpu(monitor: MonitorRect, timeout_ms: u32) -> bool {
         if let Ok(mut p) = pool().lock() {
-            p.warmup(monitor);
+            p.pump_once(monitor, timeout_ms)
+        } else {
+            false
         }
     }
 
-    pub fn capture_monitor_raw_bgra(monitor: MonitorRect) -> Result<RawBgraFrame, String> {
+    pub fn capture_monitor_two_stage<F>(
+        monitor: MonitorRect,
+        on_frozen: F,
+    ) -> Result<RawBgraFrame, String>
+    where
+        F: FnOnce(),
+    {
         let mut p = pool()
             .lock()
             .map_err(|_| "DXGI pool mutex poisoned".to_string())?;
-        p.capture(monitor).map_err(|e| e.to_string())
+        p.capture_two_stage(monitor, on_frozen)
+            .map_err(|e| e.to_string())
     }
 
     pub fn shutdown_pool() {
@@ -470,27 +713,26 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{capture_monitor_raw_bgra, shutdown_pool, warmup_monitor};
+pub use imp::{capture_monitor_two_stage, pump_monitor_gpu, shutdown_pool};
 
 #[cfg(not(windows))]
-pub fn warmup_monitor(_monitor: crate::capture::screen::MonitorRect) {}
+pub fn pump_monitor_gpu(_monitor: crate::capture::screen::MonitorRect, _timeout_ms: u32) -> bool {
+    false
+}
 
 #[cfg(not(windows))]
-pub fn capture_monitor_raw_bgra(
+pub fn capture_monitor_two_stage<F>(
     _monitor: crate::capture::screen::MonitorRect,
-) -> Result<crate::capture::screen::RawBgraFrame, String> {
+    _on_frozen: F,
+) -> Result<crate::capture::screen::RawBgraFrame, String>
+where
+    F: FnOnce(),
+{
     Err("DXGI only available on Windows".to_string())
 }
 
 #[cfg(not(windows))]
 pub fn shutdown_pool() {}
-
-/// Pure, unit-testable helper validating whether a DXGI `AcquireNextFrame` metadata tuple
-/// represents a populated desktop image (vs a cursor-only update that would yield an all-black frame).
-#[allow(dead_code)]
-pub fn dxgi_frame_has_desktop_image(last_present_time: i64, accumulated_frames: u32) -> bool {
-    last_present_time != 0 || accumulated_frames > 0
-}
 
 #[cfg(test)]
 mod tests {
@@ -502,6 +744,35 @@ mod tests {
         assert!(dxgi_frame_has_desktop_image(123456, 0));
         assert!(dxgi_frame_has_desktop_image(0, 1));
         assert!(dxgi_frame_has_desktop_image(999, 2));
+    }
+
+    #[test]
+    fn dxgi_converts_rgba8_10bit_acm_and_hdr_16f_formats_accurately() {
+        // 1. RGBA8 -> BGRA8 with row padding
+        let rgba_padded = [
+            220u8, 120, 40, 255, 10, 20, 30, 255, 0, 0, 0, 0, // row 0 (pitch 12)
+            50, 100, 150, 255, 255, 0, 128, 255, 0, 0, 0, 0, // row 1
+        ];
+        let bgra = convert_rgba8_to_bgra8(&rgba_padded, 2, 2, 12);
+        assert_eq!(&bgra[0..4], &[40, 120, 220, 255]);
+        assert_eq!(&bgra[12..16], &[128, 0, 255, 255]);
+
+        // 2. R10G10B10A2_UNORM (10-bit Windows 11 ACM): R=1023, G=512, B=256
+        let packed: u32 = 1023 | (512 << 10) | (256 << 20) | (3 << 30);
+        let bgra10 = convert_r10g10b10a2_to_bgra8(&packed.to_le_bytes(), 1, 1, 4);
+        assert_eq!(bgra10, vec![64, 128, 255, 255]);
+
+        // 3. R16G16B16A16_FLOAT (Windows 11 HDR scRGB): R=1.0 (0x3C00), G=0.214 (~sRGB 128, 0x32DA), B=0.0 (0x0000)
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&0x3C00u16.to_le_bytes()); // R = 1.0 -> 255
+        hdr.extend_from_slice(&0x32DAu16.to_le_bytes()); // G ~ 0.214 -> ~127
+        hdr.extend_from_slice(&0x0000u16.to_le_bytes()); // B = 0.0 -> 0
+        hdr.extend_from_slice(&0x3C00u16.to_le_bytes()); // A = 1.0 -> 255
+        let bgra_hdr = convert_rgba16f_to_bgra8(&hdr, 1, 1, 8);
+        assert_eq!(bgra_hdr[0], 0);
+        assert!((120..=135).contains(&bgra_hdr[1]), "expected ~127 got {}", bgra_hdr[1]);
+        assert_eq!(bgra_hdr[2], 255);
+        assert_eq!(bgra_hdr[3], 255);
     }
 
     #[test]

@@ -136,14 +136,29 @@ pub fn capture_foreground_monitor() -> Result<CapturedScreen, String> {
 
 /// Ultra-fast raw BGRA capture of the foreground monitor (defers RGBA swizzle to worker thread).
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn capture_foreground_raw_bgra() -> Result<RawBgraFrame, String> {
     capture_rect_raw_bgra(foreground_monitor_rect())
 }
 
-/// Ultra-fast raw BGRA capture of the monitor containing screen point `(x, y)`.
+/// 2-stage pre-commit capture of the foreground monitor:
+/// invokes `on_frozen()` IMMEDIATELY after GPU/DWM pixels are frozen (BEFORE `CallNextHookEx`),
+/// then completes the 33MB 4K CPU readback completely off the hook thread!
 #[cfg(windows)]
-pub fn capture_monitor_at_raw_bgra(x: i32, y: i32) -> Result<RawBgraFrame, String> {
-    capture_rect_raw_bgra(get_monitor_rect_at(x, y))
+pub fn capture_foreground_two_stage<F>(on_frozen: F) -> Result<RawBgraFrame, String>
+where
+    F: FnOnce(),
+{
+    capture_rect_two_stage(foreground_monitor_rect(), on_frozen)
+}
+
+/// 2-stage pre-commit capture of the monitor at `(x, y)`.
+#[cfg(windows)]
+pub fn capture_monitor_at_two_stage<F>(x: i32, y: i32, on_frozen: F) -> Result<RawBgraFrame, String>
+where
+    F: FnOnce(),
+{
+    capture_rect_two_stage(get_monitor_rect_at(x, y), on_frozen)
 }
 
 /// Fast Win32 window snapshot captured BEFORE `CallNextHookEx` delivers a click/drop (~0.1ms).
@@ -627,25 +642,96 @@ pub fn focused_caret_rect(monitor: MonitorRect) -> Option<crate::model::NormRect
     }
 }
 
-/// Captures the full DWM-composited desktop for `monitor`:
-/// 1. Primary: GPU-composited **DXGI Desktop Duplication** (`IDXGIOutput1::DuplicateOutput`),
-///    capturing 100% of Windows 11 modern WinUI 3 / XAML Acrylic right-click context menus,
-///    `WS_EX_NOREDIRECTIONBITMAP` popups, tooltips, dropdowns, and layered windows in ~5–12ms!
-/// 2. Fallback: Single-copy GDI **`CreateDIBSection` + `BitBlt(SRCCOPY | CAPTUREBLT)` + `GdiFlush()`**
-///    (explicitly includes `WS_EX_LAYERED` right-click menus & popups, handles HDR/RDP/rotated monitors).
+/// Persistent reusable GDI `CreateDIBSection` surface so 4K fallback captures NEVER allocate/free
+/// a 33MB DIB on every click — and can unblock the hook right after `BitBlt(SRCCOPY | CAPTUREBLT)`!
 #[cfg(windows)]
-pub fn capture_rect_raw_bgra(monitor: MonitorRect) -> Result<RawBgraFrame, String> {
-    if monitor.width <= 0 || monitor.height <= 0 {
-        return Err("Ongeldige schermresolutie.".to_string());
-    }
-    if let Ok(frame) = crate::capture::dxgi::capture_monitor_raw_bgra(monitor) {
-        return Ok(frame);
-    }
-    capture_rect_raw_bgra_gdi(monitor)
+struct CachedGdiDib {
+    hdc_mem: windows::Win32::Graphics::Gdi::HDC,
+    hdib: windows::Win32::Graphics::Gdi::HBITMAP,
+    old_obj: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    bits_ptr: *mut u8,
+    width: i32,
+    height: i32,
 }
 
 #[cfg(windows)]
-fn capture_rect_raw_bgra_gdi(monitor: MonitorRect) -> Result<RawBgraFrame, String> {
+unsafe impl Send for CachedGdiDib {}
+
+#[cfg(windows)]
+impl Drop for CachedGdiDib {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
+        unsafe {
+            if !self.hdc_mem.is_invalid() {
+                if !self.old_obj.is_invalid() {
+                    SelectObject(self.hdc_mem, self.old_obj);
+                }
+                let _ = DeleteDC(self.hdc_mem);
+            }
+            if !self.hdib.is_invalid() {
+                let _ = DeleteObject(self.hdib);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+static GDI_DIB_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedGdiDib>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub fn shutdown_gdi_cache() {
+    if let Some(m) = GDI_DIB_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn shutdown_gdi_cache() {}
+
+/// 2-stage DWM-composited desktop capture for `monitor`:
+/// 1. Primary: Live **DXGI Desktop Duplication** (`CopyResource` GPU freeze in ~1-4ms -> `on_frozen()`,
+///    then off-hook CPU readback supporting SDR / 10-bit ACM / HDR!).
+/// 2. Fallback: Persistent reusable GDI **`CreateDIBSection` + `BitBlt(SRCCOPY | CAPTUREBLT)` + `GdiFlush()`**
+///    (calls `on_frozen()` right after `BitBlt` so `CallNextHookEx` doesn't wait for the 33MB `to_vec()`!).
+#[cfg(windows)]
+pub fn capture_rect_two_stage<F>(monitor: MonitorRect, on_frozen: F) -> Result<RawBgraFrame, String>
+where
+    F: FnOnce(),
+{
+    if monitor.width <= 0 || monitor.height <= 0 {
+        return Err("Ongeldige schermresolutie.".to_string());
+    }
+    let mut on_frozen = Some(on_frozen);
+    let mut notify_once = || {
+        if let Some(cb) = on_frozen.take() {
+            cb();
+        }
+    };
+    if let Ok(frame) = crate::capture::dxgi::capture_monitor_two_stage(monitor, &mut notify_once) {
+        return Ok(frame);
+    }
+    let res = capture_rect_raw_bgra_gdi_two_stage(monitor, &mut notify_once);
+    notify_once();
+    res
+}
+
+/// Captures the full DWM-composited desktop for `monitor` synchronously.
+#[cfg(windows)]
+pub fn capture_rect_raw_bgra(monitor: MonitorRect) -> Result<RawBgraFrame, String> {
+    capture_rect_two_stage(monitor, || {})
+}
+
+#[cfg(windows)]
+fn capture_rect_raw_bgra_gdi_two_stage<F>(
+    monitor: MonitorRect,
+    on_frozen: &mut F,
+) -> Result<RawBgraFrame, String>
+where
+    F: FnMut(),
+{
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC,
@@ -668,12 +754,6 @@ fn capture_rect_raw_bgra_gdi(monitor: MonitorRect) -> Result<RawBgraFrame, Strin
             return Err("GetDC mislukt.".to_string());
         }
 
-        let hdc_mem = CreateCompatibleDC(hdc_screen);
-        if hdc_mem.is_invalid() {
-            ReleaseDC(HWND::default(), hdc_screen);
-            return Err("CreateCompatibleDC mislukt.".to_string());
-        }
-
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -687,15 +767,42 @@ fn capture_rect_raw_bgra_gdi(monitor: MonitorRect) -> Result<RawBgraFrame, Strin
             ..Default::default()
         };
 
-        // Fast single-copy path via CreateDIBSection (avoids second 33MB GetDIBits copy on 4K!)
-        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        if let Ok(hdib) =
-            CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-        {
-            if !hdib.is_invalid() && !bits_ptr.is_null() {
-                let old_obj = SelectObject(hdc_mem, hdib);
+        // Fast reusable single-copy path via cached CreateDIBSection (zero 33MB alloc/free per click!)
+        let cache_mutex = GDI_DIB_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut guard) = cache_mutex.lock() {
+            let needs_init = guard.as_ref().map_or(true, |c| c.width != w || c.height != h);
+            if needs_init {
+                *guard = None;
+                let hdc_mem = CreateCompatibleDC(hdc_screen);
+                if !hdc_mem.is_invalid() {
+                    let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                    if let Ok(hdib) =
+                        CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+                    {
+                        if !hdib.is_invalid() && !bits_ptr.is_null() {
+                            let old_obj = SelectObject(hdc_mem, hdib);
+                            *guard = Some(CachedGdiDib {
+                                hdc_mem,
+                                hdib,
+                                old_obj,
+                                bits_ptr: bits_ptr as *mut u8,
+                                width: w,
+                                height: h,
+                            });
+                        } else {
+                            if !hdib.is_invalid() {
+                                let _ = DeleteObject(hdib);
+                            }
+                            let _ = DeleteDC(hdc_mem);
+                        }
+                    } else {
+                        let _ = DeleteDC(hdc_mem);
+                    }
+                }
+            }
+            if let Some(ref dib) = *guard {
                 let blt_ok = BitBlt(
-                    hdc_mem,
+                    dib.hdc_mem,
                     0,
                     0,
                     w,
@@ -706,27 +813,27 @@ fn capture_rect_raw_bgra_gdi(monitor: MonitorRect) -> Result<RawBgraFrame, Strin
                     rop,
                 );
                 let _ = GdiFlush();
-                let byte_len = (w as usize) * (h as usize) * 4;
-                let bgra = if blt_ok.is_ok() {
-                    Some(std::slice::from_raw_parts(bits_ptr as *const u8, byte_len).to_vec())
-                } else {
-                    None
-                };
-                SelectObject(hdc_mem, old_obj);
-                let _ = DeleteObject(hdib);
-                if let Some(buf) = bgra {
-                    let _ = DeleteDC(hdc_mem);
-                    ReleaseDC(HWND::default(), hdc_screen);
+                ReleaseDC(HWND::default(), hdc_screen);
+                if blt_ok.is_ok() {
+                    // Pixels are NOW frozen in our private DIB memory! Unblock hook BEFORE 33MB memcpy!
+                    on_frozen();
+                    let byte_len = (w as usize) * (h as usize) * 4;
+                    let bgra = std::slice::from_raw_parts(dib.bits_ptr as *const u8, byte_len).to_vec();
                     return Ok(RawBgraFrame {
-                        bgra: buf,
+                        bgra,
                         width: w as u32,
                         height: h as u32,
                         monitor,
                     });
                 }
-            } else if !hdib.is_invalid() {
-                let _ = DeleteObject(hdib);
+                return Err("BitBlt (CAPTUREBLT) mislukt.".to_string());
             }
+        }
+
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        if hdc_mem.is_invalid() {
+            ReleaseDC(HWND::default(), hdc_screen);
+            return Err("CreateCompatibleDC mislukt.".to_string());
         }
 
         // Classic GDI fallback (also with `SRCCOPY | CAPTUREBLT`)
@@ -749,9 +856,13 @@ fn capture_rect_raw_bgra_gdi(monitor: MonitorRect) -> Result<RawBgraFrame, Strin
             monitor.top,
             rop,
         );
+        let _ = GdiFlush();
 
         // Win32 GetDIBits contract: hbm MUST NOT be selected into any DC during GetDIBits!
         SelectObject(hdc_mem, old_obj);
+        if blt_ok.is_ok() {
+            on_frozen();
+        }
 
         let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
         let lines = if blt_ok.is_ok() {
