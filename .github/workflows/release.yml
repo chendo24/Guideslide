@@ -36,8 +36,22 @@ jobs:
           RUSTFLAGS: "-C target-feature=+crt-static -C control-flow-guard=yes -C link-arg=/DYNAMICBASE -C link-arg=/HIGHENTROPYVA -C link-arg=/NXCOMPAT -C link-arg=/GUARD:CF"
           CFLAGS: "/guard:cf"
         run: |
-          cargo test --target x86_64-pc-windows-msvc
-          cargo test --target x86_64-pc-windows-msvc --features store-msix
+          $ErrorActionPreference = "Continue"
+          foreach ($cargoArgs in @(
+            @("test", "--target", "x86_64-pc-windows-msvc"),
+            @("test", "--target", "x86_64-pc-windows-msvc", "--features", "store-msix")
+          )) {
+            Write-Host ">>> cargo $($cargoArgs -join ' ')"
+            $out = & cargo @cargoArgs 2>&1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) {
+              $out | Select-String -Pattern "FAILED|panicked at|assertion|left:|right:|error\[|error:" |
+                Select-Object -First 12 |
+                ForEach-Object { Write-Host "::error::$($_.Line)" }
+              exit $code
+            }
+          }
 
       - name: Build single-file standalone Guideslide.exe (with CFG/ASLR/DEP)
         shell: pwsh

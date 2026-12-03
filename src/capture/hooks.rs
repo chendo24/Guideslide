@@ -675,6 +675,7 @@ impl PreCommitCaptureGate {
         Some(pending)
     }
 
+    #[cfg(test)]
     fn capture_freeze(
         &self,
         target: GateTarget,
