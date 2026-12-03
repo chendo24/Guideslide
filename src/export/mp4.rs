@@ -114,8 +114,14 @@ pub fn render_mp4_frames(
     for (s_idx, step) in project.steps.iter().enumerate() {
         let n_frames = step_frame_counts[s_idx];
         let step_num = s_idx + 1;
-        let mut settled_bg: Option<(RgbaImage, Option<(f32, f32)>, Option<NormRect>, u32, u32)> =
-            None;
+        let mut settled_bg: Option<(
+            RgbaImage,
+            Option<(f32, f32)>,
+            Option<(f32, f32)>,
+            Option<NormRect>,
+            u32,
+            u32,
+        )> = None;
         let mut stage_scratch = RgbaImage::new(1, 1);
 
         // Pre-render the static lower-third bar ONCE for this entire step!
@@ -153,23 +159,23 @@ pub fn render_mp4_frames(
                 let ripple_phase = (progress_in_step * 2.4).fract();
                 let zoom_settled = !has_zoom_anim || progress_in_step >= 0.45;
 
-                let (mapped_click, mapped_elem, ox, oy) = if zoom_settled {
+                let (mapped_click, mapped_drag_to, mapped_elem, ox, oy) = if zoom_settled {
                     if settled_bg.is_none() {
                         settled_bg = Some(build_zoomed_stage(src, step, 1.0, video_w, stage_h, filter));
                     }
-                    let (cached_img, mc, me, cox, coy) = settled_bg.as_ref().unwrap();
+                    let (cached_img, mc, md, me, cox, coy) = settled_bg.as_ref().unwrap();
                     if stage_scratch.dimensions() != cached_img.dimensions() {
                         stage_scratch = cached_img.clone();
                     } else {
                         stage_scratch.as_mut().copy_from_slice(cached_img.as_raw());
                     }
-                    (*mc, *me, *cox, *coy)
+                    (*mc, *md, *me, *cox, *coy)
                 } else {
                     let ease = ease_out_cubic((progress_in_step / 0.45).min(1.0));
-                    let (built_img, mc, me, cox, coy) =
+                    let (built_img, mc, md, me, cox, coy) =
                         build_zoomed_stage(src, step, ease, video_w, stage_h, filter);
                     stage_scratch = built_img;
-                    (mc, me, cox, coy)
+                    (mc, md, me, cox, coy)
                 };
 
                 draw_step_annotations(
@@ -177,6 +183,7 @@ pub fn render_mp4_frames(
                     step,
                     step_num,
                     mapped_click,
+                    mapped_drag_to,
                     mapped_elem,
                     &project.branding,
                     fonts,
@@ -749,7 +756,7 @@ fn build_zoomed_stage(
     video_w: u32,
     stage_h: u32,
     filter: imageops::FilterType,
-) -> (RgbaImage, Option<(f32, f32)>, Option<NormRect>, u32, u32) {
+) -> (RgbaImage, Option<(f32, f32)>, Option<(f32, f32)>, Option<NormRect>, u32, u32) {
     let orig_w = src.width().max(1);
     let orig_h = src.height().max(1);
     let target_crop = compute_crop_box(step, orig_w, orig_h);
@@ -799,13 +806,16 @@ fn build_zoomed_stage(
     let mapped_click = step
         .click_pos
         .map(|(nx, ny)| cur_crop.map_point(nx, ny, orig_w, orig_h));
+    let mapped_drag_to = step
+        .drag_to_pos
+        .map(|(nx, ny)| cur_crop.map_point(nx, ny, orig_w, orig_h));
     let mapped_elem = step
         .ui_info
         .element_rect
         .and_then(|r| cur_crop.map_rect(r, orig_w, orig_h));
     let ox = video_w.saturating_sub(resized.width()) / 2;
     let oy = stage_h.saturating_sub(resized.height()) / 2;
-    (resized, mapped_click, mapped_elem, ox, oy)
+    (resized, mapped_click, mapped_drag_to, mapped_elem, ox, oy)
 }
 
 fn fit_text_width(fonts: &FontSet, bold: bool, size: f32, text: &str, max_w: f32) -> String {
@@ -873,7 +883,7 @@ mod tests {
         step.click_pos = Some((0.95, 0.95));
         step.zoom_level = 2.0;
 
-        let (img, _, _, _, _) =
+        let (img, _, _, _, _, _) =
             build_zoomed_stage(&tiny, &step, 1.0, 1280, 588, imageops::FilterType::Triangle);
         assert!(img.width() >= 1 && img.height() >= 1);
     }

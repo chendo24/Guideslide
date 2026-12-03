@@ -278,7 +278,16 @@ fn export_pptx_to_file(
                 return Ok(None);
             };
             let rgba = dyn_img.to_rgba8();
-            let rendered = render_step_image(&rgba, step, idx + 1, &project.branding, fonts, false);
+            let bake_drag_annotations =
+                step.show_click_indicator && step.click_pos.is_some() && step.drag_to_pos.is_some();
+            let rendered = render_step_image(
+                &rgba,
+                step,
+                idx + 1,
+                &project.branding,
+                fonts,
+                bake_drag_annotations,
+            );
             let mut png_bytes = Vec::new();
             let enc = PngEncoder::new_with_quality(
                 Cursor::new(&mut png_bytes),
@@ -649,8 +658,11 @@ fn build_step_slide_xml(
         ));
         next_id += 1;
 
+        let baked_drag =
+            step.show_click_indicator && click_pos.is_some() && step.drag_to_pos.is_some();
+
         // Native editable rounded field highlight (`Kader`) + step number badge!
-        if step.should_show_field_highlight() {
+        if !baked_drag && step.should_show_field_highlight() {
             let box_rect = elem_rect.or_else(|| {
                 if step.kind == StepKind::TypeText {
                     click_pos.map(|(cx, cy)| {
@@ -732,7 +744,7 @@ fn build_step_slide_xml(
         }
 
         // Native editable click ring (white outer halo + accent ring!) + step number badge
-        if step.show_click_indicator {
+        if !baked_drag && step.show_click_indicator {
             if let Some((cx_n, cy_n)) = click_pos {
                 let outer_r = 185_000i64;
                 let cx = (pic_x + (cx_n as f64 * pic_w as f64).round() as i64)

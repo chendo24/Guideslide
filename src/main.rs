@@ -189,6 +189,23 @@ fn run_export_selftest(out_dir: &std::path::Path, skip_mp4: bool) -> Result<(), 
     let project_dir = out_dir.join("demo-project");
     let mut project = sample::create_demo_project(&project_dir, model::BrandingConfig::default())?;
 
+    // Also exercise DragDrop arrow rendering across PDF, DOCX, PPTX, HTML, .guideslide, and MP4!
+    if let Some(last) = project.steps.last().cloned() {
+        let mut drag_step = last;
+        drag_step.id = uuid::Uuid::new_v4().to_string();
+        drag_step.kind = model::StepKind::DragDrop;
+        drag_step.title = "Sleep 'Facturen' naar 'Archief'".to_string();
+        drag_step.description =
+            "Sleep 'Facturen' vanuit 'Downloads' naar 'Archief' in Windows Verkenner.".to_string();
+        drag_step.crop_mode = model::CropMode::FullScreen;
+        drag_step.zoom_level = 1.0;
+        drag_step.click_pos = Some((0.22, 0.35));
+        drag_step.drag_to_pos = Some((0.76, 0.68));
+        drag_step.show_click_indicator = true;
+        drag_step.show_field_highlight = Some(false);
+        project.steps.push(drag_step);
+    }
+
     let polished = ai::smart_offline_polish(&project, &project_dir);
     if polished.steps.len() != project.steps.len() {
         return Err("Offline polish step count mismatch.".to_string());

@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# GuideSlide (v0.7.1)
+# GuideSlide (v0.7.2)
 
 **Open-source, 100% lokale Windows 10/11 desktop-app (Microsoft Store MSIX & Standalone) om razendsnel duidelijke stap-voor-stap handleidingen te maken.**
 
@@ -20,8 +20,8 @@ Download de nieuwste release direct vanaf [GitHub Releases](https://github.com/c
 
 | Variant | Bestand | Omschrijving |
 |---|---|---|
-| **Microsoft Store (MSIX)** | `GuideSlide-0.7.1-x64.msix` | Officieel Windows MSIX-pakket (voor Microsoft Store / Partner Center & Intune — Microsoft ondertekent het pakket automatisch, geen SmartScreen-melding). |
-| **Windows Installer** | `GuideSlide-Setup-0.7.1.exe` | Installatieprogramma zonder adminrechten, `.guideslide`/`.gsconfig` dubbelklik, schone de-installatie & automatische OTA-updates. |
+| **Microsoft Store (MSIX)** | `GuideSlide-0.7.2-x64.msix` | Officieel Windows MSIX-pakket (voor Microsoft Store / Partner Center & Intune — Microsoft ondertekent het pakket automatisch, geen SmartScreen-melding). |
+| **Windows Installer** | `GuideSlide-Setup-0.7.2.exe` | Installatieprogramma zonder adminrechten, `.guideslide`/`.gsconfig` dubbelklik, schone de-installatie & automatische OTA-updates. |
 | **Windows Portable** | `Guideslide.exe` | Losse single-file executable — geen installatie en geen losse `.dll`-bestanden. |
 
 ---

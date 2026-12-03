@@ -249,6 +249,7 @@ pub fn compute_crop_box(step: &Step, img_w: u32, img_h: u32) -> CropBox {
 pub struct RenderedStepImage {
     pub image: RgbaImage,
     pub click_pos: Option<(f32, f32)>,
+    pub drag_to_pos: Option<(f32, f32)>,
     pub element_rect: Option<NormRect>,
 }
 
@@ -306,9 +307,12 @@ pub fn render_step_image(
         img
     };
 
-    // 3. Map click_pos and element_rect into the cropped image coordinate system
+    // 3. Map click_pos, drag_to_pos and element_rect into the cropped image coordinate system
     let mapped_click = step
         .click_pos
+        .map(|(nx, ny)| crop.map_point(nx, ny, orig_w, orig_h));
+    let mapped_drag_to = step
+        .drag_to_pos
         .map(|(nx, ny)| crop.map_point(nx, ny, orig_w, orig_h));
     let mapped_elem = step
         .ui_info
@@ -322,6 +326,7 @@ pub fn render_step_image(
             step,
             step_number,
             mapped_click,
+            mapped_drag_to,
             mapped_elem,
             branding,
             fonts,
@@ -332,17 +337,20 @@ pub fn render_step_image(
     RenderedStepImage {
         image: out,
         click_pos: mapped_click,
+        drag_to_pos: mapped_drag_to,
         element_rect: mapped_elem,
     }
 }
 
-/// Renders click indicator, highlight box, and step badge onto an image.
+/// Renders click indicator, drag-and-drop arrow, highlight box, and step badge onto an image.
 /// `ripple_phase` in `0.0..=1.0` can be animated during MP4 generation!
+#[allow(clippy::too_many_arguments)]
 pub fn draw_step_annotations(
     img: &mut RgbaImage,
     step: &Step,
     step_number: usize,
     mapped_click: Option<(f32, f32)>,
+    mapped_drag_to: Option<(f32, f32)>,
     mapped_elem: Option<NormRect>,
     branding: &BrandingConfig,
     fonts: &FontSet,
@@ -436,11 +444,25 @@ pub fn draw_step_annotations(
         }
     }
 
-    // 2. Click indicator + step number badge (unified signature click circle everywhere!)
+    // 2. Drag-and-drop arrow (start -> destination) + click indicator + step number badge
     if step.show_click_indicator {
         if let Some((cx_n, cy_n)) = mapped_click {
             let cx = cx_n * w;
             let cy = cy_n * h;
+
+            // Draw crisp FROM -> TO drag arrow & drop target ring BEFORE the start ring so the start badge sits cleanly on top
+            if let Some((tx_n, ty_n)) = mapped_drag_to {
+                draw_drag_arrow_aa(
+                    img,
+                    cx,
+                    cy,
+                    tx_n * w,
+                    ty_n * h,
+                    scale,
+                    [ar, ag, ab],
+                    ripple_phase,
+                );
+            }
 
             // Expanding soft ripple ring
             let ripple_r = (22.0 + 26.0 * ripple_phase) * scale;
@@ -519,6 +541,198 @@ fn draw_step_badge_at(
         &num_txt,
         Rgba([255, 255, 255, 255]),
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_drag_arrow_aa(
+    img: &mut RgbaImage,
+    sx: f32,
+    sy: f32,
+    tx: f32,
+    ty: f32,
+    scale: f32,
+    accent: [u8; 3],
+    ripple_phase: f32,
+) {
+    let dx = tx - sx;
+    let dy = ty - sy;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 18.0 * scale {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py = ux;
+    let [ar, ag, ab] = accent;
+
+    // 1. Target drop-zone ring at destination (tx, ty)
+    let target_r = 18.0 * scale;
+    let ripple_r = (target_r + 18.0 * ripple_phase) * 1.0;
+    let ripple_alpha = ((1.0 - ripple_phase * 0.6) * 105.0).clamp(20.0, 120.0) as u8;
+    draw_ring_aa(img, tx, ty, ripple_r, 2.6 * scale, Rgba([ar, ag, ab, ripple_alpha]));
+    draw_filled_circle_aa(img, tx, ty, target_r, Rgba([ar, ag, ab, 48]));
+    draw_ring_aa(img, tx, ty, target_r, 4.6 * scale, Rgba([255, 255, 255, 235]));
+    draw_ring_aa(img, tx, ty, target_r - 1.2 * scale, 2.8 * scale, Rgba([ar, ag, ab, 255]));
+
+    // 2. Shaft from outer rim of start circle to base of arrowhead
+    let start_trim = (21.0 * scale).min(len * 0.25);
+    let tip_trim = (target_r + 4.0 * scale).min(len * 0.35);
+    let head_len = (20.0 * scale).min((len - start_trim - tip_trim).max(10.0 * scale));
+    let head_half_w = 11.5 * scale;
+
+    let tip_x = tx - ux * tip_trim;
+    let tip_y = ty - uy * tip_trim;
+    let base_x = tip_x - ux * head_len;
+    let base_y = tip_y - uy * head_len;
+    let shaft_start_x = sx + ux * start_trim;
+    let shaft_start_y = sy + uy * start_trim;
+    let shaft_end_x = base_x + ux * (2.0 * scale);
+    let shaft_end_y = base_y + uy * (2.0 * scale);
+
+    // White contrast halo behind shaft & arrowhead
+    if len > start_trim + tip_trim + head_len * 0.5 {
+        draw_line_aa(
+            img,
+            shaft_start_x,
+            shaft_start_y,
+            shaft_end_x,
+            shaft_end_y,
+            9.2 * scale,
+            Rgba([255, 255, 255, 235]),
+        );
+    }
+    let halo_pad = 3.0 * scale;
+    draw_filled_triangle_aa(
+        img,
+        (tip_x + ux * halo_pad, tip_y + uy * halo_pad),
+        (
+            base_x - ux * (halo_pad * 0.65) + px * (head_half_w + halo_pad),
+            base_y - uy * (halo_pad * 0.65) + py * (head_half_w + halo_pad),
+        ),
+        (
+            base_x - ux * (halo_pad * 0.65) - px * (head_half_w + halo_pad),
+            base_y - uy * (halo_pad * 0.65) - py * (head_half_w + halo_pad),
+        ),
+        Rgba([255, 255, 255, 235]),
+    );
+
+    // Solid vibrant accent shaft + triangular arrowhead
+    if len > start_trim + tip_trim + head_len * 0.5 {
+        draw_line_aa(
+            img,
+            shaft_start_x,
+            shaft_start_y,
+            shaft_end_x,
+            shaft_end_y,
+            4.8 * scale,
+            Rgba([ar, ag, ab, 255]),
+        );
+    }
+    draw_filled_triangle_aa(
+        img,
+        (tip_x, tip_y),
+        (base_x + px * head_half_w, base_y + py * head_half_w),
+        (base_x - px * head_half_w, base_y - py * head_half_w),
+        Rgba([ar, ag, ab, 255]),
+    );
+}
+
+pub fn draw_line_aa(
+    img: &mut RgbaImage,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    thickness: f32,
+    color: Rgba<u8>,
+) {
+    if thickness <= 0.1 || color[3] == 0 {
+        return;
+    }
+    let half_t = thickness * 0.5;
+    let abx = x2 - x1;
+    let aby = y2 - y1;
+    let ab_len2 = abx * abx + aby * aby;
+    if ab_len2 < 1e-4 {
+        draw_filled_circle_aa(img, x1, y1, half_t, color);
+        return;
+    }
+    let pad = half_t + 1.5;
+    let min_x = (x1.min(x2) - pad).floor().max(0.0) as i32;
+    let max_x = (x1.max(x2) + pad).ceil().min(img.width() as f32 - 1.0) as i32;
+    let min_y = (y1.min(y2) - pad).floor().max(0.0) as i32;
+    let max_y = (y1.max(y2) + pad).ceil().min(img.height() as f32 - 1.0) as i32;
+    let outer_sq = (half_t + 1.0) * (half_t + 1.0);
+
+    for py in min_y..=max_y {
+        let pfy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let pfx = px as f32 + 0.5;
+            let t = (((pfx - x1) * abx + (pfy - y1) * aby) / ab_len2).clamp(0.0, 1.0);
+            let dx = pfx - (x1 + t * abx);
+            let dy = pfy - (y1 + t * aby);
+            let d2 = dx * dx + dy * dy;
+            if d2 > outer_sq {
+                continue;
+            }
+            let cov = (half_t + 0.5 - d2.sqrt()).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let a = ((color[3] as f32) * cov).round() as u8;
+                blend_pixel(img, px, py, Rgba([color[0], color[1], color[2], a]));
+            }
+        }
+    }
+}
+
+pub fn draw_filled_triangle_aa(
+    img: &mut RgbaImage,
+    a: (f32, f32),
+    mut b: (f32, f32),
+    mut c: (f32, f32),
+    color: Rgba<u8>,
+) {
+    if color[3] == 0 {
+        return;
+    }
+    let area2 = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    if area2.abs() < 1e-4 {
+        return;
+    }
+    if area2 < 0.0 {
+        std::mem::swap(&mut b, &mut c);
+    }
+
+    let edge_norm = |p0: (f32, f32), p1: (f32, f32)| -> (f32, f32) {
+        let ex = p1.0 - p0.0;
+        let ey = p1.1 - p0.1;
+        let len = (ex * ex + ey * ey).sqrt().max(1e-6);
+        (ey / len, -ex / len)
+    };
+    let n0 = edge_norm(a, b);
+    let n1 = edge_norm(b, c);
+    let n2 = edge_norm(c, a);
+
+    let min_x = (a.0.min(b.0).min(c.0) - 1.5).floor().max(0.0) as i32;
+    let max_x = (a.0.max(b.0).max(c.0) + 1.5).ceil().min(img.width() as f32 - 1.0) as i32;
+    let min_y = (a.1.min(b.1).min(c.1) - 1.5).floor().max(0.0) as i32;
+    let max_y = (a.1.max(b.1).max(c.1) + 1.5).ceil().min(img.height() as f32 - 1.0) as i32;
+
+    for py in min_y..=max_y {
+        let pfy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let pfx = px as f32 + 0.5;
+            let d0 = (pfx - a.0) * n0.0 + (pfy - a.1) * n0.1;
+            let d1 = (pfx - b.0) * n1.0 + (pfy - b.1) * n1.1;
+            let d2 = (pfx - c.0) * n2.0 + (pfy - c.1) * n2.1;
+            let max_d = d0.max(d1).max(d2);
+            let cov = (0.5 - max_d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let alpha = ((color[3] as f32) * cov).round() as u8;
+                blend_pixel(img, px, py, Rgba([color[0], color[1], color[2], alpha]));
+            }
+        }
+    }
 }
 
 /// Genuine irreversible privacy pixelation + box blur on a rectangular region.
@@ -1045,7 +1259,7 @@ mod tests {
         let branding = BrandingConfig::default();
         let fonts = FontSet::load();
 
-        draw_step_annotations(&mut img, &step, 2, Some((0.25, 0.17)), Some(field), &branding, &fonts, 0.0);
+        draw_step_annotations(&mut img, &step, 2, Some((0.25, 0.17)), None, Some(field), &branding, &fonts, 0.0);
 
         // Top border of the rounded field outline should be bright (white halo or accent), not dark bg!
         let border_px = img.get_pixel((0.35 * 640.0) as u32, ((0.12 * 360.0) as u32).saturating_sub(4));
@@ -1054,6 +1268,33 @@ mod tests {
             "Expected visible field highlight outline, got {:?}",
             border_px
         );
+    }
+
+    #[test]
+    fn drag_drop_draws_arrow_and_drop_target_ring() {
+        let src = RgbaImage::from_pixel(800, 450, Rgba([20, 24, 32, 255]));
+        let mut step = Step::new_manual("Sleep 'Projecten' naar 'Bureaublad'", "Sleep de map.");
+        step.kind = crate::model::StepKind::DragDrop;
+        step.crop_mode = CropMode::FullScreen;
+        step.show_click_indicator = true;
+        step.show_field_highlight = Some(false);
+        step.click_pos = Some((0.20, 0.50));
+        step.drag_to_pos = Some((0.75, 0.50));
+        let branding = BrandingConfig::default();
+        let fonts = FontSet::load();
+
+        let rendered = render_step_image(&src, &step, 3, &branding, &fonts, true);
+        assert_eq!(rendered.drag_to_pos, Some((0.75, 0.50)));
+        // Midpoint along horizontal drag shaft (x = 47.5%, y = 50%) must be painted in accent color (not dark bg!)
+        let mid_px = rendered.image.get_pixel((0.475 * 800.0) as u32, (0.50 * 450.0) as u32);
+        assert!(
+            mid_px[2] > 120 || mid_px[0] > 120,
+            "Expected visible drag arrow shaft at midpoint, got {:?}",
+            mid_px
+        );
+        // Destination target zone (x = 75%, y = 50%) must also have visible tint/ring!
+        let dst_px = rendered.image.get_pixel((0.75 * 800.0) as u32, (0.50 * 450.0) as u32);
+        assert_ne!(dst_px, &Rgba([20, 24, 32, 255]), "Expected visible drop target at destination");
     }
 
     #[test]

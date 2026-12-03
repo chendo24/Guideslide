@@ -56,6 +56,7 @@ pub enum StepKind {
     LeftClick,
     RightClick,
     DoubleClick,
+    DragDrop,
     TypeText,
     Shortcut,
     ManualNote,
@@ -67,6 +68,7 @@ impl StepKind {
             StepKind::LeftClick => "Klik",
             StepKind::RightClick => "Rechtsklik",
             StepKind::DoubleClick => "Dubbelklik",
+            StepKind::DragDrop => "Slepen",
             StepKind::TypeText => "Typen",
             StepKind::Shortcut => "Sneltoets",
             StepKind::ManualNote => "Notitie",
@@ -78,6 +80,7 @@ impl StepKind {
             StepKind::LeftClick => [37, 99, 235],    // Blue
             StepKind::RightClick => [124, 58, 237],  // Purple
             StepKind::DoubleClick => [14, 116, 144], // Cyan
+            StepKind::DragDrop => [234, 88, 12],     // Orange
             StepKind::TypeText => [5, 150, 105],     // Emerald
             StepKind::Shortcut => [217, 119, 6],     // Amber
             StepKind::ManualNote => [100, 116, 139], // Slate
@@ -136,9 +139,13 @@ pub struct Step {
     #[serde(default)]
     pub image_height: u32,
 
-    /// Normalized click coordinate (0.0..=1.0)
+    /// Normalized click or drag-start coordinate (0.0..=1.0)
     #[serde(default)]
     pub click_pos: Option<(f32, f32)>,
+
+    /// Optional normalized drag-drop destination coordinate (0.0..=1.0) when dragging items on screen
+    #[serde(default)]
+    pub drag_to_pos: Option<(f32, f32)>,
 
     /// Detected UI Automation metadata
     #[serde(default)]
@@ -214,6 +221,7 @@ impl Step {
             image_width: 0,
             image_height: 0,
             click_pos: None,
+            drag_to_pos: None,
             ui_info: UiElementInfo::default(),
             typed_text: None,
             clipboard_text: None,
@@ -231,6 +239,401 @@ impl Step {
 
     /// Generate smart, human-friendly Dutch instruction directly from Windows UI Automation metadata
     pub fn build_auto_text_nl(
+        kind: StepKind,
+        ui: &UiElementInfo,
+        typed_text: Option<&str>,
+        mask_typed: bool,
+    ) -> (String, String) {
+        Self::build_auto_text_localized("nl", kind, ui, typed_text, mask_typed)
+    }
+
+    /// Default title for a newly created recording matching the active UI language.
+    pub fn default_new_recording_title(lang: &str) -> &'static str {
+        match lang.to_ascii_lowercase().split(['-', '_']).next().unwrap_or("en") {
+            "nl" => "Nieuwe opname",
+            "de" => "Neue Aufnahme",
+            "fr" => "Nouvel enregistrement",
+            "es" => "Nueva grabación",
+            "pt" => "Nova gravação",
+            "it" => "Nuova registrazione",
+            _ => "New recording",
+        }
+    }
+
+    /// Default title & description for a manual camera screenshot matching the active UI language.
+    pub fn default_manual_screenshot_text(lang: &str) -> (&'static str, &'static str) {
+        match lang.to_ascii_lowercase().split(['-', '_']).next().unwrap_or("en") {
+            "nl" => ("Handmatige schermopname", "Voeg hier je uitleg toe voor dit scherm."),
+            "de" => ("Manueller Screenshot", "Füge hier deine Erklärung für diesen Bildschirm hinzu."),
+            "fr" => ("Capture d'écran manuelle", "Ajoutez ici votre explication pour cet écran."),
+            "es" => ("Captura de pantalla manual", "Añade aquí tu explicación para esta pantalla."),
+            _ => ("Manual screenshot", "Add your explanation for this screen here."),
+        }
+    }
+
+    /// Localized auto-generated instruction matching the user's active UI language (`nl`, `en`, `de`, `fr`, `es`, ...).
+    pub fn build_auto_text_localized(
+        lang: &str,
+        kind: StepKind,
+        ui: &UiElementInfo,
+        typed_text: Option<&str>,
+        mask_typed: bool,
+    ) -> (String, String) {
+        let code = lang.to_ascii_lowercase();
+        let base = code.split(['-', '_']).next().unwrap_or("en");
+        if base == "nl" {
+            return Self::build_auto_text_nl_inner(kind, ui, typed_text, mask_typed);
+        }
+
+        let name = ui.name.trim();
+        let app_suffix = if !ui.app_name.is_empty() {
+            match base {
+                "fr" => format!(" dans {}", ui.app_name),
+                "es" => format!(" en {}", ui.app_name),
+                _ => format!(" in {}", ui.app_name),
+            }
+        } else {
+            String::new()
+        };
+
+        match base {
+            "de" => match kind {
+                StepKind::LeftClick => {
+                    if !name.is_empty() {
+                        (
+                            format!("Klicke auf '{}'", truncate_str(name, 42)),
+                            format!("Klicke auf '{}'{} um fortzufahren.", name, app_suffix),
+                        )
+                    } else {
+                        (
+                            "Klicke auf den markierten Bereich".to_string(),
+                            format!("Klicke auf die markierte Stelle{}.", app_suffix),
+                        )
+                    }
+                }
+                StepKind::RightClick => {
+                    if !name.is_empty() {
+                        (
+                            format!("Rechtsklick auf '{}'", truncate_str(name, 38)),
+                            format!("Klicke mit der rechten Maustaste auf '{}'{}.", name, app_suffix),
+                        )
+                    } else {
+                        (
+                            "Kontextmenü öffnen".to_string(),
+                            format!("Klicke mit der rechten Maustaste auf die markierte Stelle{}.", app_suffix),
+                        )
+                    }
+                }
+                StepKind::DoubleClick => {
+                    if !name.is_empty() {
+                        (
+                            format!("Doppelklick auf '{}'", truncate_str(name, 38)),
+                            format!("Doppelklicke auf '{}'{} um es zu öffnen.", name, app_suffix),
+                        )
+                    } else {
+                        (
+                            "Doppelklick auf das Element".to_string(),
+                            format!("Doppelklicke auf die markierte Stelle{}.", app_suffix),
+                        )
+                    }
+                }
+                StepKind::DragDrop => (
+                    if !name.is_empty() {
+                        format!("Ziehe '{}'", truncate_str(name, 40))
+                    } else {
+                        "Element ziehen".to_string()
+                    },
+                    format!("Ziehe das markierte Element an das Ziel{}.", app_suffix),
+                ),
+                StepKind::TypeText => {
+                    let fld = if !name.is_empty() { format!("das Feld '{}'", name) } else { "das Eingabefeld".to_string() };
+                    if ui.is_password || mask_typed {
+                        (
+                            format!("Eingabe in {}", truncate_str(&fld, 36)),
+                            format!("Gib deine Daten in {}{} ein (aus Datenschutzgründen verborgen).", fld, app_suffix),
+                        )
+                    } else if let Some(txt) = typed_text.filter(|t| !t.trim().is_empty()) {
+                        (
+                            format!("Tippe in {}", truncate_str(&fld, 38)),
+                            format!("Gib '{}' in {}{} ein.", txt.trim(), fld, app_suffix),
+                        )
+                    } else {
+                        (
+                            format!("Ausfüllen: {}", truncate_str(&fld, 36)),
+                            format!("Gib den gewünschten Text in {}{} ein.", fld, app_suffix),
+                        )
+                    }
+                }
+                StepKind::Shortcut => {
+                    let keys = typed_text.unwrap_or("Tastenkürzel");
+                    (
+                        format!("Drücke {}", keys),
+                        format!("Verwende das Tastenkürzel {}{}.", keys, app_suffix),
+                    )
+                }
+                StepKind::ManualNote => ("Hinweis / Erklärung".to_string(), "Füge hier deine eigene Erklärung hinzu.".to_string()),
+            },
+            "fr" => match kind {
+                StepKind::LeftClick => {
+                    if !name.is_empty() {
+                        (
+                            format!("Cliquez sur '{}'", truncate_str(name, 42)),
+                            format!("Cliquez sur '{}'{} pour continuer.", name, app_suffix),
+                        )
+                    } else {
+                        (
+                            "Cliquez sur la zone indiquée".to_string(),
+                            format!("Cliquez à l'endroit indiqué{}.", app_suffix),
+                        )
+                    }
+                }
+                StepKind::RightClick => {
+                    if !name.is_empty() {
+                        (
+                            format!("Clic droit sur '{}'", truncate_str(name, 38)),
+                            format!("Faites un clic droit sur '{}'{}.", name, app_suffix),
+                        )
+                    } else {
+                        (
+                            "Ouvrir le menu contextuel".to_string(),
+                            format!("Faites un clic droit à l'endroit indiqué{}.", app_suffix),
+                        )
+                    }
+                }
+                StepKind::DoubleClick => {
+                    if !name.is_empty() {
+                        (
+                            format!("Double-cliquez sur '{}'", truncate_str(name, 38)),
+                            format!("Double-cliquez sur '{}'{} pour l'ouvrir.", name, app_suffix),
+                        )
+                    } else {
+                        (
+                            "Double-cliquez sur l'élément".to_string(),
+                            format!("Double-cliquez à l'endroit indiqué{}.", app_suffix),
+                        )
+                    }
+                }
+                StepKind::DragDrop => (
+                    if !name.is_empty() {
+                        format!("Faites glisser '{}'", truncate_str(name, 38))
+                    } else {
+                        "Faites glisser l'élément".to_string()
+                    },
+                    format!("Faites glisser l'élément sélectionné vers la destination{}.", app_suffix),
+                ),
+                StepKind::TypeText => {
+                    let fld = if !name.is_empty() { format!("le champ '{}'", name) } else { "le champ de saisie".to_string() };
+                    if ui.is_password || mask_typed {
+                        (
+                            format!("Remplir {}", truncate_str(&fld, 36)),
+                            format!("Saisissez vos identifiants dans {}{} (masqué par confidentialité).", fld, app_suffix),
+                        )
+                    } else if let Some(txt) = typed_text.filter(|t| !t.trim().is_empty()) {
+                        (
+                            format!("Saisir dans {}", truncate_str(&fld, 38)),
+                            format!("Tapez '{}' dans {}{}.", txt.trim(), fld, app_suffix),
+                        )
+                    } else {
+                        (
+                            format!("Remplir {}", truncate_str(&fld, 38)),
+                            format!("Saisissez le texte souhaité dans {}{}.", fld, app_suffix),
+                        )
+                    }
+                }
+                StepKind::Shortcut => {
+                    let keys = typed_text.unwrap_or("raccourci");
+                    (
+                        format!("Appuyez sur {}", keys),
+                        format!("Utilisez le raccourci clavier {}{}.", keys, app_suffix),
+                    )
+                }
+                StepKind::ManualNote => ("Note / Explication".to_string(), "Ajoutez votre explication ici.".to_string()),
+            },
+            "es" => match kind {
+                StepKind::LeftClick => {
+                    if !name.is_empty() {
+                        (
+                            format!("Haz clic en '{}'", truncate_str(name, 42)),
+                            format!("Haz clic en '{}'{} para continuar.", name, app_suffix),
+                        )
+                    } else {
+                        (
+                            "Haz clic en el punto indicado".to_string(),
+                            format!("Haz clic en la ubicación marcada{}.", app_suffix),
+                        )
+                    }
+                }
+                StepKind::RightClick => {
+                    if !name.is_empty() {
+                        (
+                            format!("Clic derecho en '{}'", truncate_str(name, 38)),
+                            format!("Haz clic derecho en '{}'{}.", name, app_suffix),
+                        )
+                    } else {
+                        (
+                            "Abrir menú contextual".to_string(),
+                            format!("Haz clic derecho en la ubicación marcada{}.", app_suffix),
+                        )
+                    }
+                }
+                StepKind::DoubleClick => {
+                    if !name.is_empty() {
+                        (
+                            format!("Doble clic en '{}'", truncate_str(name, 38)),
+                            format!("Haz doble clic en '{}'{} para abrirlo.", name, app_suffix),
+                        )
+                    } else {
+                        (
+                            "Doble clic en el elemento".to_string(),
+                            format!("Haz doble clic en la ubicación marcada{}.", app_suffix),
+                        )
+                    }
+                }
+                StepKind::DragDrop => (
+                    if !name.is_empty() {
+                        format!("Arrastra '{}'", truncate_str(name, 40))
+                    } else {
+                        "Arrastra el elemento".to_string()
+                    },
+                    format!("Arrastra el elemento marcado hasta su destino{}.", app_suffix),
+                ),
+                StepKind::TypeText => {
+                    let fld = if !name.is_empty() { format!("el campo '{}'", name) } else { "el campo de texto".to_string() };
+                    if ui.is_password || mask_typed {
+                        (
+                            format!("Completa {}", truncate_str(&fld, 36)),
+                            format!("Introduce tus datos en {}{} (oculto por privacidad).", fld, app_suffix),
+                        )
+                    } else if let Some(txt) = typed_text.filter(|t| !t.trim().is_empty()) {
+                        (
+                            format!("Escribe en {}", truncate_str(&fld, 38)),
+                            format!("Escribe '{}' en {}{}.", txt.trim(), fld, app_suffix),
+                        )
+                    } else {
+                        (
+                            format!("Completa {}", truncate_str(&fld, 38)),
+                            format!("Introduce el texto deseado en {}{}.", fld, app_suffix),
+                        )
+                    }
+                }
+                StepKind::Shortcut => {
+                    let keys = typed_text.unwrap_or("atajo");
+                    (
+                        format!("Pulsa {}", keys),
+                        format!("Usa el atajo de teclado {}{}.", keys, app_suffix),
+                    )
+                }
+                StepKind::ManualNote => ("Nota / Explicación".to_string(), "Añade aquí tu explicación.".to_string()),
+            },
+            // Default: English (for `en` and all remaining languages)
+            _ => {
+                let ctrl_en = control_type_to_en(&ui.control_type);
+                match kind {
+                    StepKind::LeftClick => {
+                        if !name.is_empty() {
+                            let title = format!("Click '{}'", truncate_str(name, 42));
+                            let desc = if ctrl_en.is_empty() {
+                                format!("Click '{}'{} to continue.", name, app_suffix)
+                            } else {
+                                format!("Click the '{}' {}{}.", name, ctrl_en, app_suffix)
+                            };
+                            (title, desc)
+                        } else if !ctrl_en.is_empty() {
+                            (
+                                format!("Click the {}", ctrl_en),
+                                format!("Click the highlighted {}{}.", ctrl_en, app_suffix),
+                            )
+                        } else {
+                            (
+                                "Click the highlighted area".to_string(),
+                                format!("Click the marked spot on the screen{}.", app_suffix),
+                            )
+                        }
+                    }
+                    StepKind::RightClick => {
+                        if !name.is_empty() {
+                            (
+                                format!("Right-click '{}'", truncate_str(name, 38)),
+                                format!("Right-click '{}'{} to open the context menu.", name, app_suffix),
+                            )
+                        } else {
+                            (
+                                "Open the context menu".to_string(),
+                                format!("Right-click the highlighted spot{}.", app_suffix),
+                            )
+                        }
+                    }
+                    StepKind::DoubleClick => {
+                        if !name.is_empty() {
+                            (
+                                format!("Double-click '{}'", truncate_str(name, 38)),
+                                format!("Double-click '{}'{} to open it.", name, app_suffix),
+                            )
+                        } else {
+                            (
+                                "Double-click the item".to_string(),
+                                format!("Double-click the highlighted spot{}.", app_suffix),
+                            )
+                        }
+                    }
+                    StepKind::DragDrop => (
+                        if !name.is_empty() {
+                            format!("Drag '{}'", truncate_str(name, 40))
+                        } else {
+                            "Drag the item".to_string()
+                        },
+                        format!("Drag the highlighted item to the destination{}.", app_suffix),
+                    ),
+                    StepKind::TypeText => {
+                        let field_label = if !name.is_empty() {
+                            format!("the '{}' field", name)
+                        } else {
+                            "the input field".to_string()
+                        };
+                        if ui.is_password || mask_typed {
+                            (
+                                format!(
+                                    "Enter {}",
+                                    if !name.is_empty() {
+                                        format!("'{}'", truncate_str(name, 34))
+                                    } else {
+                                        "credentials".to_string()
+                                    }
+                                ),
+                                format!(
+                                    "Enter your details in {}{} (input hidden for privacy).",
+                                    field_label, app_suffix
+                                ),
+                            )
+                        } else if let Some(txt) = typed_text.filter(|t| !t.trim().is_empty()) {
+                            (
+                                format!("Type in {}", truncate_str(&field_label, 38)),
+                                format!("Type '{}' in {}{}.", txt.trim(), field_label, app_suffix),
+                            )
+                        } else {
+                            (
+                                format!("Fill in {}", truncate_str(&field_label, 38)),
+                                format!("Enter the desired text in {}{}.", field_label, app_suffix),
+                            )
+                        }
+                    }
+                    StepKind::Shortcut => {
+                        let keys = typed_text.unwrap_or("shortcut");
+                        (
+                            format!("Press {}", keys),
+                            format!("Press {} on your keyboard{}.", keys, app_suffix),
+                        )
+                    }
+                    StepKind::ManualNote => (
+                        "Note / Explanation".to_string(),
+                        "Add your explanation here.".to_string(),
+                    ),
+                }
+            }
+        }
+    }
+
+    fn build_auto_text_nl_inner(
         kind: StepKind,
         ui: &UiElementInfo,
         typed_text: Option<&str>,
@@ -306,6 +709,19 @@ impl Step {
                     )
                 }
             }
+            StepKind::DragDrop => {
+                if !name.is_empty() {
+                    (
+                        format!("Sleep '{}'", truncate_str(name, 40)),
+                        format!("Sleep '{}' naar de gewenste locatie{}.", name, app_suffix),
+                    )
+                } else {
+                    (
+                        "Sleep het item".to_string(),
+                        format!("Sleep het gemarkeerde item naar het doel{}.", app_suffix),
+                    )
+                }
+            }
             StepKind::TypeText => {
                 let field_label = if !name.is_empty() {
                     format!("het veld '{}'", name)
@@ -353,6 +769,187 @@ impl Step {
         }
     }
 
+    /// Generates rich, localized drag-and-drop instructions explicitly stating WHAT is dragged,
+    /// FROM where, and TO where (e.g. folder-to-folder or ZIP-to-folder drags in Explorer!).
+    pub fn build_drag_text_localized(
+        lang: &str,
+        item_name: &str,
+        from_loc: &str,
+        to_loc: &str,
+        app_name: &str,
+    ) -> (String, String) {
+        let base = lang.to_ascii_lowercase();
+        let base = base.split(['-', '_']).next().unwrap_or("en");
+        let item = item_name.trim();
+        let from = from_loc.trim();
+        let to = to_loc.trim();
+        let app_sfx = if !app_name.trim().is_empty()
+            && !app_name.trim().eq_ignore_ascii_case(from)
+            && !app_name.trim().eq_ignore_ascii_case(to)
+        {
+            format!(" ({})", app_name.trim())
+        } else {
+            String::new()
+        };
+
+        if base == "nl" {
+            let title = match (!item.is_empty(), !to.is_empty()) {
+                (true, true) => format!("Sleep '{}' naar '{}'", truncate_str(item, 24), truncate_str(to, 22)),
+                (true, false) => format!("Sleep '{}'", truncate_str(item, 38)),
+                (false, true) => format!("Sleep naar '{}'", truncate_str(to, 34)),
+                (false, false) => "Sleep naar de doelmap".to_string(),
+            };
+            let desc = match (!item.is_empty(), !from.is_empty() && !from.eq_ignore_ascii_case(item), !to.is_empty()) {
+                (true, true, true) => format!("Sleep '{}' vanuit '{}' naar '{}'{}.", item, from, to, app_sfx),
+                (true, false, true) => format!("Sleep '{}' naar '{}'{}.", item, to, app_sfx),
+                (true, true, false) => format!("Sleep '{}' vanuit '{}' naar de gemarkeerde doelplek{}.", item, from, app_sfx),
+                (true, false, false) => format!("Sleep '{}' naar de gemarkeerde doelplek{}.", item, app_sfx),
+                (false, true, true) => format!("Sleep het item vanuit '{}' naar '{}'{}.", from, to, app_sfx),
+                (false, false, true) => format!("Sleep het item naar '{}'{}.", to, app_sfx),
+                _ => format!("Sleep het gemarkeerde item naar de aangegeven doelplek{}.", app_sfx),
+            };
+            return (title, desc);
+        }
+
+        if base == "de" {
+            let title = match (!item.is_empty(), !to.is_empty()) {
+                (true, true) => format!("Ziehe '{}' nach '{}'", truncate_str(item, 24), truncate_str(to, 22)),
+                (true, false) => format!("Ziehe '{}'", truncate_str(item, 38)),
+                (false, true) => format!("Ziehe nach '{}'", truncate_str(to, 34)),
+                (false, false) => "Zum Ziel ziehen".to_string(),
+            };
+            let desc = match (!item.is_empty(), !from.is_empty() && !from.eq_ignore_ascii_case(item), !to.is_empty()) {
+                (true, true, true) => format!("Ziehe '{}' aus '{}' nach '{}'{}.", item, from, to, app_sfx),
+                (true, false, true) => format!("Ziehe '{}' nach '{}'{}.", item, to, app_sfx),
+                _ => format!("Ziehe das markierte Element an die angegebene Zielstelle{}.", app_sfx),
+            };
+            return (title, desc);
+        }
+
+        // English & fallback
+        let title = match (!item.is_empty(), !to.is_empty()) {
+            (true, true) => format!("Drag '{}' to '{}'", truncate_str(item, 24), truncate_str(to, 22)),
+            (true, false) => format!("Drag '{}'", truncate_str(item, 38)),
+            (false, true) => format!("Drag to '{}'", truncate_str(to, 34)),
+            (false, false) => "Drag to destination".to_string(),
+        };
+        let desc = match (!item.is_empty(), !from.is_empty() && !from.eq_ignore_ascii_case(item), !to.is_empty()) {
+            (true, true, true) => format!("Drag '{}' from '{}' to '{}'{}.", item, from, to, app_sfx),
+            (true, false, true) => format!("Drag '{}' to '{}'{}.", item, to, app_sfx),
+            (true, true, false) => format!("Drag '{}' from '{}' to the highlighted target{}.", item, from, app_sfx),
+            (true, false, false) => format!("Drag '{}' to the highlighted target{}.", item, app_sfx),
+            (false, true, true) => format!("Drag the item from '{}' to '{}'{}.", from, to, app_sfx),
+            (false, false, true) => format!("Drag the item to '{}'{}.", to, app_sfx),
+            _ => format!("Drag the highlighted item to the marked destination{}.", app_sfx),
+        };
+        (title, desc)
+    }
+
+    /// Generates rich, localized instructions when copying, cutting, or pasting FILES or FOLDERS
+    /// (from Windows Explorer `CF_HDROP`), explicitly stating WHICH item and FROM WHERE -> TO WHERE!
+    pub fn build_file_clipboard_text_localized(
+        lang: &str,
+        action: &str, // "copy" | "cut" | "paste"
+        item_label: &str,
+        is_folder: bool,
+        from_loc: &str,
+        to_loc: &str,
+        keys: &str,
+    ) -> (String, String) {
+        let base = lang.to_ascii_lowercase();
+        let base = base.split(['-', '_']).next().unwrap_or("en");
+        let item = item_label.trim();
+        let from = from_loc.trim();
+        let to = to_loc.trim();
+
+        let keys_nl = if keys.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" met {}", keys.trim())
+        };
+        let keys_en = if keys.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" using {}", keys.trim())
+        };
+
+        if base == "nl" {
+            let noun = if is_folder { "map" } else { "bestand" };
+            let noun_art = if is_folder { "de map" } else { "het bestand" };
+            return match action {
+                "copy" => {
+                    let title = format!("Kopieer {} '{}'", noun, truncate_str(item, 30));
+                    let desc = if !from.is_empty() {
+                        format!("Kopieer {} '{}' vanuit '{}'{}.", noun_art, item, from, keys_nl)
+                    } else {
+                        format!("Kopieer {} '{}'{}.", noun_art, item, keys_nl)
+                    };
+                    (title, desc)
+                }
+                "cut" => {
+                    let title = format!("Knip {} '{}'", noun, truncate_str(item, 32));
+                    let desc = if !from.is_empty() {
+                        format!("Knip {} '{}' vanuit '{}'{keys_nl} om te verplaatsen.", noun_art, item, from)
+                    } else {
+                        format!("Knip {} '{}'{keys_nl} om te verplaatsen.", noun_art, item)
+                    };
+                    (title, desc)
+                }
+                _ => {
+                    let title = if !to.is_empty() {
+                        format!("Plak '{}' in '{}'", truncate_str(item, 24), truncate_str(to, 22))
+                    } else {
+                        format!("Plak {} '{}'", noun, truncate_str(item, 32))
+                    };
+                    let desc = match (!from.is_empty(), !to.is_empty()) {
+                        (true, true) => format!("Plak {} '{}' (vanuit '{}') in de map '{}'{keys_nl}.", noun_art, item, from, to),
+                        (false, true) => format!("Plak {} '{}' in de map '{}'{keys_nl}.", noun_art, item, to),
+                        (true, false) => format!("Plak {} '{}' (vanuit '{}') op deze locatie{keys_nl}.", noun_art, item, from),
+                        (false, false) => format!("Plak {} '{}' op deze locatie{keys_nl}.", noun_art, item),
+                    };
+                    (title, desc)
+                }
+            };
+        }
+
+        // English & fallback
+        let noun = if is_folder { "folder" } else { "file" };
+        match action {
+            "copy" => {
+                let title = format!("Copy {} '{}'", noun, truncate_str(item, 30));
+                let desc = if !from.is_empty() {
+                    format!("Copy the {} '{}' from '{}'{keys_en}.", noun, item, from)
+                } else {
+                    format!("Copy the {} '{}'{keys_en}.", noun, item)
+                };
+                (title, desc)
+            }
+            "cut" => {
+                let title = format!("Cut {} '{}'", noun, truncate_str(item, 32));
+                let desc = if !from.is_empty() {
+                    format!("Cut the {} '{}' from '{}'{keys_en} to move it.", noun, item, from)
+                } else {
+                    format!("Cut the {} '{}'{keys_en} to move it.", noun, item)
+                };
+                (title, desc)
+            }
+            _ => {
+                let title = if !to.is_empty() {
+                    format!("Paste '{}' into '{}'", truncate_str(item, 24), truncate_str(to, 22))
+                } else {
+                    format!("Paste {} '{}'", noun, truncate_str(item, 32))
+                };
+                let desc = match (!from.is_empty(), !to.is_empty()) {
+                    (true, true) => format!("Paste the {} '{}' (from '{}') into '{}'{keys_en}.", noun, item, from, to),
+                    (false, true) => format!("Paste the {} '{}' into '{}'{keys_en}.", noun, item, to),
+                    (true, false) => format!("Paste the {} '{}' (from '{}') here{keys_en}.", noun, item, from),
+                    (false, false) => format!("Paste the {} '{}' here{keys_en}.", noun, item),
+                };
+                (title, desc)
+            }
+        }
+    }
+
     /// Returns whether this step should display a rounded accent outline box (`Kader`) around
     /// its input field or marked region. Backwards-compatible with older project files!
     pub fn should_show_field_highlight(&self) -> bool {
@@ -368,6 +965,19 @@ impl Step {
         clipboard_text: Option<&str>,
         mask_sensitive: bool,
     ) -> (String, String) {
+        Self::build_shortcut_text_localized("nl", keys, ui, clipboard_text, mask_sensitive)
+    }
+
+    /// Localized keyboard-shortcut text builder (`nl`, `en`, `de`, `fr`, `es`, ...).
+    pub fn build_shortcut_text_localized(
+        lang: &str,
+        keys: &str,
+        ui: &UiElementInfo,
+        clipboard_text: Option<&str>,
+        mask_sensitive: bool,
+    ) -> (String, String) {
+        let base = lang.to_ascii_lowercase();
+        let base = base.split(['-', '_']).next().unwrap_or("en");
         let k_low = keys.trim().to_lowercase();
         let app_suffix = if !ui.app_name.trim().is_empty() {
             format!(" in {}", ui.app_name.trim())
@@ -392,6 +1002,54 @@ impl Step {
         };
 
         let combo_label = if k_low.starts_with("cmd") { "Cmd" } else { "Ctrl" };
+
+        if base != "nl" {
+            if k_low == "ctrl + c" || k_low == "cmd + c" {
+                if let Some(txt) = clip_clean {
+                    return (
+                        format!("Copy '{}'", truncate_str(&txt, 36)),
+                        format!("Select '{}' and press {combo_label} + C{} to copy it.", txt, app_suffix),
+                    );
+                }
+                return (
+                    format!("Copy selection ({combo_label} + C)"),
+                    format!("Press {combo_label} + C{} to copy the selected content.", app_suffix),
+                );
+            }
+            if k_low == "ctrl + x" || k_low == "cmd + x" {
+                if let Some(txt) = clip_clean {
+                    return (
+                        format!("Cut '{}'", truncate_str(&txt, 38)),
+                        format!("Select '{}' and press {combo_label} + X{} to cut it.", txt, app_suffix),
+                    );
+                }
+                return (
+                    format!("Cut selection ({combo_label} + X)"),
+                    format!("Press {combo_label} + X{} to cut the selected content.", app_suffix),
+                );
+            }
+            if k_low == "ctrl + v" || k_low == "cmd + v" {
+                return match (clip_clean, field_clean) {
+                    (Some(txt), Some(fld)) => (
+                        format!("Paste '{}' in '{}'", truncate_str(&txt, 26), truncate_str(&fld, 22)),
+                        format!("Paste '{}' into '{}' using {combo_label} + V{}.", txt, fld, app_suffix),
+                    ),
+                    (Some(txt), None) => (
+                        format!("Paste '{}'", truncate_str(&txt, 38)),
+                        format!("Paste '{}' using {combo_label} + V{}.", txt, app_suffix),
+                    ),
+                    (None, Some(fld)) => (
+                        format!("Paste into '{}'", truncate_str(&fld, 34)),
+                        format!("Paste the copied content into '{}' using {combo_label} + V{}.", fld, app_suffix),
+                    ),
+                    (None, None) => (
+                        format!("Paste ({combo_label} + V)"),
+                        format!("Paste the copied content using {combo_label} + V{}.", app_suffix),
+                    ),
+                };
+            }
+            return Self::build_auto_text_localized(lang, StepKind::Shortcut, ui, Some(keys), mask_sensitive);
+        }
 
         if k_low == "ctrl + c" || k_low == "cmd + c" {
             if let Some(txt) = clip_clean {
@@ -461,7 +1119,26 @@ impl Step {
             };
         }
 
-        Self::build_auto_text_nl(StepKind::Shortcut, ui, Some(keys), mask_sensitive)
+        Self::build_auto_text_localized("nl", StepKind::Shortcut, ui, Some(keys), mask_sensitive)
+    }
+}
+
+pub fn control_type_to_en(ctrl: &str) -> &'static str {
+    match ctrl {
+        "Button" => "button",
+        "Edit" => "input field",
+        "MenuItem" => "menu item",
+        "TabItem" => "tab",
+        "CheckBox" => "checkbox",
+        "RadioButton" => "option",
+        "ComboBox" => "dropdown",
+        "Hyperlink" => "link",
+        "ListItem" => "item",
+        "TreeItem" => "item",
+        "SplitButton" => "button",
+        "DataItem" => "cell",
+        "Document" => "document",
+        _ => "",
     }
 }
 

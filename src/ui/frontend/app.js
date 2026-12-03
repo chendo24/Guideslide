@@ -18,7 +18,7 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.7.1',
+  appVersion: '0.7.2',
   installModeLabel: '',
   isMsix: false,
   isElevated: false,
@@ -65,6 +65,7 @@ function kindLabel(kind) {
     LeftClick: ['kind_click', 'Klik'],
     RightClick: ['kind_right_click', 'Rechtsklik'],
     DoubleClick: ['kind_double_click', 'Dubbelklik'],
+    DragDrop: ['kind_drag', 'Slepen'],
     TypeText: ['kind_type', 'Typen'],
     Shortcut: ['kind_shortcut', 'Sneltoets'],
     ManualNote: ['kind_note', 'Notitie'],
@@ -124,6 +125,7 @@ const KIND_LABELS = {
   LeftClick: 'Klik',
   RightClick: 'Rechtsklik',
   DoubleClick: 'Dubbelklik',
+  DragDrop: 'Slepen',
   TypeText: 'Typen',
   Shortcut: 'Sneltoets',
   ManualNote: 'Notitie',
@@ -1430,6 +1432,66 @@ function syncClickDotToggle(step) {
   }
 }
 
+function buildDragOverlaySvg(sxNorm, syNorm, txNorm, tyNorm, cropAspect) {
+  const aspect = Number.isFinite(cropAspect) && cropAspect > 0.15 ? cropAspect : 16 / 9;
+  const vbH = 1000;
+  const vbW = Math.max(220, Math.round(vbH * aspect));
+  const sx = sxNorm * vbW;
+  const sy = syNorm * vbH;
+  const tx = txNorm * vbW;
+  const ty = tyNorm * vbH;
+  const dx = tx - sx;
+  const dy = ty - sy;
+  const len = Math.hypot(dx, dy);
+  if (len < 24) return null;
+
+  const ux = dx / len;
+  const uy = dy / len;
+  const px = -uy;
+  const py = ux;
+
+  const targetR = 23;
+  const startTrim = Math.min(28, len * 0.25);
+  const tipTrim = Math.min(targetR + 6, len * 0.35);
+  const headLen = Math.min(28, Math.max(14, len - startTrim - tipTrim));
+  const headHalfW = 16;
+
+  const tipX = tx - ux * tipTrim;
+  const tipY = ty - uy * tipTrim;
+  const baseX = tipX - ux * headLen;
+  const baseY = tipY - uy * headLen;
+  const shaftStartX = sx + ux * startTrim;
+  const shaftStartY = sy + uy * startTrim;
+  const shaftEndX = baseX + ux * 3;
+  const shaftEndY = baseY + uy * 3;
+
+  const w1x = baseX + px * headHalfW;
+  const w1y = baseY + py * headHalfW;
+  const w2x = baseX - px * headHalfW;
+  const w2y = baseY - py * headHalfW;
+
+  const haloPad = 4.2;
+  const hTipX = tipX + ux * haloPad;
+  const hTipY = tipY + uy * haloPad;
+  const hW1x = baseX - ux * (haloPad * 0.65) + px * (headHalfW + haloPad);
+  const hW1y = baseY - uy * (haloPad * 0.65) + py * (headHalfW + haloPad);
+  const hW2x = baseX - ux * (haloPad * 0.65) - px * (headHalfW + haloPad);
+  const hW2y = baseY - uy * (haloPad * 0.65) - py * (headHalfW + haloPad);
+
+  const showShaft = len > startTrim + tipTrim + headLen * 0.5;
+  const f = (n) => n.toFixed(1);
+
+  const inner = `
+    <circle cx="${f(tx)}" cy="${f(ty)}" r="${targetR}" fill="var(--accent-soft)" stroke="rgba(255,255,255,0.94)" stroke-width="8" />
+    <circle cx="${f(tx)}" cy="${f(ty)}" r="${targetR - 1}" fill="none" stroke="var(--accent)" stroke-width="4.5" />
+    ${showShaft ? `<line x1="${f(shaftStartX)}" y1="${f(shaftStartY)}" x2="${f(shaftEndX)}" y2="${f(shaftEndY)}" stroke="rgba(255,255,255,0.94)" stroke-width="13.5" stroke-linecap="round" />` : ''}
+    <polygon points="${f(hTipX)},${f(hTipY)} ${f(hW1x)},${f(hW1y)} ${f(hW2x)},${f(hW2y)}" fill="rgba(255,255,255,0.94)" stroke="rgba(255,255,255,0.94)" stroke-width="2" stroke-linejoin="round" />
+    ${showShaft ? `<line x1="${f(shaftStartX)}" y1="${f(shaftStartY)}" x2="${f(shaftEndX)}" y2="${f(shaftEndY)}" stroke="var(--accent)" stroke-width="7" stroke-linecap="round" />` : ''}
+    <polygon points="${f(tipX)},${f(tipY)} ${f(w1x)},${f(w1y)} ${f(w2x)},${f(w2y)}" fill="var(--accent)" />
+  `;
+  return { viewBox: `0 0 ${vbW} ${vbH}`, inner };
+}
+
 function applyStageOverlays(step, stepNum) {
   const crop = computeNormalizedCrop(step);
   const img = document.getElementById('stageImage');
@@ -1517,7 +1579,8 @@ function applyStageOverlays(step, stepNum) {
     }
   }
 
-  // Click circle + auto-flipping badge
+  // Click circle + auto-flipping badge + optional FROM -> TO drag arrow
+  const dragSvg = document.getElementById('stageDragSvg');
   const marker = document.getElementById('clickMarker');
   const badge = document.getElementById('clickBadge');
   if (step.show_click_indicator && step.click_pos) {
@@ -1531,8 +1594,34 @@ function applyStageOverlays(step, stepNum) {
     badge.textContent = stepNum;
     badge.classList.toggle('flip-bottom', cy < 0.14);
     badge.classList.toggle('flip-left', cx > 0.88);
+
+    if (dragSvg) {
+      if (step.drag_to_pos) {
+        const [dmx, dmy] = mapPt(step.drag_to_pos[0], step.drag_to_pos[1]);
+        const tx = Math.min(0.98, Math.max(0.02, dmx));
+        const ty = Math.min(0.98, Math.max(0.02, dmy));
+        const cropAspect = (crop.w * natW) / Math.max(1, crop.h * natH);
+        const svgData = buildDragOverlaySvg(cx, cy, tx, ty, cropAspect);
+        if (svgData) {
+          dragSvg.setAttribute('viewBox', svgData.viewBox);
+          dragSvg.setAttribute('preserveAspectRatio', 'none');
+          dragSvg.innerHTML = svgData.inner;
+          dragSvg.hidden = false;
+        } else {
+          dragSvg.hidden = true;
+          dragSvg.innerHTML = '';
+        }
+      } else {
+        dragSvg.hidden = true;
+        dragSvg.innerHTML = '';
+      }
+    }
   } else {
     marker.hidden = true;
+    if (dragSvg) {
+      dragSvg.hidden = true;
+      dragSvg.innerHTML = '';
+    }
   }
 
   // Interactive blur boxes
@@ -1675,6 +1764,7 @@ function renderDocumentView(steps) {
         }
       }
 
+      let dragSvgHtml = '';
       let markerHtml = '';
       if (step.show_click_indicator && step.click_pos) {
         const mx = (step.click_pos[0] - crop.x) / crop.w;
@@ -1683,6 +1773,14 @@ function renderDocumentView(steps) {
         const cy = Math.min(0.98, Math.max(0.02, my));
         const flipB = cy < 0.14 ? ' flip-bottom' : '';
         const flipL = cx > 0.88 ? ' flip-left' : '';
+        if (step.drag_to_pos) {
+          const tx = Math.min(0.98, Math.max(0.02, (step.drag_to_pos[0] - crop.x) / crop.w));
+          const ty = Math.min(0.98, Math.max(0.02, (step.drag_to_pos[1] - crop.y) / crop.h));
+          const svgData = buildDragOverlaySvg(cx, cy, tx, ty, Number(cropAspect));
+          if (svgData) {
+            dragSvgHtml = `<svg class="stage-drag-svg" aria-hidden="true" viewBox="${svgData.viewBox}" preserveAspectRatio="none">${svgData.inner}</svg>`;
+          }
+        }
         markerHtml = `
           <div class="click-marker" style="left:${cx * 100}%;top:${cy * 100}%">
             ${showStepNumbers ? `<span class="click-badge${flipB}${flipL}">${idx + 1}</span>` : ''}
@@ -1694,6 +1792,7 @@ function renderDocumentView(steps) {
         <div class="doc-step-shot" data-edit-step="${escapeHtml(step.id)}" style="aspect-ratio:${cropAspect}" title="${escapeHtml(t('doc_hover_edit', 'Klik om afbeelding te bewerken'))}">
           <img src="${escapeHtml(stepShotUrl(step, false))}" alt="" loading="lazy" style="${imgStyle}">
           ${fieldBoxHtml}
+          ${dragSvgHtml}
           ${markerHtml}
           <span class="doc-step-shot-hover">${escapeHtml(t('doc_hover_edit', 'Klik om afbeelding te bewerken'))}</span>
         </div>

@@ -38,6 +38,7 @@ pub fn create_demo_project(project_dir: &Path, branding: BrandingConfig) -> Resu
         image_width: w,
         image_height: h,
         click_pos: btn1.map(|r| r.center()),
+        drag_to_pos: None,
         ui_info: UiElementInfo {
             name: "+ Nieuwe factuur".to_string(),
             control_type: "Button".to_string(),
@@ -81,6 +82,7 @@ pub fn create_demo_project(project_dir: &Path, branding: BrandingConfig) -> Resu
         image_width: w,
         image_height: h,
         click_pos: field2.map(|r| r.center()),
+        drag_to_pos: None,
         ui_info: UiElementInfo {
             name: "Klantnaam".to_string(),
             control_type: "Edit".to_string(),
@@ -120,6 +122,7 @@ pub fn create_demo_project(project_dir: &Path, branding: BrandingConfig) -> Resu
         image_width: w,
         image_height: h,
         click_pos: NormRect::from_pixels(336, 397, 24, 24, w, h).map(|r| r.center()),
+        drag_to_pos: None,
         ui_info: UiElementInfo {
             name: "BTW 21% automatisch berekenen".to_string(),
             control_type: "CheckBox".to_string(),
@@ -159,6 +162,7 @@ pub fn create_demo_project(project_dir: &Path, branding: BrandingConfig) -> Resu
         image_width: w,
         image_height: h,
         click_pos: btn4.map(|r| r.center()),
+        drag_to_pos: None,
         ui_info: UiElementInfo {
             name: "Definitief versturen".to_string(),
             control_type: "Button".to_string(),

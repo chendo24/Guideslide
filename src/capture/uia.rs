@@ -60,7 +60,18 @@ impl UiaInspector {
             let mut is_password = elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
 
             // Walk up control view ancestors when clicking an unnamed child (e.g. SVG/image inside a Button)
-            if best_name.is_empty() || !is_interactive_control(best_ctrl_id.0) {
+            // OR when clicking a Windows File Explorer details column cell ("Name", "Naam", "Size", "Date modified")
+            // whose parent ListItem/DataItem holds the ACTUAL file or folder name!
+            let hit_generic_cell = is_generic_column_cell_name(&best_name);
+            if best_name.is_empty() || !is_interactive_control(best_ctrl_id.0) || hit_generic_cell {
+                if hit_generic_cell && !is_password {
+                    if let Some(val) = read_value_pattern(&elem) {
+                        let v_trim = val.trim();
+                        if !v_trim.is_empty() && !is_generic_column_cell_name(v_trim) {
+                            best_name = v_trim.to_string();
+                        }
+                    }
+                }
                 if let Ok(walker) = uia.ControlViewWalker() {
                     let mut cur = elem.clone();
                     for _ in 0..6 {
@@ -90,8 +101,19 @@ impl UiaInspector {
                             break;
                         }
 
+                        // For Explorer/DataGrid column cells ("Name"/"Date modified"/"Size"),
+                        // prefer the enclosing ListItem / DataItem / TreeItem carrying the real file/folder name!
+                        if hit_generic_cell && matches!(p_ctrl.0, 50007 | 50024 | 50029) {
+                            if !p_name.is_empty() && !is_generic_column_cell_name(&p_name) {
+                                best_elem = parent.clone();
+                                best_ctrl_id = p_ctrl;
+                                best_name = p_name;
+                                break;
+                            }
+                        }
+
                         let p_interactive = is_interactive_control(p_ctrl.0);
-                        if p_interactive && (!p_name.is_empty() || best_name.is_empty()) {
+                        if !hit_generic_cell && p_interactive && (!p_name.is_empty() || best_name.is_empty()) {
                             best_elem = parent.clone();
                             best_ctrl_id = p_ctrl;
                             if !p_name.is_empty() {
@@ -245,6 +267,69 @@ impl UiaInspector {
 
         info
     }
+
+    /// Safely reads the current single-line value of the focused Edit/ComboBox via UIA `ValuePattern`
+    /// so autocomplete, dead-key accents, and mid-string edits match what is actually in the field.
+    /// Strictly returns `None` for any password/secret control!
+    pub fn read_focused_value_if_safe(&self) -> Option<String> {
+        use windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID;
+
+        let uia = self.automation.as_ref()?;
+        unsafe {
+            let elem = uia.GetFocusedElement().ok()?;
+            if elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                return None;
+            }
+            let mut target = elem.clone();
+            let mut ctrl = elem.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
+            let mut name = read_name(&elem);
+            if looks_like_password_field(&name) {
+                return None;
+            }
+
+            if !matches!(ctrl.0, 50003 | 50004) {
+                if let Ok(walker) = uia.ControlViewWalker() {
+                    let mut cur = elem;
+                    for _ in 0..3 {
+                        let Ok(parent) = walker.GetParentElement(&cur) else {
+                            break;
+                        };
+                        if parent.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                            return None;
+                        }
+                        let p_name = read_name(&parent);
+                        if looks_like_password_field(&p_name) {
+                            return None;
+                        }
+                        let p_ctrl = parent.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
+                        if p_ctrl.0 == 50032 {
+                            break;
+                        }
+                        if matches!(p_ctrl.0, 50003 | 50004) {
+                            target = parent;
+                            ctrl = p_ctrl;
+                            name = p_name;
+                            break;
+                        }
+                        cur = parent;
+                    }
+                }
+            }
+
+            if !matches!(ctrl.0, 50003 | 50004) || looks_like_password_field(&name) {
+                return None;
+            }
+            let raw = read_value_pattern(&target)?;
+            if raw.contains('\n') || raw.contains('\r') {
+                return None;
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 140 {
+                return None;
+            }
+            Some(trimmed.to_string())
+        }
+    }
 }
 
 /// Rejects full-window / full-page container bounding boxes so highlights target real UI controls.
@@ -310,6 +395,41 @@ unsafe fn read_name(elem: &windows::Win32::UI::Accessibility::IUIAutomationEleme
     elem.CurrentName()
         .map(|bstr| bstr.to_string())
         .unwrap_or_default()
+}
+
+#[cfg(windows)]
+unsafe fn read_value_pattern(
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<String> {
+    use windows::Win32::UI::Accessibility::{IUIAutomationValuePattern, UIA_ValuePatternId};
+    let pat: IUIAutomationValuePattern = elem.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+    let val = pat.CurrentValue().ok()?.to_string();
+    if val.trim().is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn is_generic_column_cell_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "name"
+            | "naam"
+            | "date modified"
+            | "gewijzigd op"
+            | "date created"
+            | "gemaakt op"
+            | "type"
+            | "item type"
+            | "type item"
+            | "size"
+            | "grootte"
+            | "status"
+            | "authors"
+            | "auteurs"
+            | "tags"
+    )
 }
 
 fn sanitize_uia_name(raw: &str) -> String {

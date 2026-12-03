@@ -1148,9 +1148,11 @@ fn handle_ipc(
                     .file_name()
                     .and_then(|s| s.to_str())
                     == Some("demo-factuurportaal");
+                let eff_lang = i18n::resolve_effective_language(&st.settings.language).to_string();
                 let created_new = if force_new || is_demo {
                     let branding = st.settings.branding.clone();
-                    match library::create_new_guide("Nieuwe opname", branding) {
+                    let default_title = Step::default_new_recording_title(&eff_lang);
+                    match library::create_new_guide(default_title, branding) {
                         Ok((proj, dir)) => {
                             st.project = proj;
                             st.project_dir = dir;
@@ -1172,6 +1174,7 @@ fn handle_ipc(
                         default_crop_mode: st.settings.default_crop_mode,
                         capture_shortcuts: st.settings.capture_shortcuts,
                         capture_typing: st.settings.capture_typing,
+                        language: eff_lang,
                     },
                     created_new,
                 ))
@@ -1380,6 +1383,9 @@ fn handle_ipc(
                 }
                 if let Some(v) = msg.payload["kind"].as_str() {
                     if let Ok(k) = serde_json::from_value::<StepKind>(json!(v)) {
+                        if mutated_step.kind == StepKind::DragDrop && k != StepKind::DragDrop {
+                            mutated_step.drag_to_pos = None;
+                        }
                         mutated_step.kind = k;
                     }
                 }
@@ -1430,6 +1436,17 @@ fn handle_ipc(
                         }
                     }
                 }
+                if let Some(dp_val) = msg.payload.get("drag_to_pos") {
+                    if dp_val.is_null() {
+                        mutated_step.drag_to_pos = None;
+                    } else if let Some(arr) = dp_val.as_array() {
+                        if arr.len() == 2 {
+                            if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                                mutated_step.drag_to_pos = Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
+                            }
+                        }
+                    }
+                }
                 if let Some(er_val) = msg.payload.get("element_rect") {
                     if er_val.is_null() {
                         mutated_step.ui_info.element_rect = None;
@@ -1459,6 +1476,7 @@ fn handle_ipc(
                     && msg.payload.get("show_click_indicator").is_none()
                     && msg.payload.get("show_field_highlight").is_none()
                     && msg.payload.get("click_pos").is_none()
+                    && msg.payload.get("drag_to_pos").is_none()
                     && msg.payload.get("element_rect").is_none()
                     && msg.payload.get("blur_rects").is_none()
                     && msg.payload.get("flagged_misclick").is_none();
@@ -3521,6 +3539,58 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
                         if !s.blur_rects.contains(&er) {
                             s.blur_rects.push(er);
                         }
+                    }
+                }
+                last_label = Some(title);
+            }
+            if let Some(old_abs) = invalidated_old_shot {
+                st.raw_cache.remove(&old_abs);
+                st.encoded_shot_cache.clear();
+            }
+            let dir = st.project_dir.clone();
+            let _ = st.project.save_to_dir(&dir);
+        }
+        RecorderEvent::UpgradeLastToDragDrop {
+            step_id,
+            title,
+            description,
+            screenshot_file,
+            image_width,
+            image_height,
+            click_pos,
+            drag_to_pos,
+            crop_mode,
+            zoom_level,
+        } => {
+            let pdir = st.project_dir.clone();
+            let mut invalidated_old_shot = None;
+            if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
+                s.kind = StepKind::DragDrop;
+                s.title = title.clone();
+                s.description = description;
+                if let Some(cp) = click_pos {
+                    s.click_pos = Some(cp);
+                }
+                s.drag_to_pos = drag_to_pos;
+                s.crop_mode = crop_mode;
+                s.zoom_level = zoom_level;
+                s.show_click_indicator = true;
+                s.show_field_highlight = Some(false);
+
+                if let Some(new_rel) = screenshot_file {
+                    if let Some(old_rel) = s.screenshot_file.as_ref() {
+                        if old_rel != &new_rel {
+                            let old_abs = pdir.join(old_rel);
+                            let _ = std::fs::remove_file(&old_abs);
+                            invalidated_old_shot = Some(old_abs);
+                        }
+                    }
+                    s.screenshot_file = Some(new_rel);
+                    if let Some(iw) = image_width {
+                        s.image_width = iw;
+                    }
+                    if let Some(ih) = image_height {
+                        s.image_height = ih;
                     }
                 }
                 last_label = Some(title);

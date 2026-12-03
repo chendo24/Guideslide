@@ -723,6 +723,23 @@ pub fn build_offline_polish_from_analyses(
                     step.mask_typed_text,
                 )
             }
+            StepKind::DragDrop => {
+                let existing_t = step.title.trim();
+                let existing_d = step.description.trim();
+                if !existing_t.is_empty() && !existing_d.is_empty() {
+                    (existing_t.to_string(), existing_d.to_string())
+                } else if !eff_label.is_empty() {
+                    (
+                        format!("Sleep '{eff_label}'"),
+                        format!("Sleep '{eff_label}'{app_in} naar de aangegeven bestemming."),
+                    )
+                } else {
+                    (
+                        "Sleep het onderdeel".to_string(),
+                        format!("Sleep het gemarkeerde onderdeel{app_in} naar de aangegeven bestemming."),
+                    )
+                }
+            }
             StepKind::ManualNote => (
                 step.title.trim().to_string(),
                 step.description.trim().to_string(),
@@ -1528,6 +1545,15 @@ fn build_step_user_prompt(
                     _ => format!("Druk op sneltoets {k}"),
                 }
             }
+            StepKind::DragDrop => {
+                if !step.description.trim().is_empty() {
+                    truncate_str(step.description.trim(), 120)
+                } else if !eff_label.is_empty() {
+                    format!("Sleep '{eff_label}' naar de bestemming")
+                } else {
+                    "Sleep het gemarkeerde onderdeel naar de bestemming".to_string()
+                }
+            }
             StepKind::ManualNote => format!("Toelichting: {}", truncate_str(step.title.trim(), 64)),
         }
     } else {
@@ -1585,6 +1611,15 @@ fn build_step_user_prompt(
                     }
                     ("ctrl + v", Some(c)) => format!("Paste '{c}' using shortcut {k}"),
                     _ => format!("Press shortcut {k}"),
+                }
+            }
+            StepKind::DragDrop => {
+                if !step.description.trim().is_empty() {
+                    truncate_str(step.description.trim(), 120)
+                } else if !eff_label.is_empty() {
+                    format!("Drag '{eff_label}' to the destination")
+                } else {
+                    "Drag the highlighted item to the destination".to_string()
                 }
             }
             StepKind::ManualNote => format!("Note: {}", truncate_str(step.title.trim(), 64)),

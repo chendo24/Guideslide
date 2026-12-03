@@ -284,6 +284,10 @@
                     <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></svg>
                     <span data-i18n="kind_double_click">Dubbelklik</span>
                   </option>
+                  <option value="DragDrop">
+                    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="18" r="3"/><path d="M9 15 19 5"/><polyline points="13 5 19 5 19 11"/></svg>
+                    <span data-i18n="kind_drag">Slepen</span>
+                  </option>
                   <option value="TypeText">
                     <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
                     <span data-i18n="kind_type">Typen</span>
@@ -348,6 +352,7 @@
                     <span class="field-highlight-badge" id="fieldHighlightBadge">1</span>
                     <button type="button" class="field-highlight-del" id="btnRemoveFieldHighlight" title="Kader verbergen" aria-label="Kader verbergen" hidden>×</button>
                   </div>
+                  <svg id="stageDragSvg" class="stage-drag-svg" aria-hidden="true" hidden></svg>
                   <div id="clickMarker" class="click-marker" hidden>
                     <span class="click-badge" id="clickBadge">1</span>
                   </div>
@@ -897,7 +902,7 @@
           <div class="update-card">
             <div class="update-card-head">
               <div>
-                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.7.1</strong>
+                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.7.2</strong>
                 <span class="update-mode-sub" id="updateInstallMode">Geïnstalleerde app</span>
               </div>
               <span class="ai-pill-status" id="updateStatusBadge">Nog niet gecontroleerd</span>

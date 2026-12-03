@@ -1513,6 +1513,7 @@ mod tests {
             image_width: 640,
             image_height: 320,
             click_pos: Some((310.0 / 640.0, 156.0 / 320.0)),
+            drag_to_pos: None,
             ui_info: UiElementInfo {
                 app_name: "FactuurPortaal".to_string(),
                 ..Default::default()
@@ -1587,6 +1588,7 @@ mod tests {
             image_width: w,
             image_height: h,
             click_pos: Some((cx, cy)),
+            drag_to_pos: None,
             ui_info: UiElementInfo::default(),
             typed_text: None,
             clipboard_text: None,
