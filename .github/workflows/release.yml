@@ -80,13 +80,26 @@ jobs:
               throw "ERROR: Guideslide.exe still depends on VCRUNTIME140.dll!"
             }
             $hdrs = & $dumpbin.FullName /headers $standaloneExe | Out-String
-            foreach ($flag in @("Dynamic base", "High entropy VA", "NX compatible", "Guard")) {
-              if ($hdrs -notmatch [regex]::Escape($flag)) {
-                throw "ERROR: Missing required WACK/BinScope PE mitigation flag '$flag' in Guideslide.exe!"
-              }
-            }
-            Write-Host "WACK BinScope PE security flags verified: Dynamic base, High entropy VA, NX compatible, Guard (CFG)!"
+            ($hdrs -split "`n" | Select-String -Pattern "DLL characteristics|Dynamic base|High Entropy|NX compatible|Guard" -Context 0,1) | Out-Host
           }
+
+          # Verify exact PE64 OptionalHeader DllCharacteristics bits required by WACK/BinScope:
+          # 0x0020 HIGH_ENTROPY_VA | 0x0040 DYNAMIC_BASE | 0x0100 NX_COMPAT | 0x4000 GUARD_CF
+          $peBytes = [System.IO.File]::ReadAllBytes($standaloneExe)
+          $peOff = [BitConverter]::ToInt32($peBytes, 0x3C)
+          $dllChars = [BitConverter]::ToUInt16($peBytes, $peOff + 4 + 20 + 70)
+          Write-Host ("PE64 DllCharacteristics = 0x{0:X4}" -f $dllChars)
+          foreach ($kv in @(
+            @{ Name = "HIGH_ENTROPY_VA"; Bit = 0x0020 },
+            @{ Name = "DYNAMIC_BASE";    Bit = 0x0040 },
+            @{ Name = "NX_COMPAT";       Bit = 0x0100 },
+            @{ Name = "GUARD_CF";        Bit = 0x4000 }
+          )) {
+            if (($dllChars -band $kv.Bit) -eq 0) {
+              throw "ERROR: Missing required WACK/BinScope PE mitigation bit '$($kv.Name)' in Guideslide.exe!"
+            }
+          }
+          Write-Host "WACK BinScope PE security bits verified: HIGH_ENTROPY_VA, DYNAMIC_BASE, NX_COMPAT, GUARD_CF!"
 
           $expDir = Join-Path $env:RUNNER_TEMP "standalone-exports"
           $proc = Start-Process -FilePath $standaloneExe -ArgumentList "--test-exports", $expDir, "--no-mp4" -Wait -PassThru
@@ -116,8 +129,14 @@ jobs:
           $storeExe = Join-Path $storeStage "Guideslide.exe"
           Copy-Item "target\x86_64-pc-windows-msvc\release\guideslide.exe" -Destination $storeExe
 
-          # Verify strict Microsoft Store Policy 10.2.5 static cleanliness (ZERO OTA URLs, ZERO PowerShell!)
-          $raw = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($storeExe))
+          # Verify strict Microsoft Store Policy 10.2.5 static cleanliness + WACK PE64 security bits
+          $storeBytes = [System.IO.File]::ReadAllBytes($storeExe)
+          $peOff = [BitConverter]::ToInt32($storeBytes, 0x3C)
+          $dllChars = [BitConverter]::ToUInt16($storeBytes, $peOff + 4 + 20 + 70)
+          if (($dllChars -band 0x4160) -ne 0x4160) {
+            throw ("Store MSIX binary missing WACK PE security bits (DllCharacteristics=0x{0:X4}, expected 0x4160 mask)!" -f $dllChars)
+          }
+          $raw = [System.Text.Encoding]::ASCII.GetString($storeBytes)
           foreach ($forbidden in @("latest.json", "powershell.exe", "-EncodedCommand", "-ExecutionPolicy", "GuideSlide-Setup")) {
             if ($raw.Contains($forbidden)) {
               throw "Store MSIX binary still contains forbidden string: '$forbidden'!"
@@ -126,7 +145,7 @@ jobs:
           if (-not $raw.Contains('level="asInvoker" uiAccess="false"')) {
             throw "Store MSIX binary is missing embedded asInvoker PE manifest!"
           }
-          Write-Host "Store MSIX binary verified: zero OTA URLs, zero PowerShell, embedded asInvoker manifest!"
+          Write-Host ("Store MSIX binary verified: DllCharacteristics=0x{0:X4} (ASLR+HighEntropyVA+DEP+CFG), zero OTA URLs, zero PowerShell, embedded asInvoker manifest!" -f $dllChars)
 
           & ".\msix\build-msix.ps1" -ExePath $storeExe -OutDir "."
           $msix = Get-ChildItem -Filter "GuideSlide-*-x64.msix" | Select-Object -First 1
