@@ -1,7 +1,8 @@
 use crate::capture::screen::{
     capture_foreground_monitor, capture_foreground_raw_bgra, capture_monitor_at,
-    capture_monitor_at_raw_bgra, foreground_monitor_rect, foreground_window_pid, localize_app_name,
-    window_pid_at, CapturedScreen, MonitorRect, RawBgraFrame,
+    capture_monitor_at_raw_bgra, foreground_monitor_rect, foreground_window_pid,
+    get_monitor_rect_at, localize_app_name, localize_caption_button, pre_click_window_snapshot,
+    root_hwnd_at, window_pid_at, CapturedScreen, MonitorRect, PreClickWindowSnap, RawBgraFrame,
 };
 use crate::capture::uia::UiaInspector;
 use crate::model::{CropMode, NormRect, Step, StepKind, UiElementInfo};
@@ -67,12 +68,16 @@ enum RawHookEvent {
         right_click: bool,
         time: Instant,
         pre_shot: Option<RawBgraFrame>,
+        pre_win: Option<PreClickWindowSnap>,
+        pre_ui: Option<UiElementInfo>,
     },
     MouseUp {
         x: i32,
         y: i32,
         time: Instant,
         pre_drop_shot: Option<RawBgraFrame>,
+        pre_drop_win: Option<PreClickWindowSnap>,
+        pre_drop_ui: Option<UiElementInfo>,
     },
     DragHover {
         x: i32,
@@ -182,12 +187,7 @@ impl PreCommitCaptureGate {
         })
     }
 
-    fn capture_blocking(
-        &self,
-        target: GateTarget,
-        settle_delay_ms: u64,
-        timeout: Duration,
-    ) -> Option<RawBgraFrame> {
+    fn submit(&self, target: GateTarget, settle_delay_ms: u64) -> Option<u64> {
         let (lock, cvar) = &*self.inner;
         let Ok(mut st) = lock.lock() else {
             return None;
@@ -203,8 +203,14 @@ impl PreCommitCaptureGate {
             settle_delay_ms,
         });
         cvar.notify_all();
+        Some(my_seq)
+    }
 
-        let deadline = Instant::now() + timeout;
+    fn wait_until(&self, my_seq: u64, deadline: Instant) -> Option<RawBgraFrame> {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return None;
+        };
         while !st.shutdown {
             if st.response.as_ref().is_some_and(|(s, _)| *s == my_seq) {
                 return st.response.take().and_then(|(_, f)| f);
@@ -227,6 +233,229 @@ impl PreCommitCaptureGate {
         None
     }
 
+    fn capture_blocking(
+        &self,
+        target: GateTarget,
+        settle_delay_ms: u64,
+        timeout: Duration,
+    ) -> Option<RawBgraFrame> {
+        let my_seq = self.submit(target, settle_delay_ms)?;
+        self.wait_until(my_seq, Instant::now() + timeout)
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            st.shutdown = true;
+            st.request = None;
+            cvar.notify_all();
+        }
+        if let Ok(mut j) = self.join.lock() {
+            if let Some(h) = j.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+struct UiaGateRequest {
+    seq: u64,
+    x: i32,
+    y: i32,
+}
+
+struct UiaGateState {
+    seq: u64,
+    request: Option<UiaGateRequest>,
+    win_response: Option<(u64, PreClickWindowSnap)>,
+    ui_response: Option<(u64, UiElementInfo)>,
+    shutdown: bool,
+}
+
+/// Dedicated COM-STA pre-click / pre-drop UIA + Win32 window snapshot gate that runs **in parallel**
+/// with `PreCommitCaptureGate` BEFORE `CallNextHookEx` delivers a click or drop!
+/// Guarantees closing windows (`×` Close), context menus, dialogs, dropdowns, and Explorer drop rows
+/// are inspected WHILE STILL ALIVE — and even if a slow legacy app stalls UIA past the 65ms deadline,
+/// the ~0.1ms `PreClickWindowSnap` (`root_hwnd`, `app_name`, `window_rect`, `caption_button`) is
+/// ALREADY captured so clicks NEVER bleed into background windows!
+struct PreCommitUiaGate {
+    inner: Arc<(Mutex<UiaGateState>, Condvar)>,
+    join: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl PreCommitUiaGate {
+    fn start() -> Arc<Self> {
+        let inner = Arc::new((
+            Mutex::new(UiaGateState {
+                seq: 0,
+                request: None,
+                win_response: None,
+                ui_response: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_inner = Arc::clone(&inner);
+        let handle = thread::Builder::new()
+            .name("guideslide-precommit-uia".to_string())
+            .spawn(move || {
+                let uia = UiaInspector::new();
+                let (lock, cvar) = &*worker_inner;
+                loop {
+                    let req = {
+                        let Ok(mut st) = lock.lock() else { break };
+                        while st.request.is_none() && !st.shutdown {
+                            st = match cvar.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if st.shutdown {
+                            break;
+                        }
+                        st.request.take()
+                    };
+                    let Some(req) = req else { continue };
+                    let mon = get_monitor_rect_at(req.x, req.y);
+                    // Step 1 (~0.1ms): publish Win32 window + caption-button snap immediately!
+                    let win_snap = pre_click_window_snapshot(req.x, req.y, mon);
+                    if let Ok(mut st) = lock.lock() {
+                        st.win_response = Some((req.seq, win_snap));
+                        cvar.notify_all();
+                    }
+                    // Step 2 (~6-20ms): inspect exact UIA control BEFORE click/drop mutates the UI!
+                    let ui_info = uia.inspect_at(req.x, req.y, mon);
+                    if let Ok(mut st) = lock.lock() {
+                        st.ui_response = Some((req.seq, ui_info));
+                        cvar.notify_all();
+                    }
+                }
+            })
+            .ok();
+        Arc::new(Self {
+            inner,
+            join: Mutex::new(handle),
+        })
+    }
+
+    #[cfg(test)]
+    fn start_with_fns<Fw, Fu>(win_fn: Fw, ui_fn: Fu) -> Arc<Self>
+    where
+        Fw: Fn(i32, i32) -> PreClickWindowSnap + Send + 'static,
+        Fu: Fn(i32, i32) -> UiElementInfo + Send + 'static,
+    {
+        let inner = Arc::new((
+            Mutex::new(UiaGateState {
+                seq: 0,
+                request: None,
+                win_response: None,
+                ui_response: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_inner = Arc::clone(&inner);
+        let handle = thread::Builder::new()
+            .name("guideslide-precommit-uia-test".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_inner;
+                loop {
+                    let req = {
+                        let Ok(mut st) = lock.lock() else { break };
+                        while st.request.is_none() && !st.shutdown {
+                            st = match cvar.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if st.shutdown {
+                            break;
+                        }
+                        st.request.take()
+                    };
+                    let Some(req) = req else { continue };
+                    let win_snap = win_fn(req.x, req.y);
+                    if let Ok(mut st) = lock.lock() {
+                        st.win_response = Some((req.seq, win_snap));
+                        cvar.notify_all();
+                    }
+                    let ui_info = ui_fn(req.x, req.y);
+                    if let Ok(mut st) = lock.lock() {
+                        st.ui_response = Some((req.seq, ui_info));
+                        cvar.notify_all();
+                    }
+                }
+            })
+            .ok();
+        Arc::new(Self {
+            inner,
+            join: Mutex::new(handle),
+        })
+    }
+
+    fn submit(&self, x: i32, y: i32) -> Option<u64> {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return None;
+        };
+        if st.shutdown {
+            return None;
+        }
+        st.seq = st.seq.wrapping_add(1).max(1);
+        let my_seq = st.seq;
+        st.request = Some(UiaGateRequest { seq: my_seq, x, y });
+        cvar.notify_all();
+        Some(my_seq)
+    }
+
+    fn wait_until(
+        &self,
+        my_seq: u64,
+        deadline: Instant,
+    ) -> (Option<PreClickWindowSnap>, Option<UiElementInfo>) {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return (None, None);
+        };
+        let mut win_out = None;
+        while !st.shutdown {
+            if win_out.is_none() && st.win_response.as_ref().is_some_and(|(s, _)| *s == my_seq) {
+                win_out = st.win_response.take().map(|(_, w)| w);
+            }
+            if st.ui_response.as_ref().is_some_and(|(s, _)| *s == my_seq) {
+                let ui_out = st.ui_response.take().map(|(_, u)| u);
+                if win_out.is_none()
+                    && st.win_response.as_ref().is_some_and(|(s, _)| *s == my_seq)
+                {
+                    win_out = st.win_response.take().map(|(_, w)| w);
+                }
+                return (win_out, ui_out);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return (win_out, None);
+            }
+            let Ok((next, wait_res)) = cvar.wait_timeout(st, rem) else {
+                return (win_out, None);
+            };
+            st = next;
+            if wait_res.timed_out() {
+                if win_out.is_none()
+                    && st.win_response.as_ref().is_some_and(|(s, _)| *s == my_seq)
+                {
+                    win_out = st.win_response.take().map(|(_, w)| w);
+                }
+                let ui_out = if st.ui_response.as_ref().is_some_and(|(s, _)| *s == my_seq) {
+                    st.ui_response.take().map(|(_, u)| u)
+                } else {
+                    None
+                };
+                return (win_out, ui_out);
+            }
+        }
+        (win_out, None)
+    }
+
     fn shutdown(&self) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
@@ -244,6 +473,7 @@ impl PreCommitCaptureGate {
 
 static GLOBAL_HOOK_TX: OnceLock<Mutex<Option<mpsc::Sender<RawHookEvent>>>> = OnceLock::new();
 static GLOBAL_CAPTURE_GATE: OnceLock<Mutex<Option<Arc<PreCommitCaptureGate>>>> = OnceLock::new();
+static GLOBAL_UIA_GATE: OnceLock<Mutex<Option<Arc<PreCommitUiaGate>>>> = OnceLock::new();
 static SESSION_EPOCH: OnceLock<Instant> = OnceLock::new();
 static HOOK_MY_PID: AtomicU32 = AtomicU32::new(0);
 static HOOK_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -282,6 +512,117 @@ fn capture_pre_commit(
     gate.capture_blocking(target, settle_delay_ms, timeout)
 }
 
+/// Runs raw BGRA framebuffer capture AND COM-STA pre-click UIA + Win32 window snapshot
+/// **simultaneously in parallel** BEFORE `CallNextHookEx` delivers a click or drop!
+/// Bounded by a single shared deadline (65ms) so Windows' 300ms `LowLevelHooksTimeout` is NEVER breached.
+#[cfg(windows)]
+fn capture_pre_commit_parallel(
+    x: i32,
+    y: i32,
+    settle_delay_ms: u64,
+    timeout: Duration,
+) -> (
+    Option<RawBgraFrame>,
+    Option<PreClickWindowSnap>,
+    Option<UiElementInfo>,
+) {
+    let cap_gate = GLOBAL_CAPTURE_GATE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| g.clone());
+    let uia_gate = GLOBAL_UIA_GATE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| g.clone());
+
+    let deadline = Instant::now() + timeout;
+    let cap_seq = cap_gate
+        .as_ref()
+        .and_then(|g| g.submit(GateTarget::Point(x, y), settle_delay_ms));
+    let uia_seq = uia_gate.as_ref().and_then(|g| g.submit(x, y));
+
+    let frame = match (cap_gate.as_ref(), cap_seq) {
+        (Some(g), Some(s)) => g.wait_until(s, deadline),
+        _ => None,
+    };
+    let (win_snap, ui_info) = match (uia_gate.as_ref(), uia_seq) {
+        (Some(g), Some(s)) => g.wait_until(s, deadline),
+        _ => (None, None),
+    };
+    (frame, win_snap, ui_info)
+}
+
+/// Pure, unit-testable click-target resolver fusing pre-click UIA, pre-click Win32 window snap
+/// (`root_hwnd` + titlebar caption buttons `Close`/`Maximize`/`Minimize`), and a safe post-click
+/// fallback that NEVER inspects a background window if the clicked window/menu already closed!
+fn resolve_click_target(
+    pre_ui: Option<UiElementInfo>,
+    pre_win: Option<&PreClickWindowSnap>,
+    live_root_hwnd: usize,
+    live_uia_fn: impl FnOnce() -> UiElementInfo,
+    lang: &str,
+) -> UiElementInfo {
+    let window_changed_or_closed = pre_win.is_some_and(|pw| {
+        pw.root_hwnd != 0 && live_root_hwnd != 0 && live_root_hwnd != pw.root_hwnd
+    });
+
+    let mut ui = if let Some(u) = pre_ui {
+        u
+    } else if window_changed_or_closed {
+        let pw = pre_win.unwrap();
+        UiElementInfo {
+            app_name: pw.app_name.clone(),
+            window_title: pw.window_title.clone(),
+            window_rect: pw.window_rect,
+            ..Default::default()
+        }
+    } else {
+        live_uia_fn()
+    };
+
+    if let Some(pw) = pre_win {
+        // Never allow a post-close background window to overwrite pre-click window identity!
+        if !pw.app_name.is_empty() && (ui.app_name.is_empty() || window_changed_or_closed) {
+            ui.app_name = pw.app_name.clone();
+            if !pw.window_title.is_empty() {
+                ui.window_title = pw.window_title.clone();
+            }
+            if pw.window_rect.is_some() {
+                ui.window_rect = pw.window_rect;
+            }
+        } else if ui.window_rect.is_none() && pw.window_rect.is_some() {
+            ui.window_rect = pw.window_rect;
+        }
+
+        // Rescue titlebar caption buttons (Close × / Maximize □ / Minimize ─) cleanly!
+        if let Some(cap_btn) = pw.caption_button {
+            let ui_mismatched_app =
+                !pw.app_name.is_empty() && !ui.app_name.eq_ignore_ascii_case(&pw.app_name);
+            let ui_missing_or_container = ui.name.is_empty()
+                || matches!(
+                    ui.control_type.as_str(),
+                    "" | "Document" | "Pane" | "Window" | "TitleBar"
+                );
+            if ui_mismatched_app || ui_missing_or_container {
+                if !pw.app_name.is_empty() {
+                    ui.app_name = pw.app_name.clone();
+                }
+                if !pw.window_title.is_empty() {
+                    ui.window_title = pw.window_title.clone();
+                }
+                if pw.window_rect.is_some() {
+                    ui.window_rect = pw.window_rect;
+                }
+                ui.name = localize_caption_button(cap_btn, lang).to_string();
+                ui.control_type = "Button".to_string();
+            }
+        }
+    }
+
+    ui.app_name = localize_app_name(&ui.app_name, lang);
+    ui
+}
+
 fn reset_hook_modifiers() {
     MOD_LCTRL.store(false, Ordering::Relaxed);
     MOD_RCTRL.store(false, Ordering::Relaxed);
@@ -304,6 +645,7 @@ pub struct RecorderSession {
     hook_thread_id: Arc<AtomicU32>,
     hook_abort: Arc<AtomicBool>,
     capture_gate: Option<Arc<PreCommitCaptureGate>>,
+    uia_gate: Option<Arc<PreCommitUiaGate>>,
     raw_tx: mpsc::Sender<RawHookEvent>,
     pub events_rx: mpsc::Receiver<RecorderEvent>,
     _hook_join: Option<thread::JoinHandle<()>>,
@@ -332,6 +674,12 @@ impl RecorderSession {
             *guard = Some(Arc::clone(&capture_gate));
         }
 
+        let uia_gate = PreCommitUiaGate::start();
+        let uia_slot = GLOBAL_UIA_GATE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = uia_slot.lock() {
+            *guard = Some(Arc::clone(&uia_gate));
+        }
+
         let slot = GLOBAL_HOOK_TX.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = slot.lock() {
             *guard = Some(raw_tx.clone());
@@ -356,7 +704,11 @@ impl RecorderSession {
                 if let Ok(mut g) = gate_slot.lock() {
                     *g = None;
                 }
+                if let Ok(mut g) = uia_slot.lock() {
+                    *g = None;
+                }
                 capture_gate.shutdown();
+                uia_gate.shutdown();
                 format!("Kon hook-thread niet starten: {e}")
             })?;
 
@@ -369,7 +721,11 @@ impl RecorderSession {
             if let Ok(mut guard) = gate_slot.lock() {
                 *guard = None;
             }
+            if let Ok(mut guard) = uia_slot.lock() {
+                *guard = None;
+            }
             capture_gate.shutdown();
+            uia_gate.shutdown();
             post_wm_quit_to_tid(hook_thread_id.load(Ordering::SeqCst));
             let _ = hook_join.join();
             return Err("De Windows opname-hook startte niet op tijd.".to_string());
@@ -390,7 +746,11 @@ impl RecorderSession {
                 if let Ok(mut guard) = gate_slot.lock() {
                     *guard = None;
                 }
+                if let Ok(mut guard) = uia_slot.lock() {
+                    *guard = None;
+                }
                 capture_gate.shutdown();
+                uia_gate.shutdown();
                 post_wm_quit_to_tid(hook_thread_id.load(Ordering::SeqCst));
                 let _ = hook_join.join();
                 return Err(format!("Kon capture-worker niet starten: {e}"));
@@ -402,6 +762,7 @@ impl RecorderSession {
             hook_thread_id,
             hook_abort,
             capture_gate: Some(capture_gate),
+            uia_gate: Some(uia_gate),
             raw_tx,
             events_rx,
             _hook_join: Some(hook_join),
@@ -441,8 +802,16 @@ impl RecorderSession {
                 *guard = None;
             }
         }
+        if let Some(uia_slot) = GLOBAL_UIA_GATE.get() {
+            if let Ok(mut guard) = uia_slot.lock() {
+                *guard = None;
+            }
+        }
         if let Some(gate) = self.capture_gate.take() {
             gate.shutdown();
+        }
+        if let Some(ugate) = self.uia_gate.take() {
+            ugate.shutdown();
         }
         let _ = self.raw_tx.send(RawHookEvent::Stop);
 
@@ -2068,6 +2437,8 @@ fn run_capture_worker(
                 y,
                 time,
                 pre_drop_shot,
+                pre_drop_win,
+                pre_drop_ui,
             }) => {
                 let hover_snap = last_drag_hover.take();
                 if window_pid_at(x, y) == my_pid {
@@ -2095,25 +2466,47 @@ fn run_capture_worker(
                     continue;
                 }
 
-                // Prefer the pre-drop DragHover UIA target captured WHILE the mouse was still held
-                // over the target (immune to Explorer shifting list rows upward after drop!).
-                let target_ui = if let Some((hx, hy, ht, _hmon, hui)) = hover_snap.filter(
-                    |(hx, hy, ht, _, hui)| {
-                        time.saturating_duration_since(*ht) <= Duration::from_millis(500)
-                            && (x - *hx).abs() <= 32
-                            && (y - *hy).abs() <= 32
-                            && (!hui.name.is_empty()
-                                || is_explorer_app(&hui.app_name)
-                                || hui.window_title.eq_ignore_ascii_case("Program Manager"))
-                    },
-                ) {
-                    let _ = (hx, hy, ht);
+                // Prefer the EXACT pre-drop UIA target captured BEFORE WM_LBUTTONUP delivered the drop,
+                // refined with pre-drop DragHover if hover captured a more specific item within 32px!
+                let fresh_hover = hover_snap.and_then(|(hx, hy, ht, _hmon, hui)| {
+                    if time.saturating_duration_since(ht) <= Duration::from_millis(500)
+                        && (x - hx).abs() <= 32
+                        && (y - hy).abs() <= 32
+                        && (!hui.name.is_empty()
+                            || is_explorer_app(&hui.app_name)
+                            || hui.window_title.eq_ignore_ascii_case("Program Manager"))
+                    {
+                        Some(hui)
+                    } else {
+                        None
+                    }
+                });
+                let mut target_ui = if let Some(pui) = pre_drop_ui {
+                    let pui_generic = pui.name.trim().is_empty()
+                        || is_generic_drop_container_name(&pui.name);
+                    if pui_generic {
+                        if let Some(hui) = fresh_hover.filter(|h| {
+                            !h.name.trim().is_empty() && !is_generic_drop_container_name(&h.name)
+                        }) {
+                            hui
+                        } else {
+                            pui
+                        }
+                    } else {
+                        pui
+                    }
+                } else if let Some(hui) = fresh_hover {
                     hui
                 } else {
-                    let mut live_ui = uia.inspect_at(x, y, dst_mon);
-                    live_ui.app_name = localize_app_name(&live_ui.app_name, &config.language);
-                    live_ui
+                    resolve_click_target(
+                        None,
+                        pre_drop_win.as_ref(),
+                        root_hwnd_at(x, y),
+                        || uia.inspect_at(x, y, dst_mon),
+                        &config.language,
+                    )
                 };
+                target_ui.app_name = localize_app_name(&target_ui.app_name, &config.language);
 
                 let Some(decision) = evaluate_drag_drop(
                     prev_ref.right_click,
@@ -2183,10 +2576,14 @@ fn run_capture_worker(
                 right_click,
                 time,
                 pre_shot,
+                pre_win,
+                pre_ui,
             }) => {
                 last_drag_hover = None;
                 // Ignore clicks on Guideslide itself!
-                if window_pid_at(x, y) == my_pid {
+                if pre_win.as_ref().is_some_and(|pw| pw.pid == my_pid)
+                    || (pre_win.is_none() && window_pid_at(x, y) == my_pid)
+                {
                     continue;
                 }
                 // Filter hardware mouse switch bounce (<75ms on identical spot)
@@ -2302,16 +2699,27 @@ fn run_capture_worker(
                     }
                 }
 
-                let mut ui_info = uia.inspect_at(x, y, cap.monitor);
-                ui_info.app_name = localize_app_name(&ui_info.app_name, &config.language);
+                let mut ui_info = resolve_click_target(
+                    pre_ui,
+                    pre_win.as_ref(),
+                    root_hwnd_at(x, y),
+                    || uia.inspect_at(x, y, cap.monitor),
+                    &config.language,
+                );
 
-                // Fast local Windows OCR fallback (~25ms) ONLY when UIA returned empty/Document/Pane
-                // (e.g. GitHub repo links or Chromium toolbar buttons before accessibility tree hydrates!)
-                if ui_info.name.is_empty() && !ui_info.is_password && !is_explorer_app(&ui_info.app_name)
+                // Fast local Windows OCR fallback (~25ms) ONLY when UIA returned empty/Document/Pane,
+                // NOT on titlebar caption buttons, NOT in Explorer, and STRICTLY clipped to `window_rect`!
+                if ui_info.name.is_empty()
+                    && !ui_info.is_password
+                    && !is_explorer_app(&ui_info.app_name)
+                    && pre_win.as_ref().is_none_or(|pw| pw.caption_button.is_none())
                 {
-                    if let Some((ocr_lbl, ocr_rect)) =
-                        crate::local_ocr::quick_ocr_label_at(&cap.image, nx, ny)
-                    {
+                    if let Some((ocr_lbl, ocr_rect)) = crate::local_ocr::quick_ocr_label_at(
+                        &cap.image,
+                        nx,
+                        ny,
+                        ui_info.window_rect,
+                    ) {
                         ui_info.name = ocr_lbl;
                         if ui_info.element_rect.is_none() {
                             ui_info.element_rect = ocr_rect;
@@ -2733,19 +3141,18 @@ unsafe extern "system" fn low_level_mouse_proc(
                 } else {
                     0
                 };
-                // Snapshot exact pre-click framebuffer via bounded gate (<65ms, typically ~8-15ms)
-                // BEFORE CallNextHookEx delivers the click to the target app!
-                let pre_shot = capture_pre_commit(
-                    GateTarget::Point(x, y),
-                    settle_ms,
-                    Duration::from_millis(65),
-                );
+                // Snapshot exact pre-click framebuffer AND pre-click UIA/window identity IN PARALLEL
+                // (<65ms shared cap, typically ~12-22ms) BEFORE CallNextHookEx delivers the click!
+                let (pre_shot, pre_win, pre_ui) =
+                    capture_pre_commit_parallel(x, y, settle_ms, Duration::from_millis(65));
                 send_hook_event(RawHookEvent::MouseDown {
                     x,
                     y,
                     right_click: msg == WM_RBUTTONDOWN,
                     time: Instant::now(),
                     pre_shot,
+                    pre_win,
+                    pre_ui,
                 });
             }
         } else if msg == WM_LBUTTONUP {
@@ -2754,6 +3161,8 @@ unsafe extern "system" fn low_level_mouse_proc(
             let y = info.pt.y;
             let was_down = HOOK_LBUTTON_DOWN.swap(false, Ordering::SeqCst);
             let mut pre_drop_shot = None;
+            let mut pre_drop_win = None;
+            let mut pre_drop_ui = None;
             if was_down {
                 let dx = (x - HOOK_LBUTTON_X.load(Ordering::Relaxed)) as i64;
                 let dy = (y - HOOK_LBUTTON_Y.load(Ordering::Relaxed)) as i64;
@@ -2764,13 +3173,12 @@ unsafe extern "system" fn low_level_mouse_proc(
                     && (115..=25_000).contains(&dt_ms)
                     && (my_pid == 0 || window_pid_at(x, y) != my_pid)
                 {
-                    // Freeze framebuffer BEFORE WM_LBUTTONUP completes the drop so the dragged file
-                    // is STILL at its start row AND the drop target highlight is live under the cursor!
-                    pre_drop_shot = capture_pre_commit(
-                        GateTarget::Point(x, y),
-                        0,
-                        Duration::from_millis(65),
-                    );
+                    // Freeze framebuffer AND inspect drop target IN PARALLEL BEFORE WM_LBUTTONUP completes!
+                    let (shot, win, ui) =
+                        capture_pre_commit_parallel(x, y, 0, Duration::from_millis(65));
+                    pre_drop_shot = shot;
+                    pre_drop_win = win;
+                    pre_drop_ui = ui;
                 }
             }
             send_hook_event(RawHookEvent::MouseUp {
@@ -2778,6 +3186,8 @@ unsafe extern "system" fn low_level_mouse_proc(
                 y,
                 time: Instant::now(),
                 pre_drop_shot,
+                pre_drop_win,
+                pre_drop_ui,
             });
         }
     }
@@ -4095,6 +4505,8 @@ mod tests {
                 right_click: false,
                 time: t0,
                 pre_shot: Some(make_solid_bgra_frame(1920, 1080, 20, 30, 40)),
+                pre_win: None,
+                pre_ui: None,
             })
             .unwrap();
         // 2. Duplicate taskbar tap #2 900ms later on identical screen -> MUST be suppressed!
@@ -4105,6 +4517,8 @@ mod tests {
                 right_click: false,
                 time: t0 + Duration::from_millis(900),
                 pre_shot: Some(make_solid_bgra_frame(1920, 1080, 20, 30, 40)),
+                pre_win: None,
+                pre_ui: None,
             })
             .unwrap();
         // 3. Click Edge address bar (y=62) with New Tab frame (R=50,G=60,B=70)
@@ -4116,6 +4530,8 @@ mod tests {
                 right_click: false,
                 time: t_addr,
                 pre_shot: Some(make_solid_bgra_frame(1920, 1080, 50, 60, 70)),
+                pre_win: None,
+                pre_ui: None,
             })
             .unwrap();
         // 4. Type "googl" + typo "x" + Backspace + "e" + Enter with Pre-Enter frame (R=11,G=220,B=33)!
@@ -4147,6 +4563,8 @@ mod tests {
                 right_click: false,
                 time: t_dbl,
                 pre_shot: Some(make_solid_bgra_frame(1920, 1080, 80, 90, 100)),
+                pre_win: None,
+                pre_ui: None,
             })
             .unwrap();
         raw_tx
@@ -4156,6 +4574,8 @@ mod tests {
                 right_click: false,
                 time: t_dbl + Duration::from_millis(180),
                 pre_shot: Some(make_solid_bgra_frame(1920, 1080, 80, 90, 100)),
+                pre_win: None,
+                pre_ui: None,
             })
             .unwrap();
         // 7. Stop cleanly
@@ -4224,5 +4644,109 @@ mod tests {
         assert!(saw_double_click, "Rapid second click must upgrade to DoubleClick!");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_click_target_prevents_closing_explorer_from_bleeding_into_edge() {
+        // Exact Slide 7 regression test:
+        // User clicks red `×` Close button on File Explorer (HWND 0x1111). Explorer closes IMMEDIATELY
+        // revealing Microsoft Edge (HWND 0x9999) underneath BEFORE post-click fallback runs!
+        let exp_win = PreClickWindowSnap {
+            root_hwnd: 0x1111,
+            pid: 4200,
+            app_name: "Windows Verkenner".to_string(),
+            window_title: "Downloads - File Explorer".to_string(),
+            window_rect: Some(NormRect::new(0.10, 0.25, 0.45, 0.55)),
+            caption_button: Some("Close"),
+        };
+
+        // Case 1: UIA timed out (None) AND Explorer already closed (live HWND = 0x9999 = Edge)
+        let mut live_called = false;
+        let resolved_en = resolve_click_target(
+            None,
+            Some(&exp_win),
+            0x9999,
+            || {
+                live_called = true;
+                mk_ui("", "Document", "Microsoft Edge", "GitHub - Microsoft Edge", None)
+            },
+            "en",
+        );
+        assert!(!live_called, "Must NEVER inspect background Edge window after Explorer closed!");
+        assert_eq!(resolved_en.app_name, "File Explorer");
+        assert_eq!(resolved_en.name, "Close");
+        assert_eq!(resolved_en.control_type, "Button");
+        let (title, desc) = Step::build_auto_text_localized("en", StepKind::LeftClick, &resolved_en, None, false);
+        assert_eq!(title, "Click 'Close'");
+        assert_eq!(desc, "Click the 'Close' button in File Explorer.");
+
+        // Case 2: Dutch localization for Close button
+        let resolved_nl = resolve_click_target(None, Some(&exp_win), 0x9999, || UiElementInfo::default(), "nl");
+        assert_eq!(resolved_nl.app_name, "Windows Verkenner");
+        assert_eq!(resolved_nl.name, "Sluiten");
+
+        // Case 3: Pre-click UIA captured a context-menu item BEFORE menu vanished
+        let menu_ui = mk_ui("Extract All...", "MenuItem", "Windows Verkenner", "ContextMenu", None);
+        let resolved_menu = resolve_click_target(
+            Some(menu_ui),
+            Some(&PreClickWindowSnap {
+                root_hwnd: 0x2222,
+                pid: 4200,
+                app_name: "Windows Verkenner".to_string(),
+                window_title: "Downloads".to_string(),
+                window_rect: None,
+                caption_button: None,
+            }),
+            0x9999,
+            || mk_ui("WRONG", "Document", "Microsoft Edge", "GitHub", None),
+            "en",
+        );
+        assert_eq!(resolved_menu.name, "Extract All...");
+        assert_eq!(resolved_menu.app_name, "File Explorer");
+        assert_eq!(resolved_menu.control_type, "MenuItem");
+    }
+
+    #[test]
+    fn pre_commit_uia_gate_returns_win_snap_even_when_uia_stalls() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c_ui = Arc::clone(&calls);
+
+        let gate = PreCommitUiaGate::start_with_fns(
+            |_x, _y| PreClickWindowSnap {
+                root_hwnd: 0xABCD,
+                pid: 1234,
+                app_name: "Windows Verkenner".to_string(),
+                window_title: "Downloads".to_string(),
+                window_rect: Some(NormRect::new(0.1, 0.1, 0.6, 0.6)),
+                caption_button: Some("Close"),
+            },
+            move |_x, _y| {
+                let n = c_ui.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Simulate slow legacy app hanging UIA for 150ms
+                    thread::sleep(Duration::from_millis(150));
+                }
+                mk_ui("Close", "Button", "Windows Verkenner", "Downloads", None)
+            },
+        );
+
+        let seq1 = gate.submit(700, 296).unwrap();
+        let t0 = Instant::now();
+        let (win1, ui1) = gate.wait_until(seq1, t0 + Duration::from_millis(55));
+        let wait_ms = t0.elapsed().as_millis();
+        assert!(wait_ms < 110, "UIA gate exceeded safe hook wait: {wait_ms}ms");
+        assert!(ui1.is_none(), "Stalled UIA must time out cleanly");
+        let w1 = win1.expect("0.1ms PreClickWindowSnap MUST STILL be returned when UIA times out!");
+        assert_eq!(w1.caption_button, Some("Close"));
+        assert_eq!(w1.root_hwnd, 0xABCD);
+
+        // Wait for stalled worker to finish, then confirm seq2 returns BOTH win_snap & ui_info cleanly!
+        thread::sleep(Duration::from_millis(130));
+        let seq2 = gate.submit(700, 296).unwrap();
+        let (win2, ui2) = gate.wait_until(seq2, Instant::now() + Duration::from_millis(65));
+        assert!(win2.is_some());
+        assert_eq!(ui2.expect("Seq2 UIA must succeed cleanly").name, "Close");
+        gate.shutdown();
     }
 }

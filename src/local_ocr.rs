@@ -240,14 +240,48 @@ pub fn recognize_clicked_button_local(
     Err("Windows OCR is alleen beschikbaar op Windows.".to_string())
 }
 
+/// Rejects truncated paragraph/body-prose snippets (e.g. `"Rust (Word, PDF, PowerPoint, MP4,"`)
+/// that are never real button/link labels.
+fn looks_like_truncated_prose_label(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.ends_with(',') || t.ends_with(';') || t.ends_with(':') {
+        return true;
+    }
+    let open_p = t.chars().filter(|&c| c == '(').count();
+    let close_p = t.chars().filter(|&c| c == ')').count();
+    if open_p != close_p {
+        return true;
+    }
+    let open_b = t.chars().filter(|&c| c == '[').count();
+    let close_b = t.chars().filter(|&c| c == ']').count();
+    if open_b != close_b {
+        return true;
+    }
+    let comma_count = t.chars().filter(|&c| c == ',').count();
+    if comma_count >= 2 {
+        return true;
+    }
+    let word_count = t.split_whitespace().count();
+    if word_count >= 6 && t.chars().count() > 42 {
+        return true;
+    }
+    false
+}
+
 /// Fast local OCR lookup tightly cropped around a single click point `(nx, ny)` (~20-40ms).
 /// Used as a live recording fallback ONLY when Windows UI Automation returns empty or a generic
-/// browser `Document`/`Pane` container (e.g. GitHub repo links or Edge toolbar icons!).
+/// browser `Document`/`Pane` container (e.g. GitHub repo links or web buttons).
+/// Strictly clips the OCR region inside `window_rect` (never bleeds into background windows!)
+/// and requires the click to physically hit the label (or sit immediately beside an icon on the same row).
 #[cfg(windows)]
 pub fn quick_ocr_label_at(
     shot: &RgbaImage,
     nx: f32,
     ny: f32,
+    window_rect: Option<NormRect>,
 ) -> Option<(String, Option<NormRect>)> {
     let (img_w, img_h) = shot.dimensions();
     if img_w < 32 || img_h < 32 {
@@ -258,12 +292,34 @@ pub fn quick_ocr_label_at(
     let cx_px = (nx.clamp(0.0, 1.0) * img_w as f32).round() as i32;
     let cy_px = (ny.clamp(0.0, 1.0) * img_h as f32).round() as i32;
 
-    let crop_w = ((380.0 * dpi_scale).round() as i32).min(img_w as i32).max(16);
-    let crop_h = ((110.0 * dpi_scale).round() as i32).min(img_h as i32).max(16);
-    let x0 = (cx_px - crop_w / 2).clamp(0, (img_w as i32 - crop_w).max(0)) as u32;
-    let y0 = (cy_px - crop_h / 2).clamp(0, (img_h as i32 - crop_h).max(0)) as u32;
-    let cw = crop_w as u32;
-    let ch = crop_h as u32;
+    // Strictly bound the OCR crop inside the clicked window so background windows can NEVER leak in!
+    let (min_x_bound, min_y_bound, max_x_bound, max_y_bound) = if let Some(wr) = window_rect {
+        let wx0 = (wr.x * img_w as f32).floor().clamp(0.0, (img_w - 1) as f32) as i32;
+        let wy0 = (wr.y * img_h as f32).floor().clamp(0.0, (img_h - 1) as f32) as i32;
+        let wx1 = ((wr.x + wr.w) * img_w as f32)
+            .ceil()
+            .clamp((wx0 + 1) as f32, img_w as f32) as i32;
+        let wy1 = ((wr.y + wr.h) * img_h as f32)
+            .ceil()
+            .clamp((wy0 + 1) as f32, img_h as f32) as i32;
+        (wx0, wy0, wx1, wy1)
+    } else {
+        (0, 0, img_w as i32, img_h as i32)
+    };
+
+    let half_w = (170.0 * dpi_scale).round() as i32;
+    let half_h = (42.0 * dpi_scale).round() as i32;
+    let bx0 = (cx_px - half_w).clamp(min_x_bound, max_x_bound);
+    let by0 = (cy_px - half_h).clamp(min_y_bound, max_y_bound);
+    let bx1 = (cx_px + half_w).clamp(bx0, max_x_bound);
+    let by1 = (cy_px + half_h).clamp(by0, max_y_bound);
+    let cw = (bx1 - bx0) as u32;
+    let ch = (by1 - by0) as u32;
+    if cw < 16 || ch < 12 {
+        return None;
+    }
+    let x0 = bx0 as u32;
+    let y0 = by0 as u32;
 
     let cropped = imageops::crop_imm(shot, x0, y0, cw, ch).to_image();
     let scale = 2u32;
@@ -278,20 +334,40 @@ pub fn quick_ocr_label_at(
     let click_in_up_x = (cx_px as f32 - x0 as f32) * scale as f32;
     let click_in_up_y = (cy_px as f32 - y0 as f32) * scale as f32;
     let eff_scale = scale as f32 * dpi_scale;
-    // Strict radius + exact-hit preference so we NEVER label an empty background click with distant text!
+    // Tight hit radius (~26px) + strict same-row check so clicking an icon-only button (e.g. `×`)
+    // NEVER grabs random nearby text from another line!
     let (chosen, exact) = find_best_group_near_point(
         &groups,
         click_in_up_x,
         click_in_up_y,
         eff_scale,
-        56.0 * eff_scale,
+        26.0 * eff_scale,
         None,
     )?;
-    if !exact && chosen.text.chars().count() < 3 {
-        return None;
+    if !exact {
+        let dy = if click_in_up_y < chosen.min_y {
+            chosen.min_y - click_in_up_y
+        } else if click_in_up_y > chosen.max_y {
+            click_in_up_y - chosen.max_y
+        } else {
+            0.0
+        };
+        let dx = if click_in_up_x < chosen.min_x {
+            chosen.min_x - click_in_up_x
+        } else if click_in_up_x > chosen.max_x {
+            click_in_up_x - chosen.max_x
+        } else {
+            0.0
+        };
+        if dy > 10.0 * eff_scale || dx > 24.0 * eff_scale || chosen.text.chars().count() < 3 {
+            return None;
+        }
     }
     let label = clean_ui_label(&chosen.text);
-    if label.is_empty() || is_weak_or_noisy_ui_label(&label) {
+    if label.is_empty()
+        || is_weak_or_noisy_ui_label(&label)
+        || looks_like_truncated_prose_label(&label)
+    {
         return None;
     }
     let pad_x = 6.0 * dpi_scale;
@@ -312,6 +388,7 @@ pub fn quick_ocr_label_at(
     _shot: &RgbaImage,
     _nx: f32,
     _ny: f32,
+    _window_rect: Option<NormRect>,
 ) -> Option<(String, Option<NormRect>)> {
     None
 }
@@ -1748,7 +1825,7 @@ mod tests {
         );
 
         let t0 = std::time::Instant::now();
-        let hit = quick_ocr_label_at(&shot, 340.0 / 1280.0, 312.0 / 720.0);
+        let hit = quick_ocr_label_at(&shot, 340.0 / 1280.0, 312.0 / 720.0, None);
         let ms = t0.elapsed().as_millis();
         eprintln!("[quick_ocr_label_at] result={hit:?} in {ms}ms");
         if let Some((lbl, rect)) = hit {
@@ -1760,7 +1837,33 @@ mod tests {
         }
 
         // Clicking blank background far away from text MUST return None (no phantom label!)
-        let blank = quick_ocr_label_at(&shot, 0.85, 0.85);
+        let blank = quick_ocr_label_at(&shot, 0.85, 0.85, None);
         assert!(blank.is_none(), "Blank background must not invent a label, got {blank:?}");
+
+        // Exact Slide 7 regression test:
+        // Background Edge window shows "Rust (Word, PDF, PowerPoint, MP4," 12px ABOVE File Explorer's
+        // top border (y=280..650), and the user clicks Explorer's red `×` icon at y=296!
+        let mut s7 = RgbaImage::from_pixel(1280, 720, Rgba([13, 17, 23, 255]));
+        crate::render::draw_text_rgba(
+            &mut s7,
+            &fonts,
+            false,
+            18.0,
+            520,
+            252,
+            "Rust (Word, PDF, PowerPoint, MP4,",
+            Rgba([220, 226, 234, 255]),
+        );
+        let explorer_wr = NormRect::from_pixels(200, 280, 520, 370, 1280, 720);
+        // Click on Explorer's top-right red `×` button at (700, 296)
+        let clipped = quick_ocr_label_at(&s7, 700.0 / 1280.0, 296.0 / 720.0, explorer_wr);
+        assert!(
+            clipped.is_none(),
+            "Window-clipped OCR must NEVER read Edge paragraph text above Explorer! got {clipped:?}"
+        );
+        // Even WITHOUT window clipping, truncated comma-list prose must be rejected!
+        assert!(looks_like_truncated_prose_label("Rust (Word, PDF, PowerPoint, MP4,"));
+        assert!(!looks_like_truncated_prose_label("chendo24/goy-android"));
+        assert!(!looks_like_truncated_prose_label("Extract All"));
     }
 }

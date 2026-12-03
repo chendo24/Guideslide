@@ -1488,12 +1488,14 @@ body.recording-mode :is(.toast-stack, .progress-pill, .craft-popover, dialog) {
   height: 100%;
   pointer-events: none;
   overflow: visible;
+  z-index: 2;
 }
 .click-marker {
   position: absolute; width: 34px; height: 34px; transform: translate(-50%, -50%);
   border-radius: 50%; border: 3px solid var(--accent); background: var(--accent-soft);
   box-shadow: 0 0 0 2.5px rgba(255, 255, 255, 0.94), 0 4px 14px rgba(0, 0, 0, 0.25);
   pointer-events: none;
+  z-index: 3;
 }
 .click-marker::after {
   content: ""; position: absolute; left: 50%; top: 50%; width: 6px; height: 6px;

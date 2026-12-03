@@ -18,7 +18,7 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.7.3',
+  appVersion: '0.7.4',
   installModeLabel: '',
   isMsix: false,
   isElevated: false,
@@ -46,6 +46,7 @@ const state = {
   blurDrag: null,
   boxDrag: null,
   panDrag: null,
+  arrowDrag: null,
   pendingConfirm: null,
   lastRecordedLabel: '',
   outlineSignature: '',
@@ -1484,6 +1485,7 @@ function buildDragOverlaySvg(sxNorm, syNorm, txNorm, tyNorm, cropAspect) {
   const inner = `
     <circle cx="${f(tx)}" cy="${f(ty)}" r="${targetR}" fill="var(--accent-soft)" stroke="rgba(255,255,255,0.94)" stroke-width="8" />
     <circle cx="${f(tx)}" cy="${f(ty)}" r="${targetR - 1}" fill="none" stroke="var(--accent)" stroke-width="4.5" />
+    <circle cx="${f(tx)}" cy="${f(ty)}" r="6" fill="var(--accent)" />
     ${showShaft ? `<line x1="${f(shaftStartX)}" y1="${f(shaftStartY)}" x2="${f(shaftEndX)}" y2="${f(shaftEndY)}" stroke="rgba(255,255,255,0.94)" stroke-width="13.5" stroke-linecap="round" />` : ''}
     <polygon points="${f(hTipX)},${f(hTipY)} ${f(hW1x)},${f(hW1y)} ${f(hW2x)},${f(hW2y)}" fill="rgba(255,255,255,0.94)" stroke="rgba(255,255,255,0.94)" stroke-width="2" stroke-linejoin="round" />
     ${showShaft ? `<line x1="${f(shaftStartX)}" y1="${f(shaftStartY)}" x2="${f(shaftEndX)}" y2="${f(shaftEndY)}" stroke="var(--accent)" stroke-width="7" stroke-linecap="round" />` : ''}
@@ -1596,6 +1598,9 @@ function applyStageOverlays(step, stepNum) {
     badge.classList.toggle('flip-left', cx > 0.88);
 
     if (dragSvg) {
+      // IMPORTANT: Never use `.hidden` on SVGElement (it is an HTMLElement-only IDL property,
+      // so `dragSvg.hidden = false` never removes `[hidden]` in Chromium/WebView2!).
+      dragSvg.removeAttribute('hidden');
       if (step.drag_to_pos) {
         const [dmx, dmy] = mapPt(step.drag_to_pos[0], step.drag_to_pos[1]);
         const tx = Math.min(0.98, Math.max(0.02, dmx));
@@ -1606,20 +1611,21 @@ function applyStageOverlays(step, stepNum) {
           dragSvg.setAttribute('viewBox', svgData.viewBox);
           dragSvg.setAttribute('preserveAspectRatio', 'none');
           dragSvg.innerHTML = svgData.inner;
-          dragSvg.hidden = false;
+          dragSvg.style.display = 'block';
         } else {
-          dragSvg.hidden = true;
+          dragSvg.style.display = 'none';
           dragSvg.innerHTML = '';
         }
       } else {
-        dragSvg.hidden = true;
+        dragSvg.style.display = 'none';
         dragSvg.innerHTML = '';
       }
     }
   } else {
     marker.hidden = true;
     if (dragSvg) {
-      dragSvg.hidden = true;
+      dragSvg.removeAttribute('hidden');
+      dragSvg.style.display = 'none';
       dragSvg.innerHTML = '';
     }
   }
@@ -3151,6 +3157,30 @@ function wireEvents() {
         };
         try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
         mask.classList.add('panning');
+      } else if (sel.step.kind === 'DragDrop' && sel.step.show_click_indicator) {
+        // On DragDrop slides: grab near destination ring to adjust drop target, or drag anywhere
+        // from start -> end to reposition the full drag arrow cleanly!
+        const rect = mask.getBoundingClientRect();
+        const crop = computeNormalizedCrop(sel.step);
+        let mode = 'both';
+        if (sel.step.drag_to_pos) {
+          const du = (sel.step.drag_to_pos[0] - crop.x) / Math.max(0.001, crop.w);
+          const dv = (sel.step.drag_to_pos[1] - crop.y) / Math.max(0.001, crop.h);
+          const distToEndPx = Math.hypot((pt.u - du) * rect.width, (pt.v - dv) * rect.height);
+          if (distToEndPx <= 28) {
+            mode = 'end';
+          }
+        }
+        state.arrowDrag = {
+          stepId: sel.step.id,
+          pointerId: ev.pointerId,
+          startX: ev.clientX,
+          startY: ev.clientY,
+          startOrig: [pt.ox, pt.oy],
+          mode,
+          moved: false,
+        };
+        try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
       } else {
         // Move focus / click position ONLY — NEVER reactivate `show_click_indicator` when turned off!
         sel.step.click_pos = [pt.ox, pt.oy];
@@ -3177,6 +3207,27 @@ function wireEvents() {
   });
 
   mask.addEventListener('pointermove', (ev) => {
+    if (state.arrowDrag && state.arrowDrag.pointerId === ev.pointerId) {
+      const sel = getSelectedStep();
+      if (!sel || sel.step.id !== state.arrowDrag.stepId) {
+        cancelAllDrags();
+        return;
+      }
+      const dxPx = ev.clientX - state.arrowDrag.startX;
+      const dyPx = ev.clientY - state.arrowDrag.startY;
+      if (!state.arrowDrag.moved && Math.hypot(dxPx, dyPx) < 6) return;
+      state.arrowDrag.moved = true;
+      const pt = screenToOrig(ev.clientX, ev.clientY, sel.step);
+      if (state.arrowDrag.mode === 'end') {
+        sel.step.drag_to_pos = [pt.ox, pt.oy];
+      } else {
+        sel.step.click_pos = state.arrowDrag.startOrig;
+        sel.step.drag_to_pos = [pt.ox, pt.oy];
+      }
+      applyStageOverlays(sel.step, sel.idx + 1);
+      return;
+    }
+
     if (state.panDrag && state.panDrag.pointerId === ev.pointerId) {
       const sel = getSelectedStep();
       if (!sel || sel.step.id !== state.panDrag.stepId) {
@@ -3219,6 +3270,29 @@ function wireEvents() {
   });
 
   const finishPointerDrag = (ev) => {
+    if (state.arrowDrag && state.arrowDrag.pointerId === ev.pointerId) {
+      const ad = state.arrowDrag;
+      state.arrowDrag = null;
+      try { mask.releasePointerCapture(ad.pointerId); } catch (_) {}
+      const sel = getSelectedStep();
+      if (!sel || sel.step.id !== ad.stepId) return;
+      if (!ad.moved) {
+        if (ad.mode === 'end') {
+          sel.step.drag_to_pos = ad.startOrig;
+        } else {
+          sel.step.click_pos = ad.startOrig;
+        }
+      }
+      applyStageOverlays(sel.step, sel.idx + 1);
+      syncOutlineClickDot(sel.step);
+      sendIpc('update_step', {
+        id: sel.step.id,
+        click_pos: sel.step.click_pos,
+        drag_to_pos: sel.step.drag_to_pos ?? null,
+      });
+      return;
+    }
+
     if (state.panDrag && state.panDrag.pointerId === ev.pointerId) {
       const pan = state.panDrag;
       state.panDrag = null;
@@ -3298,6 +3372,10 @@ function wireEvents() {
   };
 
   function cancelAllDrags() {
+    if (state.arrowDrag) {
+      try { mask.releasePointerCapture(state.arrowDrag.pointerId); } catch (_) {}
+      state.arrowDrag = null;
+    }
     if (state.panDrag) {
       try { mask.releasePointerCapture(state.panDrag.pointerId); } catch (_) {}
       state.panDrag = null;

@@ -146,15 +146,221 @@ pub fn capture_monitor_at_raw_bgra(x: i32, y: i32) -> Result<RawBgraFrame, Strin
     capture_rect_raw_bgra(get_monitor_rect_at(x, y))
 }
 
+/// Fast Win32 window snapshot captured BEFORE `CallNextHookEx` delivers a click/drop (~0.1ms).
+/// Prevents closing windows (e.g. clicking Explorer's `×` Close button), dialogs, or popup menus
+/// from ever being misattributed to whichever background window sits underneath!
+#[derive(Debug, Clone, Default)]
+pub struct PreClickWindowSnap {
+    pub root_hwnd: usize,
+    pub pid: u32,
+    pub app_name: String,
+    pub window_title: String,
+    pub window_rect: Option<crate::model::NormRect>,
+    /// `"Close"`, `"Maximize"`, or `"Minimize"` when the click landed on a titlebar caption button.
+    pub caption_button: Option<&'static str>,
+}
+
+/// Returns the crisp visible window bounding rect via `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`
+/// (strips Windows 10/11's invisible 7px resize shadow so ActiveWindow crops have zero background slivers!),
+/// falling back to `GetWindowRect` if DWM is unavailable.
+#[cfg(windows)]
+fn visible_window_rect(
+    hwnd: windows::Win32::Foundation::HWND,
+) -> Option<windows::Win32::Foundation::RECT> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    unsafe {
+        let mut rect = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut _,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            return Some(rect);
+        }
+        if GetWindowRect(hwnd, &mut rect).is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            return Some(rect);
+        }
+        None
+    }
+}
+
+/// Returns the root top-level HWND under screen point `(x, y)` (0 if none).
+#[cfg(windows)]
+pub fn root_hwnd_at(x: i32, y: i32) -> usize {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.0.is_null() {
+            return 0;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if !root.0.is_null() { root } else { hwnd };
+        target.0 as usize
+    }
+}
+
+#[cfg(not(windows))]
+pub fn root_hwnd_at(_x: i32, _y: i32) -> usize {
+    0
+}
+
+/// Captures exact root window metadata AND titlebar caption button hit-testing (`Close`, `Maximize`,
+/// `Minimize`) at `(x, y)` BEFORE `CallNextHookEx` delivers the click to Windows!
+#[cfg(windows)]
+pub fn pre_click_window_snapshot(x: i32, y: i32, monitor: MonitorRect) -> PreClickWindowSnap {
+    use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, SendMessageTimeoutW,
+        WindowFromPoint, GA_ROOT, GWL_STYLE, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, SMTO_ABORTIFHUNG,
+        SMTO_BLOCK, WM_NCHITTEST, WS_CAPTION, WS_SYSMENU,
+    };
+
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.0.is_null() {
+            return PreClickWindowSnap::default();
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if !root.0.is_null() { root } else { hwnd };
+
+        let mut title_buf = [0u16; 512];
+        let len = GetWindowTextW(target, &mut title_buf);
+        let window_title = String::from_utf16_lossy(&title_buf[..len as usize])
+            .trim()
+            .to_string();
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        let app_name = friendly_process_name(pid);
+
+        let vis_rect = visible_window_rect(target);
+        let window_rect = vis_rect.and_then(|rect| {
+            crate::model::NormRect::from_pixels(
+                rect.left - monitor.left,
+                rect.top - monitor.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                monitor.width as u32,
+                monitor.height as u32,
+            )
+        });
+
+        // 1) Fast bounded WM_NCHITTEST (10ms timeout) to detect native caption buttons immediately!
+        let lparam = LPARAM(((((y as i16 as u16) as usize) << 16) | ((x as i16 as u16) as usize)) as isize);
+        let mut hit_res: usize = 0;
+        let mut caption_button = if SendMessageTimeoutW(
+            target,
+            WM_NCHITTEST,
+            WPARAM(0),
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            10,
+            Some(&mut hit_res),
+        )
+        .0 != 0
+        {
+            match hit_res as u32 {
+                HTCLOSE => Some("Close"),
+                HTMAXBUTTON => Some("Maximize"),
+                HTMINBUTTON => Some("Minimize"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        // 2) Windows 11 custom titlebar fallback (WinUI3 File Explorer, Edge, Chrome draw caption buttons
+        //    in client area so WM_NCHITTEST can return HTCLIENT): detect standard top-right 3x46px caption strip!
+        if caption_button.is_none() {
+            if let Some(rect) = vis_rect {
+                let style = GetWindowLongW(target, GWL_STYLE) as u32;
+                let has_sysmenu = (style & WS_SYSMENU.0) != 0 || (style & WS_CAPTION.0) != 0;
+                let win_w = rect.right - rect.left;
+                let win_h = rect.bottom - rect.top;
+                if has_sysmenu && win_w >= 260 && win_h >= 120 {
+                    let dpi_scale = (monitor.width as f32 / 1920.0).clamp(1.0, 2.5);
+                    let cap_h = (36.0 * dpi_scale).round() as i32;
+                    let btn_w = (46.0 * dpi_scale).round() as i32;
+                    let dy = y - rect.top;
+                    let from_right = rect.right - x;
+                    if (0..=cap_h).contains(&dy) && (0..=btn_w * 3).contains(&from_right) {
+                        caption_button = if from_right <= btn_w {
+                            Some("Close")
+                        } else if from_right <= btn_w * 2 {
+                            Some("Maximize")
+                        } else {
+                            Some("Minimize")
+                        };
+                    }
+                }
+            }
+        }
+
+        PreClickWindowSnap {
+            root_hwnd: target.0 as usize,
+            pid,
+            app_name,
+            window_title,
+            window_rect,
+            caption_button,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pre_click_window_snapshot(_x: i32, _y: i32, _monitor: MonitorRect) -> PreClickWindowSnap {
+    PreClickWindowSnap::default()
+}
+
+/// Localizes Windows titlebar caption button names (`Close`, `Maximize`, `Minimize`).
+pub fn localize_caption_button(btn: &str, lang: &str) -> &'static str {
+    let base = lang.to_ascii_lowercase();
+    let base = base.split(['-', '_']).next().unwrap_or("en");
+    match btn {
+        "Close" => match base {
+            "nl" => "Sluiten",
+            "de" => "Schließen",
+            "fr" => "Fermer",
+            "es" => "Cerrar",
+            _ => "Close",
+        },
+        "Maximize" => match base {
+            "nl" => "Maximaliseren",
+            "de" => "Maximieren",
+            "fr" => "Agrandir",
+            "es" => "Maximizar",
+            _ => "Maximize",
+        },
+        "Minimize" => match base {
+            "nl" => "Minimaliseren",
+            "de" => "Minimieren",
+            "fr" => "Réduire",
+            "es" => "Minimizar",
+            _ => "Minimize",
+        },
+        _ => "Close",
+    }
+}
+
 /// Returns `(app_name, window_title, window_rect)` for the active foreground window.
 #[cfg(windows)]
 pub fn foreground_window_info(
     monitor: MonitorRect,
 ) -> (String, String, Option<crate::model::NormRect>) {
-    use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-        GA_ROOT,
+        GetAncestor, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, GA_ROOT,
     };
 
     unsafe {
@@ -175,8 +381,7 @@ pub fn foreground_window_info(
         GetWindowThreadProcessId(target, Some(&mut pid));
         let app_name = friendly_process_name(pid);
 
-        let mut rect = RECT::default();
-        let norm_rect = if GetWindowRect(target, &mut rect).is_ok() {
+        let norm_rect = visible_window_rect(target).and_then(|rect| {
             crate::model::NormRect::from_pixels(
                 rect.left - monitor.left,
                 rect.top - monitor.top,
@@ -185,9 +390,7 @@ pub fn foreground_window_info(
                 monitor.width as u32,
                 monitor.height as u32,
             )
-        } else {
-            None
-        };
+        });
 
         (app_name, title, norm_rect)
     }
@@ -267,8 +470,8 @@ pub fn capture_rect_raw_bgra(monitor: MonitorRect) -> Result<RawBgraFrame, Strin
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
-        DIB_RGB_COLORS, SRCCOPY,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        SRCCOPY,
     };
 
     let w = monitor.width;
@@ -306,7 +509,7 @@ pub fn capture_rect_raw_bgra(monitor: MonitorRect) -> Result<RawBgraFrame, Strin
             hdc_screen,
             monitor.left,
             monitor.top,
-            SRCCOPY | CAPTUREBLT,
+            SRCCOPY,
         );
 
         let mut bmi = BITMAPINFO {
@@ -413,10 +616,9 @@ pub fn window_info_at(
     y: i32,
     monitor: MonitorRect,
 ) -> (String, String, Option<crate::model::NormRect>) {
-    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint,
-        GA_ROOT,
+        GetAncestor, GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
     };
 
     unsafe {
@@ -437,8 +639,7 @@ pub fn window_info_at(
         GetWindowThreadProcessId(target, Some(&mut pid));
         let app_name = friendly_process_name(pid);
 
-        let mut rect = RECT::default();
-        let norm_rect = if GetWindowRect(target, &mut rect).is_ok() {
+        let norm_rect = visible_window_rect(target).and_then(|rect| {
             crate::model::NormRect::from_pixels(
                 rect.left - monitor.left,
                 rect.top - monitor.top,
@@ -447,9 +648,7 @@ pub fn window_info_at(
                 monitor.width as u32,
                 monitor.height as u32,
             )
-        } else {
-            None
-        };
+        });
 
         (app_name, title, norm_rect)
     }

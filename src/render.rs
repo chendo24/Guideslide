@@ -574,6 +574,7 @@ fn draw_drag_arrow_aa(
     draw_filled_circle_aa(img, tx, ty, target_r, Rgba([ar, ag, ab, 48]));
     draw_ring_aa(img, tx, ty, target_r, 4.6 * scale, Rgba([255, 255, 255, 235]));
     draw_ring_aa(img, tx, ty, target_r - 1.2 * scale, 2.8 * scale, Rgba([ar, ag, ab, 255]));
+    draw_filled_circle_aa(img, tx, ty, 4.5 * scale, Rgba([ar, ag, ab, 255]));
 
     // 2. Shaft from outer rim of start circle to base of arrowhead
     let start_trim = (21.0 * scale).min(len * 0.25);
