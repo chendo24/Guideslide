@@ -493,8 +493,8 @@ mod imp {
                 if !self.has_valid_frame {
                     return Err(DxgiCaptureError::NoFrameYet);
                 }
-            } else if self.poll_into_latest_gpu(4)? == PollOutcome::PointerOnly {
-                let _ = self.poll_into_latest_gpu(4)?;
+            } else if self.poll_into_latest_gpu(2)? == PollOutcome::PointerOnly {
+                let _ = self.poll_into_latest_gpu(2)?;
             }
 
             // Drain up to 2 immediate queued presents so we NEVER lag 1 frame behind a menu/hover

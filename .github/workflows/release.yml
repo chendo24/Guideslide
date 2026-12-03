@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to publish (e.g. v0.7.7)"
+        description: "Release tag to publish (e.g. v0.7.8)"
         required: true
-        default: "v0.7.7"
+        default: "v0.7.8"
 
 permissions:
   contents: write
@@ -370,7 +370,7 @@ jobs:
             "version": "${VER}",
             "tag": "${TAG}",
             "published_at": "${PUBLISHED_AT}",
-            "notes": "GuideSlide ${TAG} voor Windows 10/11: razendsnelle asynchrone opname zonder achterlopen bij snel klikken, veel nauwkeurigere typherkenning (pijltjestoetsen, Numpad, AltGr, Alt+Tab-splitsing en juiste typ-focus) en handleidingen in 20 talen direct omzetten of volledig lokaal vertalen.",
+            "notes": "GuideSlide ${TAG} voor Windows 10/11: geen verschoven schermfoto's of snelle klik-/typmissers meer — hook-race bij snel achter elkaar typen opgelost, vertraagde pre-commit opnames worden geannuleerd vóór navigatie, 1ms Windows-timerresolutie tijdens opname en directe voorrang voor echte kliks en Enter.",
             "release_url": "https://github.com/${REPO}/releases/tag/${TAG}",
             "msix": {
               "name": "${MSIX_FILE}",
@@ -416,9 +416,9 @@ jobs:
           - **Windows Portable:** \`Guideslide.exe\` — losse single-file executable zonder installatie
 
           ### Nieuw in ${TAG}
-          - **Razendsnel klikken & achterlopen opgelost**: Schermfoto's en miniaturen worden nu asynchroon op meerdere achtergrond-threads opgeslagen met een FIFO pre-klik wachtrij, zodat snel achter elkaar klikken geen enkele stap of afbeelding meer overslaat.
-          - **Veel nauwkeurigere typherkenning & veld-focus**: Volledige cursor-ondersteuning (`Pijltjes`, `Home`, `End`, `Delete`, `Ctrl+Backspace`, `Ctrl+A`, `Numpad` en `AltGr`), geen afgekorte browserteksten meer (`githu` → `github`), directe focusherkenning vóór `Enter`/`Tab`/`Alt+Tab` en automatische opsplitsing bij vensterwissel.
-          - **Handleidingen in 20 talen & lokaal vertalen**: Wijzig per handleiding de taal direct vanuit de balk, het voorblad of de Schrijfhulp — kies uit snel omzetten zonder AI, volledig lokaal vertalen met AI (met behoud van exacte schermknoppen `'...'`) of opslaan als vertaalde kopie (`[EN]`, `[DE]`, enz.) in je Bibliotheek.
+          - **Geen verschoven schermfoto's meer bij snel typen & Enter**: De race-condition tussen de opname-worker en de toetsenbord-hook is volledig verholpen, zodat bij snel achter elkaar zoeken/typen (bijv. adresbalk → Google → GitHub) altijd de exacte pagina vóór \`Enter\` wordt vastgelegd in plaats van de al geladen vervolgpagina.
+          - **Directe pre-commit annulering & nul DXGI-vertraging**: Verlopen opnames worden nu atomair geannuleerd vóórdat de klik of \`Enter\` wordt doorgestuurd, echte kliks en \`Enter\` krijgen direct voorrang boven achtergrond-opnames, en Windows draait tijdens een opname op 1ms timerresolutie voor directe vastlegging zonder haperingen.
+          - **Nauwkeurigere snelle kliks & doorlopende typ-snapshots**: Snelle kliks op verschillende knoppen op dezelfde schermpositie (bijv. in web-apps/dialogen) worden niet meer onterecht samengevoegd tot een dubbelklik, en tijdens snel typen wordt automatisch een actuele achtergrond-snapshot warmgehouden.
           EOF
           )
 

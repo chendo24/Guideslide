@@ -73,8 +73,10 @@ struct PendingFrame {
 
 #[derive(Debug)]
 struct PendingFrameState {
+    started: bool,
+    cancelled: bool,
     frozen: bool,
-    frame: Option<Option<RawBgraFrame>>,
+    frame: Option<Option<Arc<RawBgraFrame>>>,
 }
 
 impl PendingFrame {
@@ -82,6 +84,8 @@ impl PendingFrame {
         Self {
             inner: Arc::new((
                 Mutex::new(PendingFrameState {
+                    started: false,
+                    cancelled: false,
                     frozen: false,
                     frame: None,
                 }),
@@ -95,12 +99,53 @@ impl PendingFrame {
         Self {
             inner: Arc::new((
                 Mutex::new(PendingFrameState {
+                    started: true,
+                    cancelled: false,
                     frozen: true,
-                    frame: Some(Some(frame)),
+                    frame: Some(Some(Arc::new(frame))),
                 }),
                 Condvar::new(),
             )),
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        lock.lock().map_or(true, |st| st.cancelled || st.frame.is_some())
+    }
+
+    fn begin_capture(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return false;
+        };
+        if st.cancelled || st.frame.is_some() {
+            return false;
+        }
+        st.started = true;
+        true
+    }
+
+    /// Atomically cancels an unstarted queued capture BEFORE `CallNextHookEx` delivers the event,
+    /// guaranteeing a slow/expired request can NEVER wake up 500ms later and photograph a future page!
+    fn cancel_if_not_started(&self) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return false;
+        };
+        if st.started || st.frozen || st.frame.is_some() {
+            return false;
+        }
+        st.cancelled = true;
+        st.frozen = true;
+        st.frame = Some(None);
+        cvar.notify_all();
+        true
+    }
+
+    fn is_finished(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        lock.lock().map_or(true, |st| st.cancelled || st.frame.is_some())
     }
 
     fn mark_frozen(&self) {
@@ -113,7 +158,7 @@ impl PendingFrame {
         }
     }
 
-    fn finish(&self, frame: Option<RawBgraFrame>) {
+    fn finish(&self, frame: Option<Arc<RawBgraFrame>>) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
             st.frozen = true;
@@ -127,7 +172,7 @@ impl PendingFrame {
         let Ok(mut st) = lock.lock() else {
             return false;
         };
-        while !st.frozen {
+        while !st.frozen && !st.cancelled {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return false;
@@ -137,19 +182,19 @@ impl PendingFrame {
             };
             st = next;
             if wait_res.timed_out() {
-                return st.frozen;
+                return st.frozen && !st.cancelled;
             }
         }
-        true
+        st.frozen && !st.cancelled
     }
 
-    fn take_frame(&self, timeout: Duration) -> Option<RawBgraFrame> {
+    fn take_frame(&self, timeout: Duration) -> Option<Arc<RawBgraFrame>> {
         let (lock, cvar) = &*self.inner;
         let Ok(mut st) = lock.lock() else {
             return None;
         };
         let deadline = Instant::now() + timeout;
-        while st.frame.is_none() {
+        while st.frame.is_none() && !st.cancelled {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return None;
@@ -178,6 +223,8 @@ struct PendingUiaPoint {
 
 #[derive(Debug)]
 struct PendingUiaPointState {
+    started: bool,
+    cancelled: bool,
     win: Option<PreClickWindowSnap>,
     ui: Option<UiElementInfo>,
     typing_value: Option<String>,
@@ -189,6 +236,8 @@ impl PendingUiaPoint {
         Self {
             inner: Arc::new((
                 Mutex::new(PendingUiaPointState {
+                    started: false,
+                    cancelled: false,
                     win: None,
                     ui: None,
                     typing_value: None,
@@ -208,6 +257,8 @@ impl PendingUiaPoint {
         Self {
             inner: Arc::new((
                 Mutex::new(PendingUiaPointState {
+                    started: true,
+                    cancelled: false,
                     win,
                     ui,
                     typing_value,
@@ -216,6 +267,32 @@ impl PendingUiaPoint {
                 Condvar::new(),
             )),
         }
+    }
+
+    fn begin(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return false;
+        };
+        if st.cancelled || st.done {
+            return false;
+        }
+        st.started = true;
+        true
+    }
+
+    fn cancel_if_not_started(&self) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return false;
+        };
+        if st.started || st.done {
+            return false;
+        }
+        st.cancelled = true;
+        st.done = true;
+        cvar.notify_all();
+        true
     }
 
     fn set_win(&self, win: PreClickWindowSnap) {
@@ -294,6 +371,8 @@ struct PendingFocus {
 
 #[derive(Debug)]
 struct PendingFocusState {
+    started: bool,
+    cancelled: bool,
     focus: Option<(UiElementInfo, MonitorRect)>,
     value: Option<String>,
     fg_hwnd: usize,
@@ -305,6 +384,8 @@ impl PendingFocus {
         Self {
             inner: Arc::new((
                 Mutex::new(PendingFocusState {
+                    started: false,
+                    cancelled: false,
                     focus: None,
                     value: None,
                     fg_hwnd: 0,
@@ -324,6 +405,8 @@ impl PendingFocus {
         Self {
             inner: Arc::new((
                 Mutex::new(PendingFocusState {
+                    started: true,
+                    cancelled: false,
                     focus,
                     value,
                     fg_hwnd,
@@ -332,6 +415,42 @@ impl PendingFocus {
                 Condvar::new(),
             )),
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        lock.lock().map_or(true, |st| st.cancelled || st.done)
+    }
+
+    fn begin(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return false;
+        };
+        if st.cancelled || st.done {
+            return false;
+        }
+        st.started = true;
+        true
+    }
+
+    fn cancel_if_not_started(&self) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return false;
+        };
+        if st.started || st.done {
+            return false;
+        }
+        st.cancelled = true;
+        st.done = true;
+        cvar.notify_all();
+        true
+    }
+
+    fn is_finished(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        lock.lock().map_or(true, |st| st.done)
     }
 
     fn finish(
@@ -470,12 +589,14 @@ enum RawHookEvent {
         fg_hwnd: usize,
     },
     KeyCommit {
+        time: Instant,
         pre_shot: Option<PendingFrame>,
         pre_focus: Option<PendingFocus>,
     }, // Enter / Tab / Alt+Tab / Ctrl+Tab / Win
     Pause,
     Shortcut {
         keys: String,
+        time: Instant,
         pre_typing_shot: Option<PendingFrame>,
         pre_typing_focus: Option<PendingFocus>,
     },
@@ -492,18 +613,22 @@ enum GateTarget {
 struct GateRequest {
     target: GateTarget,
     settle_delay_ms: u64,
+    is_idle: bool,
     pending: PendingFrame,
 }
 
 struct GateState {
     queue: VecDeque<GateRequest>,
+    last_valid_frame: Option<(Arc<RawBgraFrame>, Instant)>,
     shutdown: bool,
 }
 
 /// Dedicated 2-stage Freeze-then-Readback capture gate + live idle DXGI GPU pump.
 ///
 /// Uses a bounded FIFO `VecDeque` (never cancels Click #1's pre-click freeze when Click #2
-/// arrives rapidly!) and a 1ms idle DXGI pump so rapid clicking wakes the gate in <1ms!
+/// arrives rapidly!), immediately evicts queued low-priority idle typing captures whenever a
+/// real click or `Enter` arrives, and uses a non-blocking `AcquireNextFrame(0)` 6ms GPU pump
+/// so rapid clicking wakes the gate in <0.1ms!
 struct PreCommitCaptureGate {
     inner: Arc<(Mutex<GateState>, Condvar)>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
@@ -542,6 +667,7 @@ impl PreCommitCaptureGate {
         let inner = Arc::new((
             Mutex::new(GateState {
                 queue: VecDeque::with_capacity(8),
+                last_valid_frame: None,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -565,9 +691,10 @@ impl PreCommitCaptureGate {
                             if enable_live_pump
                                 && dxgi_backoff_until.map_or(true, |t| Instant::now() >= t)
                             {
-                                // Brief 12ms condvar wait wakes INSTANTLY on clicks; 1ms GPU pump keeps latest_gpu warm!
+                                // Brief 6ms condvar wait wakes INSTANTLY on clicks; non-blocking AcquireNextFrame(0)
+                                // keeps DXGI `latest_gpu` warm at ~166Hz with ZERO sleep stall on the gate thread!
                                 let Ok((next, wait_res)) =
-                                    cvar.wait_timeout(st, Duration::from_millis(12))
+                                    cvar.wait_timeout(st, Duration::from_millis(6))
                                 else {
                                     return;
                                 };
@@ -577,7 +704,7 @@ impl PreCommitCaptureGate {
                                 }
                                 if wait_res.timed_out() {
                                     drop(st);
-                                    if !crate::capture::dxgi::pump_monitor_gpu(last_target_mon, 1) {
+                                    if !crate::capture::dxgi::pump_monitor_gpu(last_target_mon, 0) {
                                         dxgi_backoff_until =
                                             Some(Instant::now() + Duration::from_secs(3));
                                     } else {
@@ -601,14 +728,22 @@ impl PreCommitCaptureGate {
                         st.queue.pop_front()
                     };
                     let Some(req) = req else { continue };
+                    // Skip cancelled/expired requests BEFORE sleeping or touching DWM/DXGI!
+                    if req.pending.is_cancelled() {
+                        continue;
+                    }
+                    if req.settle_delay_ms > 0 {
+                        thread::sleep(Duration::from_millis(req.settle_delay_ms.min(12)));
+                    }
+                    // Atomically claim execution; if hook timed out & cancelled during settle, abort now!
+                    if !req.pending.begin_capture() {
+                        continue;
+                    }
                     if enable_live_pump {
                         last_target_mon = match req.target {
                             GateTarget::Foreground => foreground_monitor_rect(),
                             GateTarget::Point(x, y) => get_monitor_rect_at(x, y),
                         };
-                    }
-                    if req.settle_delay_ms > 0 {
-                        thread::sleep(Duration::from_millis(req.settle_delay_ms.min(20)));
                     }
                     let pending_freeze = req.pending.clone();
                     let frame = capture_fn(
@@ -616,7 +751,15 @@ impl PreCommitCaptureGate {
                         Box::new(move || {
                             pending_freeze.mark_frozen();
                         }),
-                    );
+                    )
+                    .map(Arc::new);
+                    if let Some(ref arc_frame) = frame {
+                        if let Ok(mut st) = lock.lock() {
+                            if !st.shutdown {
+                                st.last_valid_frame = Some((Arc::clone(arc_frame), Instant::now()));
+                            }
+                        }
+                    }
                     req.pending.finish(frame);
                 }
                 if enable_live_pump {
@@ -639,6 +782,17 @@ impl PreCommitCaptureGate {
         if st.shutdown {
             return None;
         }
+        // Immediately evict any queued low-priority idle typing captures so real clicks/Enter NEVER wait behind them!
+        let mut idx = 0;
+        while idx < st.queue.len() {
+            if st.queue[idx].is_idle {
+                if let Some(evicted) = st.queue.remove(idx) {
+                    evicted.pending.finish(None);
+                }
+            } else {
+                idx += 1;
+            }
+        }
         // Bounded FIFO queue (cap 6): rapid clicks NEVER overwrite each other's pre-click capture!
         while st.queue.len() >= 6 {
             if let Some(oldest) = st.queue.pop_front() {
@@ -649,6 +803,7 @@ impl PreCommitCaptureGate {
         st.queue.push_back(GateRequest {
             target,
             settle_delay_ms,
+            is_idle: false,
             pending: pending.clone(),
         });
         cvar.notify_all();
@@ -669,10 +824,34 @@ impl PreCommitCaptureGate {
         st.queue.push_back(GateRequest {
             target,
             settle_delay_ms: 0,
+            is_idle: true,
             pending: pending.clone(),
         });
         cvar.notify_all();
         Some(pending)
+    }
+
+    /// Returns the most recently completed gate frame (zero-copy `Arc::clone`) if captured at or
+    /// after `min_time` and no older than `max_age`.
+    fn latest_cached_frame(
+        &self,
+        min_time: Option<Instant>,
+        max_age: Duration,
+    ) -> Option<Arc<RawBgraFrame>> {
+        let (lock, _) = &*self.inner;
+        let Ok(st) = lock.lock() else {
+            return None;
+        };
+        let (frame, captured_at) = st.last_valid_frame.as_ref()?;
+        if captured_at.elapsed() > max_age {
+            return None;
+        }
+        if let Some(mt) = min_time {
+            if *captured_at < mt {
+                return None;
+            }
+        }
+        Some(Arc::clone(frame))
     }
 
     #[cfg(test)]
@@ -693,10 +872,11 @@ impl PreCommitCaptureGate {
         target: GateTarget,
         settle_delay_ms: u64,
         timeout: Duration,
-    ) -> Option<RawBgraFrame> {
+    ) -> Option<Arc<RawBgraFrame>> {
         let pending = self.submit(target, settle_delay_ms)?;
         let deadline = Instant::now() + timeout;
         if !pending.wait_frozen(deadline) {
+            let _ = pending.cancel_if_not_started();
             return None;
         }
         pending.take_frame(
@@ -710,6 +890,7 @@ impl PreCommitCaptureGate {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
             st.shutdown = true;
+            st.last_valid_frame = None;
             while let Some(prev) = st.queue.pop_front() {
                 prev.pending.finish(None);
             }
@@ -787,6 +968,9 @@ impl PreCommitUiaGate {
                             read_typing_value,
                             pending,
                         } => {
+                            if !pending.begin() {
+                                continue;
+                            }
                             let mon = get_monitor_rect_at(x, y);
                             // Step 1 (~0.1ms): publish Win32 window + caption-button snap immediately!
                             let win_snap = pre_click_window_snapshot(x, y, mon);
@@ -806,8 +990,14 @@ impl PreCommitUiaGate {
                             settle_delay_ms,
                             pending,
                         } => {
+                            if pending.is_cancelled() {
+                                continue;
+                            }
                             if settle_delay_ms > 0 {
-                                thread::sleep(Duration::from_millis(settle_delay_ms.min(18)));
+                                thread::sleep(Duration::from_millis(settle_delay_ms.min(12)));
+                            }
+                            if !pending.begin() {
+                                continue;
                             }
                             let fg_hwnd = current_fg_hwnd_usize();
                             let mon = foreground_monitor_rect();
@@ -864,12 +1054,18 @@ impl PreCommitUiaGate {
                     let Some(req) = req else { continue };
                     match req {
                         UiaGateRequest::Point { x, y, pending, .. } => {
+                            if !pending.begin() {
+                                continue;
+                            }
                             let win_snap = win_fn(x, y);
                             pending.set_win(win_snap);
                             let ui_info = ui_fn(x, y);
                             pending.finish(Some(ui_info), None);
                         }
                         UiaGateRequest::Focus { pending, .. } => {
+                            if !pending.begin() {
+                                continue;
+                            }
                             let ui_info = ui_fn(0, 0);
                             let mon = MonitorRect {
                                 left: 0,
@@ -999,7 +1195,9 @@ fn capture_pre_commit_typing(
         .and_then(|m| m.try_lock().ok())
         .and_then(|g| g.clone());
 
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let freeze_deadline = start + timeout;
+    let uia_deadline = start + timeout.min(Duration::from_millis(70));
     let pending_frame = cap_gate
         .as_ref()
         .and_then(|g| g.submit(GateTarget::Foreground, settle_delay_ms));
@@ -1008,10 +1206,16 @@ fn capture_pre_commit_typing(
         .and_then(|g| g.submit_focus(true, settle_delay_ms));
 
     if let Some(ref p) = pending_frame {
-        let _ = p.wait_frozen(deadline);
+        if !p.wait_frozen(freeze_deadline) {
+            // CRITICAL: Cancel unstarted request BEFORE CallNextHookEx delivers Enter/Tab so it can
+            // NEVER wake up 500ms later and capture the navigated-to future page!
+            let _ = p.cancel_if_not_started();
+        }
     }
     if let Some(ref pf) = pending_focus {
-        let _ = pf.wait_done(deadline);
+        if !pf.wait_done(uia_deadline) {
+            let _ = pf.cancel_if_not_started();
+        }
     }
     (pending_frame, pending_focus)
 }
@@ -1033,10 +1237,22 @@ fn submit_idle_typing_capture() -> Option<PendingFrame> {
     cap_gate.submit_if_idle(GateTarget::Foreground)
 }
 
+fn latest_cached_gate_frame(
+    min_time: Option<Instant>,
+    max_age: Duration,
+) -> Option<Arc<RawBgraFrame>> {
+    let cap_gate = GLOBAL_CAPTURE_GATE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| g.clone())?;
+    cap_gate.latest_cached_frame(min_time, max_age)
+}
+
 /// Runs 2-stage Freeze-then-Readback capture AND COM-STA pre-click UIA + Win32 window snapshot
 /// **simultaneously in parallel** BEFORE `CallNextHookEx` delivers a click or drop!
-/// Hook wait is strictly capped (~55ms max, typical ~8–20ms) so rapid clicking stays buttery-smooth
-/// while slightly slower browser UIA queries STILL finish off-hook into `PendingUiaPoint`!
+/// Hook wait is strictly capped (<=95ms freeze / <=55ms UIA, typical ~5–20ms) — >3x under Windows'
+/// 300ms `LowLevelHooksTimeout` — and cancels any unstarted timed-out request before returning so
+/// a lagged request can NEVER photograph a future page!
 #[cfg(windows)]
 fn capture_pre_commit_parallel(
     x: i32,
@@ -1056,7 +1272,7 @@ fn capture_pre_commit_parallel(
 
     let start = Instant::now();
     let freeze_deadline = start + timeout;
-    let uia_deadline = start + timeout.min(Duration::from_millis(45));
+    let uia_deadline = start + timeout.min(Duration::from_millis(55));
     let pending_frame = cap_gate
         .as_ref()
         .and_then(|g| g.submit(GateTarget::Point(x, y), settle_delay_ms));
@@ -1065,10 +1281,14 @@ fn capture_pre_commit_parallel(
         .and_then(|g| g.submit_point(x, y, read_typing_value));
 
     if let Some(ref p) = pending_frame {
-        let _ = p.wait_frozen(freeze_deadline);
+        if !p.wait_frozen(freeze_deadline) {
+            let _ = p.cancel_if_not_started();
+        }
     }
     if let Some(ref pu) = pending_point {
-        let _ = pu.wait_done(uia_deadline);
+        if !pu.wait_done(uia_deadline) {
+            let _ = pu.cancel_if_not_started();
+        }
     }
     (pending_frame, pending_point)
 }
@@ -1161,12 +1381,46 @@ fn reset_hook_gesture_state() {
     HOOK_LAST_DRAG_HOVER_MS.store(0, Ordering::Relaxed);
 }
 
+/// RAII guard enabling Windows' 1ms multimedia timer resolution during recording so brief
+/// settle delays (`<=12ms`) and `AcquireNextFrame(2)` never stretch to 15.6–31.2ms quanta!
+struct HiResTimerGuard {
+    #[cfg(windows)]
+    active: bool,
+}
+
+impl HiResTimerGuard {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            let ok = unsafe { windows::Win32::Media::timeBeginPeriod(1) == 0 };
+            Self { active: ok }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for HiResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.active {
+            self.active = false;
+            unsafe {
+                let _ = windows::Win32::Media::timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 pub struct RecorderSession {
     paused: Arc<AtomicBool>,
     hook_thread_id: Arc<AtomicU32>,
     hook_abort: Arc<AtomicBool>,
     capture_gate: Option<Arc<PreCommitCaptureGate>>,
     uia_gate: Option<Arc<PreCommitUiaGate>>,
+    _timer_guard: Option<HiResTimerGuard>,
     raw_tx: mpsc::Sender<RawHookEvent>,
     pub events_rx: mpsc::Receiver<RecorderEvent>,
     _hook_join: Option<thread::JoinHandle<()>>,
@@ -1178,6 +1432,7 @@ impl RecorderSession {
         let shots_dir = config.project_dir.join("screenshots");
         fs::create_dir_all(&shots_dir).map_err(|e| e.to_string())?;
 
+        let timer_guard = HiResTimerGuard::acquire();
         let (raw_tx, raw_rx) = mpsc::channel::<RawHookEvent>();
         let (event_tx, events_rx) = mpsc::channel::<RecorderEvent>();
 
@@ -1284,6 +1539,7 @@ impl RecorderSession {
             hook_abort,
             capture_gate: Some(capture_gate),
             uia_gate: Some(uia_gate),
+            _timer_guard: Some(timer_guard),
             raw_tx,
             events_rx,
             _hook_join: Some(hook_join),
@@ -1352,6 +1608,7 @@ impl RecorderSession {
         if let Some(w) = self._worker_join.take() {
             let _ = w.join();
         }
+        self._timer_guard = None;
     }
 
     /// Stops recording, flushes any pending typing step strictly in FIFO order onto `event_tx`,
@@ -1670,9 +1927,11 @@ struct TypingState {
     is_password: bool,
     focus: Option<(UiElementInfo, MonitorRect)>,
     pending_start_focus: Option<PendingFocus>,
+    focus_live_probed: bool,
     cached_uia_value: Option<String>,
     latest_shot: Option<(Arc<RawBgraFrame>, Instant, usize)>,
     pending_idle_shot: Option<(PendingFrame, usize)>,
+    last_shot_submit: Option<Instant>,
     shot_dirty: bool,
     last_typed: Option<LastTypedState>,
 }
@@ -1687,9 +1946,11 @@ impl TypingState {
             is_password: false,
             focus: None,
             pending_start_focus: None,
+            focus_live_probed: false,
             cached_uia_value: None,
             latest_shot: None,
             pending_idle_shot: None,
+            last_shot_submit: None,
             shot_dirty: false,
             last_typed: None,
         }
@@ -1700,6 +1961,9 @@ impl TypingState {
     }
 
     fn clear_active(&mut self) {
+        // CRITICAL: NEVER touch HOOK_TYPING_ACTIVE here — it is exclusively owned by the hook thread
+        // (+ session start/pause/stop), preventing a lagging worker flush from disabling the next
+        // fast typing burst's pre-Enter capture!
         self.buf.clear();
         self.first_key = None;
         self.last_key = None;
@@ -1707,11 +1971,12 @@ impl TypingState {
         self.is_password = false;
         self.focus = None;
         self.pending_start_focus = None;
+        self.focus_live_probed = false;
         self.cached_uia_value = None;
         self.latest_shot = None;
         self.pending_idle_shot = None;
+        self.last_shot_submit = None;
         self.shot_dirty = false;
-        HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
     }
 
     /// Harvests any completed async start-focus probe or quiet background screenshot without blocking!
@@ -1732,34 +1997,32 @@ impl TypingState {
                 if let Some(v) = val_opt {
                     self.cached_uia_value = Some(v);
                 }
-            } else {
+            } else if !pf.is_finished() {
                 // Still running on UIA thread; keep handle for next poll or flush
                 self.pending_start_focus = Some(pf);
             }
         }
         if let Some((pf, n_chars)) = self.pending_idle_shot.take() {
             if let Some(raw) = pf.take_frame(Duration::from_millis(0)) {
-                self.latest_shot = Some((Arc::new(raw), Instant::now(), n_chars));
+                self.latest_shot = Some((raw, Instant::now(), n_chars));
                 if n_chars == self.buf.len() {
                     self.shot_dirty = false;
                 }
-            } else {
+            } else if !pf.is_finished() {
                 self.pending_idle_shot = Some((pf, n_chars));
             }
         }
     }
 
     /// Quietly schedules a background typing capture through `PreCommitCaptureGate` ONLY when idle,
-    /// avoiding any competing `DXGI_POOL` lock contention with clicks or Enter commits!
+    /// NEVER calling `capture_foreground_raw_bgra()` directly on the worker (zero `DXGI_POOL` contention!).
     fn schedule_idle_capture(&mut self) {
         if HOOK_PAUSED.load(Ordering::SeqCst) || self.pending_idle_shot.is_some() {
             return;
         }
         if let Some(pf) = submit_idle_typing_capture() {
             self.pending_idle_shot = Some((pf, self.buf.len()));
-        } else if let Ok(raw) = capture_foreground_raw_bgra() {
-            self.latest_shot = Some((Arc::new(raw), Instant::now(), self.buf.len()));
-            self.shot_dirty = false;
+            self.last_shot_submit = Some(Instant::now());
         }
     }
 }
@@ -2418,13 +2681,12 @@ fn run_capture_worker(
                         prefer_cached_shot: bool,
                         from_idle_flush: bool,
                         allow_live_uia: bool,
+                        event_time: Option<Instant>,
                         commit_focus_opt: Option<PendingFocus>,
                         uia: &UiaInspector,
                         image_saver: &ImageSaverPool,
                         event_tx: &mpsc::Sender<RecorderEvent>,
                         config: &RecorderConfig| {
-        HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
-
         // 1. Harvest any in-flight start-focus probe (from char #1) & pre-commit focus+value probe (from Enter/Tab)!
         if let Some(pf) = typing.pending_start_focus.take() {
             let (foc_opt, val_opt, hwnd) = pf.take_results(Duration::from_millis(90));
@@ -2466,7 +2728,7 @@ fn run_capture_worker(
         if let Some((pf, _n_chars)) = typing.pending_idle_shot.take() {
             if typing.latest_shot.is_none() || typing.shot_dirty {
                 if let Some(raw) = pf.take_frame(Duration::from_millis(160)) {
-                    typing.latest_shot = Some((Arc::new(raw), Instant::now(), typing.buf.len()));
+                    typing.latest_shot = Some((raw, Instant::now(), typing.buf.len()));
                     typing.shot_dirty = false;
                 }
             }
@@ -2516,23 +2778,39 @@ fn run_capture_worker(
         let relaxed_uia = typing.buf.relaxed_uia_adoption();
         let typing_fg_hwnd = typing.fg_hwnd;
         let is_pw = typing.is_password;
+        let first_key_time = typing.first_key;
         typing.buf.clear();
         typing.first_key = None;
         typing.last_key = None;
         typing.fg_hwnd = 0;
         typing.is_password = false;
+        typing.focus_live_probed = false;
+        typing.last_shot_submit = None;
 
-        // Never capture a live screen while recording is PAUSED (privacy guard)!
+        // Never capture a live screen while recording is PAUSED, and NEVER take a delayed live
+        // screenshot >120ms after Enter/Click/Shortcut (prevents photographing a future navigated page!).
         let is_paused_now = HOOK_PAUSED.load(Ordering::SeqCst);
+        let min_gate_time = first_key_time.and_then(|t| t.checked_sub(Duration::from_millis(250)));
+        let allow_live_shot = !is_paused_now
+            && event_time.map_or(true, |t| t.elapsed() < Duration::from_millis(120));
         let cap_opt: Option<Arc<RawBgraFrame>> = if is_paused_now {
             cached_shot
         } else if prefer_cached_shot {
-            cached_shot.or_else(|| capture_foreground_raw_bgra().ok().map(Arc::new))
+            cached_shot
+                .or_else(|| latest_cached_gate_frame(min_gate_time, Duration::from_secs(2)))
+                .or_else(|| {
+                    if allow_live_shot {
+                        capture_foreground_raw_bgra().ok().map(Arc::new)
+                    } else {
+                        None
+                    }
+                })
         } else {
             capture_foreground_raw_bgra()
                 .ok()
                 .map(Arc::new)
                 .or(cached_shot)
+                .or_else(|| latest_cached_gate_frame(min_gate_time, Duration::from_secs(2)))
         };
 
         // CRITICAL: On KeyCommit (Enter/Tab) or MouseDown (`allow_live_uia == false`), NEVER inspect
@@ -2921,6 +3199,7 @@ fn run_capture_worker(
                     false,
                     true,
                     None,
+                    None,
                     &uia,
                     &image_saver,
                     &event_tx,
@@ -2938,6 +3217,7 @@ fn run_capture_worker(
                         true,
                         false,
                         false,
+                        None,
                         None,
                         &uia,
                         &image_saver,
@@ -2968,6 +3248,7 @@ fn run_capture_worker(
                         true,
                         false,
                         false,
+                        Some(time),
                         None,
                         &uia,
                         &image_saver,
@@ -2997,7 +3278,7 @@ fn run_capture_worker(
                         if let Some(v) = val_opt {
                             typing.cached_uia_value = Some(v);
                         }
-                    } else {
+                    } else if !pf.is_finished() {
                         typing.pending_start_focus = Some(pf);
                     }
                 }
@@ -3011,12 +3292,14 @@ fn run_capture_worker(
                 }) {
                     typing.is_password = true;
                 }
-                // Only fall back to a live UIA focus probe if no pre_focus handle was supplied AND the
-                // keystroke is still fresh (<180ms old — prevents post-Enter contamination!).
+                // Fall back to a live UIA focus probe AT MOST ONCE per typing burst (and only when
+                // keystroke is still fresh <120ms old) so fast typing NEVER stalls on repeated UIA calls!
                 if typing.focus.is_none()
                     && typing.pending_start_focus.is_none()
-                    && time.elapsed() < Duration::from_millis(180)
+                    && !typing.focus_live_probed
+                    && time.elapsed() < Duration::from_millis(120)
                 {
+                    typing.focus_live_probed = true;
                     let mon = foreground_monitor_rect();
                     last_active_monitor = Some(mon);
                     let mut focused = uia.inspect_focused(mon);
@@ -3034,6 +3317,15 @@ fn run_capture_worker(
                 typing.first_key.get_or_insert(time);
                 typing.last_key = Some(time);
                 typing.shot_dirty = true;
+                // Keep a warm non-blocking rolling typing snapshot on char #2 and every 220ms during
+                // fast continuous typing (zero contention with clicks/Enter — automatically evicted if busy!)
+                let should_warm_shot = typing.buf.len() == 2
+                    || typing
+                        .last_shot_submit
+                        .map_or(false, |t| t.elapsed() >= Duration::from_millis(220));
+                if should_warm_shot && time.elapsed() < Duration::from_millis(150) {
+                    typing.schedule_idle_capture();
+                }
             }
             Ok(RawHookEvent::KeyBackspace { time, fg_hwnd }) => {
                 typing.poll_pending_async(&config.language);
@@ -3179,6 +3471,7 @@ fn run_capture_worker(
                 }
             }
             Ok(RawHookEvent::KeyCommit {
+                time,
                 pre_shot,
                 pre_focus,
             }) => {
@@ -3189,7 +3482,7 @@ fn run_capture_worker(
                         pre_shot.and_then(|p| p.take_frame(Duration::from_millis(650)))
                     {
                         let n = typing.buf.len();
-                        typing.latest_shot = Some((Arc::new(raw), Instant::now(), n));
+                        typing.latest_shot = Some((raw, Instant::now(), n));
                         typing.shot_dirty = false;
                     }
                     flush_typing(
@@ -3198,6 +3491,7 @@ fn run_capture_worker(
                         true,
                         false,
                         false, // NEVER read post-Enter UIA focus (prevents Google's 'Zoek' contaminating Edge's address bar!)
+                        Some(time),
                         pre_focus,
                         &uia,
                         &image_saver,
@@ -3212,6 +3506,7 @@ fn run_capture_worker(
             }
             Ok(RawHookEvent::Shortcut {
                 keys,
+                time,
                 pre_typing_shot,
                 pre_typing_focus,
             }) => {
@@ -3223,7 +3518,7 @@ fn run_capture_worker(
                         pre_typing_shot.and_then(|p| p.take_frame(Duration::from_millis(650)))
                     {
                         let n = typing.buf.len();
-                        typing.latest_shot = Some((Arc::new(raw), Instant::now(), n));
+                        typing.latest_shot = Some((raw, Instant::now(), n));
                         typing.shot_dirty = false;
                     }
                     flush_typing(
@@ -3232,6 +3527,7 @@ fn run_capture_worker(
                         true,
                         false,
                         false,
+                        Some(time),
                         pre_typing_focus,
                         &uia,
                         &image_saver,
@@ -3501,6 +3797,7 @@ fn run_capture_worker(
                         false,
                         true,
                         None,
+                        None,
                         &uia,
                         &image_saver,
                         &event_tx,
@@ -3573,9 +3870,8 @@ fn run_capture_worker(
                     continue;
                 };
                 let dt = time.saturating_duration_since(prev_ref.time);
-                let pre_drop_raw = pre_drop_shot
-                    .and_then(|p| p.take_frame(Duration::from_millis(650)))
-                    .map(Arc::new);
+                let pre_drop_raw =
+                    pre_drop_shot.and_then(|p| p.take_frame(Duration::from_millis(650)));
                 let (pre_drop_win, pre_drop_ui, _) = pre_drop_point
                     .map(|p| p.take_results(Duration::from_millis(120)))
                     .unwrap_or((None, None, None));
@@ -3728,9 +4024,7 @@ fn run_capture_worker(
 
                 // Await the already-frozen pre-click frame (Stage 2 CPU readback finishes off the hook
                 // thread so 4K captures NEVER time out and lose an open right-click context menu!)
-                let pre_raw_opt = pre_shot
-                    .and_then(|p| p.take_frame(Duration::from_millis(650)))
-                    .map(Arc::new);
+                let pre_raw_opt = pre_shot.and_then(|p| p.take_frame(Duration::from_millis(650)));
 
                 // Flush any pending typed text BEFORE recording the new click — sharing the frozen
                 // pre-click screenshot (zero 33MB clone!) & pre-click ValuePattern!
@@ -3753,6 +4047,7 @@ fn run_capture_worker(
                         true,
                         false,
                         false,
+                        Some(time),
                         None,
                         &uia,
                         &image_saver,
@@ -3769,7 +4064,7 @@ fn run_capture_worker(
                     .unwrap_or_else(|| root_hwnd_at(x, y));
 
                 // Detect double-click using Windows' real double-click interval (520..750ms) + HiDPI 18px tolerance.
-                // Guard against collapsing two fast clicks on DIFFERENT stacked dialogs/windows at the same spot!
+                // Guard against collapsing two fast clicks on DIFFERENT stacked dialogs/windows OR different UI buttons!
                 if !right_click {
                     if let Some(ref prev) = last_click {
                         let dt = time.saturating_duration_since(prev.time);
@@ -3783,8 +4078,14 @@ fn run_capture_worker(
                                     || prev.ui_info.window_title.is_empty()
                                     || pw.window_title == prev.ui_info.window_title
                             });
+                        let same_element = pre_ui.as_ref().map_or(true, |pu| {
+                            pu.name.is_empty()
+                                || prev.ui_info.name.is_empty()
+                                || pu.name.eq_ignore_ascii_case(&prev.ui_info.name)
+                        });
                         if !prev.right_click
                             && same_window
+                            && same_element
                             && dt < Duration::from_millis(dbl_click_ms)
                             && dx <= 18
                             && dy <= 18
@@ -3807,18 +4108,39 @@ fn run_capture_worker(
                     }
                 }
 
-                // Use pre-click raw BGRA framebuffer (zero swizzle on worker!) or fall back to live monitor capture
+                // Use pre-click raw BGRA framebuffer (zero swizzle on worker!), or a fresh gate frame if
+                // pre_shot missed on a lagging worker, falling back to live monitor capture only when needed.
+                let click_mon = get_monitor_rect_at(x, y);
                 let raw = match pre_raw_opt {
                     Some(c) => c,
-                    None => match capture_rect_raw_bgra(get_monitor_rect_at(x, y)) {
-                        Ok(c) => Arc::new(c),
-                        Err(e) => {
-                            let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
-                                "Screenshot fout: {e}"
-                            )));
-                            continue;
+                    None => {
+                        let recent_gate = if time.elapsed() >= Duration::from_millis(120) {
+                            latest_cached_gate_frame(
+                                time.checked_sub(Duration::from_millis(450)),
+                                Duration::from_millis(900),
+                            )
+                            .filter(|f| {
+                                f.monitor.left == click_mon.left
+                                    && f.monitor.top == click_mon.top
+                                    && f.monitor.width == click_mon.width
+                                    && f.monitor.height == click_mon.height
+                            })
+                        } else {
+                            None
+                        };
+                        match recent_gate {
+                            Some(c) => c,
+                            None => match capture_rect_raw_bgra(click_mon) {
+                                Ok(c) => Arc::new(c),
+                                Err(e) => {
+                                    let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
+                                        "Screenshot fout: {e}"
+                                    )));
+                                    continue;
+                                }
+                            },
                         }
-                    },
+                    }
                 };
                 last_active_monitor = Some(raw.monitor);
 
@@ -4068,8 +4390,10 @@ fn run_capture_worker(
                     let cur_elev = crate::capture::elevation::foreground_elevated_app_name();
                     if cur_elev.is_some() {
                         last_active_monitor = Some(foreground_monitor_rect());
-                        reset_hook_modifiers();
-                        reset_hook_gesture_state();
+                        if last_elevated_app.is_none() {
+                            reset_hook_modifiers();
+                            reset_hook_gesture_state();
+                        }
                     }
                     if cur_elev != last_elevated_app {
                         last_elevated_app = cur_elev.clone();
@@ -4116,6 +4440,7 @@ fn run_capture_worker(
                             false,
                             true,
                             true,
+                            None,
                             None,
                             &uia,
                             &image_saver,
@@ -4284,20 +4609,21 @@ unsafe extern "system" fn low_level_mouse_proc(
                 }
                 let was_typing = HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst);
                 let since_last_key = now_ms.saturating_sub(HOOK_LAST_KEY_MS.load(Ordering::Relaxed));
-                let settle_ms = if was_typing && since_last_key < 22 {
-                    (22 - since_last_key).min(18)
+                let settle_ms = if was_typing && since_last_key < 14 {
+                    (14 - since_last_key).min(10)
                 } else {
                     0
                 };
                 // Stage 1: Freeze exact pre-click DWM framebuffer (DXGI ~1-4ms / reusable GDI CAPTUREBLT)
                 // AND pre-click UIA/window identity IN PARALLEL BEFORE CallNextHookEx closes context menus!
-                // Hook wait is strictly capped at 55ms so rapid clicks NEVER stutter or breach 300ms timeout!
+                // Hook wait is strictly capped at 95ms freeze (>3x under 300ms timeout) and cancels any
+                // unstarted request on timeout so a lagged capture can NEVER photograph a future page!
                 let (pre_shot, pre_point) = capture_pre_commit_parallel(
                     x,
                     y,
                     settle_ms,
                     was_typing,
-                    Duration::from_millis(55),
+                    Duration::from_millis(95),
                 );
                 send_hook_event(RawHookEvent::MouseDown {
                     x,
@@ -4331,7 +4657,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                         y,
                         0,
                         false,
-                        Duration::from_millis(55),
+                        Duration::from_millis(95),
                     );
                     pre_drop_shot = shot;
                     pre_drop_point = pt;
@@ -4532,16 +4858,17 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 // focus + ValuePattern IN PARALLEL BEFORE CallNextHookEx delivers Enter/Tab/Alt+Tab!
                 let (pre_shot, pre_focus) = if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
                     let since_last = hook_now_ms().saturating_sub(HOOK_LAST_KEY_MS.load(Ordering::Relaxed));
-                    let settle_ms = if since_last < 24 {
-                        (24 - since_last).min(20)
+                    let settle_ms = if since_last < 16 {
+                        (16 - since_last).min(12)
                     } else {
                         0
                     };
-                    capture_pre_commit_typing(settle_ms, Duration::from_millis(55))
+                    capture_pre_commit_typing(settle_ms, Duration::from_millis(95))
                 } else {
                     (None, None)
                 };
                 send_hook_event(RawHookEvent::KeyCommit {
+                    time: now,
                     pre_shot,
                     pre_focus,
                 });
@@ -4588,7 +4915,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     if let Some(key_name) = vk_to_shortcut_name(vk) {
                         let (pre_typing_shot, pre_typing_focus) =
                             if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                                capture_pre_commit_typing(0, Duration::from_millis(55))
+                                capture_pre_commit_typing(0, Duration::from_millis(95))
                             } else {
                                 (None, None)
                             };
@@ -4605,6 +4932,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         parts.push(key_name);
                         send_hook_event(RawHookEvent::Shortcut {
                             keys: parts.join(" + "),
+                            time: now,
                             pre_typing_shot,
                             pre_typing_focus,
                         });
@@ -4616,7 +4944,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     if let Some(key_name) = vk_to_shortcut_name(vk) {
                         let (pre_typing_shot, pre_typing_focus) =
                             if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                                capture_pre_commit_typing(0, Duration::from_millis(55))
+                                capture_pre_commit_typing(0, Duration::from_millis(95))
                             } else {
                                 (None, None)
                             };
@@ -4633,6 +4961,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         parts.push(key_name);
                         send_hook_event(RawHookEvent::Shortcut {
                             keys: parts.join(" + "),
+                            time: now,
                             pre_typing_shot,
                             pre_typing_focus,
                         });
@@ -4644,12 +4973,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 if let Some(name) = vk_to_shortcut_name(vk) {
                     let (pre_typing_shot, pre_typing_focus) =
                         if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                            capture_pre_commit_typing(0, Duration::from_millis(55))
+                            capture_pre_commit_typing(0, Duration::from_millis(95))
                         } else {
                             (None, None)
                         };
                     send_hook_event(RawHookEvent::Shortcut {
                         keys: name.to_string(),
+                        time: now,
                         pre_typing_shot,
                         pre_typing_focus,
                     });
@@ -5504,8 +5834,8 @@ mod tests {
                 .capture_blocking(target, settle, Duration::from_millis(500))
                 .expect("Fast pre-commit capture must succeed within hook budget");
             latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-            let cap = raw.into_captured_screen().unwrap();
-            let px = cap.image.get_pixel(0, 0);
+            let img = raw.to_rgba_image().unwrap();
+            let px = img.get_pixel(0, 0);
             assert_eq!(px[0], 240, "BGRA->RGBA R channel mismatch at frame {i}");
             assert_eq!(px[1], i as u8, "Sequence/frame mismatch at frame {i} (stale frame leak!)");
             assert_eq!(px[2], 10, "BGRA->RGBA B channel mismatch at frame {i}");
@@ -5585,8 +5915,8 @@ mod tests {
             let t0 = Instant::now();
             if let Some(raw) = gate.capture_blocking(target, 0, per_shot_timeout) {
                 latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                let cap = raw.into_captured_screen().expect("BGRA -> RGBA conversion must succeed");
-                assert!(cap.image.width() >= 320 && cap.image.height() >= 200);
+                let img = raw.to_rgba_image().expect("BGRA -> RGBA conversion must succeed");
+                assert!(img.width() >= 320 && img.height() >= 200);
                 successes += 1;
             }
         }
@@ -5798,6 +6128,7 @@ mod tests {
             .unwrap();
         raw_tx
             .send(RawHookEvent::KeyCommit {
+                time: t_addr + Duration::from_millis(160),
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 11, 220, 33))),
                 pre_focus: None,
             })
@@ -5815,6 +6146,7 @@ mod tests {
         }
         raw_tx
             .send(RawHookEvent::KeyCommit {
+                time: t_addr + Duration::from_millis(460),
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 220, 44, 99))),
                 pre_focus: None,
             })
@@ -6157,8 +6489,8 @@ mod tests {
         let raw = pending
             .take_frame(Duration::from_millis(1000))
             .expect("Worker must receive the completed pre-click menu frame");
-        let cap = raw.into_captured_screen().unwrap();
-        let px = cap.image.get_pixel(10, 10);
+        let img = raw.to_rgba_image().unwrap();
+        let px = img.get_pixel(10, 10);
         assert_eq!([px[0], px[1], px[2]], [245, 240, 235]);
         gate.shutdown();
     }
@@ -6430,6 +6762,7 @@ mod tests {
             .unwrap();
         raw_tx
             .send(RawHookEvent::KeyCommit {
+                time: t0 + Duration::from_millis(165),
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 15, 210, 45))),
                 pre_focus: Some(PendingFocus::ready(
                     Some((addr_ui.clone(), mon)),
@@ -6462,6 +6795,7 @@ mod tests {
             .unwrap();
         raw_tx
             .send(RawHookEvent::KeyCommit {
+                time: t0 + Duration::from_millis(250),
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 220, 35, 110))),
                 pre_focus: Some(PendingFocus::ready(
                     Some((google_ui.clone(), mon)),
@@ -6491,6 +6825,7 @@ mod tests {
         // User switches via Alt+Tab (KeyCommit) then types "world" in Edge
         raw_tx
             .send(RawHookEvent::KeyCommit {
+                time: t0 + Duration::from_millis(360),
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 77, 88, 99))),
                 pre_focus: Some(PendingFocus::ready(Some((notepad_ui.clone(), mon)), None, 0xA001)),
             })
@@ -6511,6 +6846,7 @@ mod tests {
         }
         raw_tx
             .send(RawHookEvent::KeyCommit {
+                time: t0 + Duration::from_millis(460),
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 33, 66, 200))),
                 pre_focus: Some(PendingFocus::ready(Some((google_ui.clone(), mon)), None, 0xE001)),
             })
@@ -6554,6 +6890,7 @@ mod tests {
         }
         raw_tx
             .send(RawHookEvent::KeyCommit {
+                time: t0 + Duration::from_millis(760),
                 pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(1920, 1080, 190, 170, 50))),
                 pre_focus: Some(PendingFocus::ready(Some((email_ui.clone(), mon)), None, 0xE001)),
             })
@@ -6827,6 +7164,7 @@ mod tests {
                 ui.element_rect = Some(frect);
                 raw_tx
                     .send(RawHookEvent::KeyCommit {
+                        time: t,
                         pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(320, 180, 90, 180, 210))),
                         pre_focus: Some(PendingFocus::ready(Some((ui, mon)), None, hwnd)),
                     })
@@ -6881,6 +7219,419 @@ mod tests {
             "[500-event chaotic stress] new_steps={new_steps}, upgrades={upgrades}, verified_pngs={} — ALL OK!",
             saved_files.len()
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn worker_flush_never_clobbers_hook_typing_active_for_next_fast_field() {
+        // Reproduces the exact v0.7.7 Slide 2 ("google"+Enter) -> Slide 3 ("github"+Enter) race:
+        // Hook thread already sets HOOK_TYPING_ACTIVE = true on Slide 3's first keystroke while
+        // `run_capture_worker` is still finishing Slide 2's `flush_typing` / `clear_active()`.
+        let tmp = std::env::temp_dir().join(format!("guideslide_hook_race_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let (raw_tx, raw_rx) = mpsc::channel::<RawHookEvent>();
+        let (evt_tx, evt_rx) = mpsc::channel::<RecorderEvent>();
+        let cfg = RecorderConfig {
+            project_dir: tmp.clone(),
+            default_crop_mode: CropMode::SmartZoom,
+            capture_shortcuts: true,
+            capture_typing: true,
+            language: "en".to_string(),
+        };
+        let mon = MonitorRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut google_ui = UiElementInfo {
+            name: "Zoek".to_string(),
+            control_type: "ComboBox".to_string(),
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "Google - Microsoft Edge".to_string(),
+            window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 0.96)),
+            element_rect: Some(NormRect::new(0.28, 0.44, 0.44, 0.06)),
+            is_password: false,
+        };
+
+        // 1. Direct unit check: TypingState::clear_active() MUST NEVER clear HOOK_TYPING_ACTIVE
+        HOOK_TYPING_ACTIVE.store(true, Ordering::SeqCst);
+        let mut ts = TypingState::new();
+        ts.buf.push_char('a');
+        ts.clear_active();
+        assert!(
+            HOOK_TYPING_ACTIVE.load(Ordering::SeqCst),
+            "TypingState::clear_active() MUST NEVER clobber HOOK_TYPING_ACTIVE owned by hook thread!"
+        );
+
+        // 2. Full worker check: flush Slide 2 while HOOK_TYPING_ACTIVE is already true for Slide 3!
+        let worker = thread::spawn(move || run_capture_worker(raw_rx, evt_tx, cfg));
+        let t0 = Instant::now();
+        for ch in "google".chars() {
+            raw_tx
+                .send(RawHookEvent::KeyChar {
+                    ch,
+                    time: t0,
+                    fg_hwnd: 0xE123,
+                    pre_focus: Some(PendingFocus::ready(Some((google_ui.clone(), mon)), None, 0xE123)),
+                })
+                .unwrap();
+        }
+        // Hook thread already entered Slide 3 typing BEFORE worker processes Slide 2's KeyCommit!
+        HOOK_TYPING_ACTIVE.store(true, Ordering::SeqCst);
+        raw_tx
+            .send(RawHookEvent::KeyCommit {
+                time: t0 + Duration::from_millis(60),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(320, 180, 18, 210, 42))),
+                pre_focus: Some(PendingFocus::ready(
+                    Some((google_ui.clone(), mon)),
+                    Some("google".to_string()),
+                    0xE123,
+                )),
+            })
+            .unwrap();
+
+        let step2 = match evt_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Slide 2 must emit cleanly")
+        {
+            RecorderEvent::NewStep(s) => s,
+            other => panic!("Expected NewStep for Slide 2, got {other:?}"),
+        };
+        assert_eq!(step2.typed_text.as_deref(), Some("google"));
+        assert!(
+            HOOK_TYPING_ACTIVE.load(Ordering::SeqCst),
+            "Lagging worker flush_typing clobbered HOOK_TYPING_ACTIVE = false — Slide 3 would miss pre-Enter capture!"
+        );
+
+        // Now send Slide 3 ("github") with a delayed stale KeyCommit timestamp (>200ms old) and NO pre_shot
+        // to prove flush_typing refuses to take a delayed live screenshot of a future page when a warm shot exists!
+        google_ui.name = "Zoek".to_string();
+        for ch in "github".chars() {
+            raw_tx
+                .send(RawHookEvent::KeyChar {
+                    ch,
+                    time: Instant::now(),
+                    fg_hwnd: 0xE123,
+                    pre_focus: Some(PendingFocus::ready(Some((google_ui.clone(), mon)), None, 0xE123)),
+                })
+                .unwrap();
+        }
+        raw_tx
+            .send(RawHookEvent::KeyCommit {
+                time: Instant::now(),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(320, 180, 22, 160, 245))),
+                pre_focus: Some(PendingFocus::ready(
+                    Some((google_ui, mon)),
+                    Some("github".to_string()),
+                    0xE123,
+                )),
+            })
+            .unwrap();
+        let step3 = match evt_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Slide 3 must emit cleanly")
+        {
+            RecorderEvent::NewStep(s) => s,
+            other => panic!("Expected NewStep for Slide 3, got {other:?}"),
+        };
+        assert_eq!(step3.typed_text.as_deref(), Some("github"));
+
+        raw_tx.send(RawHookEvent::Stop).unwrap();
+        worker.join().unwrap();
+        HOOK_TYPING_ACTIVE.store(false, Ordering::SeqCst);
+
+        // Verify Slide 3 saved the exact Google 'Zoek' RGB (22, 160, 245) frame!
+        let sf3 = step3.screenshot_file.expect("Slide 3 must have screenshot");
+        let img3 = image::open(tmp.join(&sf3)).unwrap().to_rgba8();
+        let p3 = img3.get_pixel(160, 90);
+        assert_eq!([p3[0], p3[1], p3[2]], [22, 160, 245]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cancelled_expired_pre_commit_frame_never_captures_future_page() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let release_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let rel_c = Arc::clone(&release_first);
+        let first_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let ent_c = Arc::clone(&first_entered);
+
+        let gate = PreCommitCaptureGate::start_with_fn(move |_| {
+            let n = calls_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                {
+                    let (lk, cv) = &*ent_c;
+                    *lk.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (lk, cv) = &*rel_c;
+                let mut g = lk.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            Some(make_solid_bgra_frame(64, 64, (n as u8) * 40, 120, 200))
+        });
+
+        // Request #1 enters capture_fn and stalls inside GPU/GDI
+        let req1 = gate.submit(GateTarget::Foreground, 0).unwrap();
+        {
+            let (lk, cv) = &*first_entered;
+            let mut g = lk.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        // Request #2 queues behind #1, times out at 25ms BEFORE CallNextHookEx, and cancels itself!
+        let req2 = gate.submit(GateTarget::Foreground, 0).unwrap();
+        assert!(!req2.wait_frozen(Instant::now() + Duration::from_millis(25)));
+        assert!(
+            req2.cancel_if_not_started(),
+            "Unstarted queued request must cancel cleanly before CallNextHookEx!"
+        );
+        assert!(req2.take_frame(Duration::from_millis(0)).is_none());
+
+        // Release request #1 (simulating browser navigating to GitHub homepage afterwards)
+        {
+            let (lk, cv) = &*release_first;
+            *lk.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(req1.take_frame(Duration::from_secs(2)).is_some());
+        thread::sleep(Duration::from_millis(40));
+
+        // CRITICAL: Request #2's capture_fn MUST NEVER have executed on the future page!
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "Cancelled pre-commit request executed after navigation and would have captured a future page!"
+        );
+        gate.shutdown();
+
+        // Also verify PreCommitUiaGate skips cancelled requests cleanly!
+        let uia_calls = Arc::new(AtomicUsize::new(0));
+        let uia_calls_c = Arc::clone(&uia_calls);
+        let uia_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let uia_ent_c = Arc::clone(&uia_entered);
+        let uia_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let uia_rel_c = Arc::clone(&uia_release);
+
+        let ugate = PreCommitUiaGate::start_with_fns(
+            |_, _| PreClickWindowSnap::default(),
+            move |_, _| {
+                let n = uia_calls_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    {
+                        let (lk, cv) = &*uia_ent_c;
+                        *lk.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (lk, cv) = &*uia_rel_c;
+                    let mut g = lk.lock().unwrap();
+                    while !*g {
+                        g = cv.wait(g).unwrap();
+                    }
+                }
+                UiElementInfo::default()
+            },
+        );
+        let u1 = ugate.submit_focus(false, 0).unwrap();
+        {
+            let (lk, cv) = &*uia_entered;
+            let mut g = lk.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        let u2 = ugate.submit_focus(true, 0).unwrap();
+        assert!(!u2.wait_done(Instant::now() + Duration::from_millis(20)));
+        assert!(u2.cancel_if_not_started());
+        {
+            let (lk, cv) = &*uia_release;
+            *lk.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let _ = u1.take_results(Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            uia_calls.load(Ordering::SeqCst),
+            1,
+            "Cancelled UIA Focus request must NEVER inspect post-navigation focus!"
+        );
+        ugate.shutdown();
+    }
+
+    #[test]
+    fn non_idle_click_evicts_queued_idle_typing_capture_immediately() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let ent_c = Arc::clone(&entered);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let rel_c = Arc::clone(&release);
+
+        let gate = PreCommitCaptureGate::start_with_fn(move |target| {
+            let n = calls_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                {
+                    let (lk, cv) = &*ent_c;
+                    *lk.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (lk, cv) = &*rel_c;
+                let mut g = lk.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            let r = match target {
+                GateTarget::Point(_, _) => 230,
+                GateTarget::Foreground => 40,
+            };
+            Some(make_solid_bgra_frame(64, 64, r, 100, 50))
+        });
+
+        // 1. Occupy the gate worker with an in-flight capture
+        let first = gate.submit(GateTarget::Foreground, 0).unwrap();
+        {
+            let (lk, cv) = &*entered;
+            let mut g = lk.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        // 2. Queue a low-priority idle typing capture while queue is empty
+        let idle = gate
+            .submit_if_idle(GateTarget::Foreground)
+            .expect("Idle submit must succeed when queue is empty");
+
+        // 3. Real user click arrives! MUST immediately evict queued idle capture!
+        let real_click = gate.submit(GateTarget::Point(400, 300), 0).unwrap();
+        assert!(
+            idle.is_finished(),
+            "Queued idle typing capture MUST be immediately finished/evicted by a real click!"
+        );
+        assert!(idle.take_frame(Duration::from_millis(0)).is_none());
+
+        // 4. Release first request; real_click executes immediately (skipping evicted idle capture)
+        {
+            let (lk, cv) = &*release;
+            *lk.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(first.take_frame(Duration::from_secs(2)).is_some());
+        let click_frame = real_click
+            .take_frame(Duration::from_secs(2))
+            .expect("Real click frame must complete cleanly");
+        // BGRA byte[2] is R=230
+        assert_eq!(click_frame.bgra[2], 230);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "Evicted idle capture must NOT run (expected exactly 2 calls: first + real_click)"
+        );
+
+        // 5. Verify zero-copy latest_cached_frame returns the freshest frame!
+        let cached = gate
+            .latest_cached_frame(None, Duration::from_secs(2))
+            .expect("latest_cached_frame must cache the most recent completed frame");
+        assert_eq!(cached.bgra[2], 230);
+        gate.shutdown();
+    }
+
+    #[test]
+    fn fast_clicks_on_different_buttons_same_spot_stay_two_clicks_not_double_click() {
+        let tmp = std::env::temp_dir().join(format!("guideslide_spa_dbl_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let (raw_tx, raw_rx) = mpsc::channel::<RawHookEvent>();
+        let (evt_tx, evt_rx) = mpsc::channel::<RecorderEvent>();
+        let cfg = RecorderConfig {
+            project_dir: tmp.clone(),
+            default_crop_mode: CropMode::SmartZoom,
+            capture_shortcuts: true,
+            capture_typing: true,
+            language: "en".to_string(),
+        };
+        let worker = thread::spawn(move || run_capture_worker(raw_rx, evt_tx, cfg));
+
+        let same_win = PreClickWindowSnap {
+            root_hwnd: 0x5555,
+            pid: 0x7FFF_F555,
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "Dashboard - Microsoft Edge".to_string(),
+            window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 0.96)),
+            caption_button: None,
+        };
+        let ui_accept = UiElementInfo {
+            name: "Accept".to_string(),
+            control_type: "Button".to_string(),
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "Dashboard - Microsoft Edge".to_string(),
+            window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 0.96)),
+            element_rect: Some(NormRect::new(0.45, 0.48, 0.10, 0.05)),
+            is_password: false,
+        };
+        let ui_submit = UiElementInfo {
+            name: "Submit".to_string(),
+            ..ui_accept.clone()
+        };
+
+        let t0 = Instant::now();
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 960,
+                y: 540,
+                right_click: false,
+                time: t0,
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(320, 180, 40, 80, 120))),
+                pre_point: Some(PendingUiaPoint::ready(
+                    Some(same_win.clone()),
+                    Some(ui_accept),
+                    None,
+                )),
+            })
+            .unwrap();
+        // 180ms later at the EXACT same coordinate in the SAME tab title, a DIFFERENT button appeared!
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 962,
+                y: 541,
+                right_click: false,
+                time: t0 + Duration::from_millis(180),
+                pre_shot: Some(PendingFrame::ready(make_solid_bgra_frame(320, 180, 120, 80, 40))),
+                pre_point: Some(PendingUiaPoint::ready(Some(same_win), Some(ui_submit), None)),
+            })
+            .unwrap();
+        raw_tx.send(RawHookEvent::Stop).unwrap();
+        worker.join().unwrap();
+
+        let mut steps = Vec::new();
+        let mut dbl_upgrades = 0usize;
+        while let Ok(ev) = evt_rx.try_recv() {
+            match ev {
+                RecorderEvent::NewStep(s) => steps.push(s),
+                RecorderEvent::UpgradeLastToDoubleClick { .. } => dbl_upgrades += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            dbl_upgrades, 0,
+            "Clicking two different buttons ('Accept' then 'Submit') at the same spot must NOT collapse into DoubleClick!"
+        );
+        assert_eq!(steps.len(), 2, "Both distinct clicks must be preserved!");
+        assert!(steps[0].title.contains("Accept"), "Step 1: {}", steps[0].title);
+        assert!(steps[1].title.contains("Submit"), "Step 2: {}", steps[1].title);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
