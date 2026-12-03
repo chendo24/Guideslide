@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to publish (e.g. v0.7.8)"
+        description: "Release tag to publish (e.g. v0.7.9)"
         required: true
-        default: "v0.7.8"
+        default: "v0.7.9"
 
 permissions:
   contents: write
@@ -370,7 +370,7 @@ jobs:
             "version": "${VER}",
             "tag": "${TAG}",
             "published_at": "${PUBLISHED_AT}",
-            "notes": "GuideSlide ${TAG} voor Windows 10/11: geen verschoven schermfoto's of snelle klik-/typmissers meer — hook-race bij snel achter elkaar typen opgelost, vertraagde pre-commit opnames worden geannuleerd vóór navigatie, 1ms Windows-timerresolutie tijdens opname en directe voorrang voor echte kliks en Enter.",
+            "notes": "GuideSlide ${TAG} voor Windows 10/11: de lokale AI Schrijfhulp laat tips voortaan leeg (en verwerkt elke dia bovendien ~30% sneller zonder verzonnen tips), en bij lege tips wordt nergens lege tip-UI meegenomen in PDF, Word, PowerPoint, HTML of MP4.",
             "release_url": "https://github.com/${REPO}/releases/tag/${TAG}",
             "msix": {
               "name": "${MSIX_FILE}",
@@ -416,9 +416,9 @@ jobs:
           - **Windows Portable:** \`Guideslide.exe\` — losse single-file executable zonder installatie
 
           ### Nieuw in ${TAG}
-          - **Geen verschoven schermfoto's meer bij snel typen & Enter**: De race-condition tussen de opname-worker en de toetsenbord-hook is volledig verholpen, zodat bij snel achter elkaar zoeken/typen (bijv. adresbalk → Google → GitHub) altijd de exacte pagina vóór \`Enter\` wordt vastgelegd in plaats van de al geladen vervolgpagina.
-          - **Directe pre-commit annulering & nul DXGI-vertraging**: Verlopen opnames worden nu atomair geannuleerd vóórdat de klik of \`Enter\` wordt doorgestuurd, echte kliks en \`Enter\` krijgen direct voorrang boven achtergrond-opnames, en Windows draait tijdens een opname op 1ms timerresolutie voor directe vastlegging zonder haperingen.
-          - **Nauwkeurigere snelle kliks & doorlopende typ-snapshots**: Snelle kliks op verschillende knoppen op dezelfde schermpositie (bijv. in web-apps/dialogen) worden niet meer onterecht samengevoegd tot een dubbelklik, en tijdens snel typen wordt automatisch een actuele achtergrond-snapshot warmgehouden.
+          - **Lokale AI laat tips altijd leeg**: Zowel de lokale AI Schrijfhulp (Qwen) als de offline tekstopbouw verzinnen geen tips meer en focussen volledig op een strakke \`Titel\` en \`Uitleg\` (wat de AI bovendien merkbaar sneller maakt). Zelf geschreven auteurstips blijven wel netjes behouden en worden bij vertalen nog steeds meevertaald.
+          - **Nul lege tip-UI in alle exports**: Wanneer een dia geen tip heeft (of alleen spaties bevat), wordt er geen lege tip-balk, geen leeg tip-kader en geen overbodige witruimte opgenomen in **PDF**, **Word (DOCX)**, **PowerPoint (PPTX)**, **HTML** (inclusief weergave en print) of **MP4**.
+          - **Inclusief alle v0.7.8 opname-verbeteringen**: Geen verschoven schermfoto's meer bij snel typen & \`Enter\`, directe voorrang voor echte kliks en 1ms Windows-timerresolutie.
           EOF
           )
 

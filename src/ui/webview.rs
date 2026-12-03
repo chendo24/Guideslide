@@ -4305,7 +4305,7 @@ fn apply_ai_polish(project: &mut Project, res: &AiPolishResult) -> PolishApplySt
                 step.description = ps.description.clone();
                 changed = true;
             }
-            if !ps.tip.trim().is_empty() && step.tip != ps.tip {
+            if !step.tip.trim().is_empty() && !ps.tip.trim().is_empty() && step.tip != ps.tip {
                 step.tip = ps.tip.clone();
                 changed = true;
             }

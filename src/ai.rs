@@ -360,39 +360,8 @@ fn tone_instruction(tone_raw: &str) -> String {
     }
 }
 
-fn smart_contextual_tip(step: &Step, eff_label: &str) -> String {
-    if !step.tip.trim().is_empty() {
-        return step.tip.trim().to_string();
-    }
-    let lbl_low = eff_label.to_lowercase();
-    if step.ui_info.is_password || step.mask_typed_text {
-        "Vul hier je eigen gegevens in; de invoer is om privacyredenen verborgen.".to_string()
-    } else if step.kind == StepKind::DoubleClick {
-        "Klik twee keer snel achter elkaar met de linkermuisknop.".to_string()
-    } else if step.kind == StepKind::RightClick {
-        "Gebruik de rechtermuisknop om het keuzemenu te openen.".to_string()
-    } else if step.kind == StepKind::TypeText {
-        if lbl_low.contains("zoek") {
-            "Druk na het typen op Enter of kies direct een suggestie uit de lijst.".to_string()
-        } else if lbl_low.contains("adresbalk") {
-            "Druk na het typen op Enter om direct naar de website te gaan.".to_string()
-        } else {
-            "Controleer je invoer en druk op Enter of ga door naar het volgende veld.".to_string()
-        }
-    } else if step.kind == StepKind::LeftClick && step.ui_info.control_type == "CheckBox" {
-        "Controleer of het vinkje aanstaat voordat je verdergaat.".to_string()
-    } else if step.kind == StepKind::LeftClick
-        && (lbl_low.contains("versturen")
-            || lbl_low.contains("verzenden")
-            || lbl_low.contains("opslaan")
-            || lbl_low.contains("bevestigen")
-            || lbl_low.contains("verwijderen")
-            || lbl_low.contains("betalen"))
-    {
-        "Controleer eerst even of alle ingevulde gegevens kloppen voordat je bevestigt.".to_string()
-    } else {
-        String::new()
-    }
+fn preserve_existing_tip(step: &Step) -> String {
+    step.tip.trim().to_string()
 }
 
 /// Resolves the most accurate UI button/field label by combining Windows UI Automation with
@@ -793,7 +762,7 @@ pub fn build_offline_polish_from_analyses(
             step_id: step.id.clone(),
             title,
             description: desc,
-            tip: smart_contextual_tip(step, eff_label),
+            tip: preserve_existing_tip(step),
             flagged_misclick: an.should_flag,
             check_note: an.check_warning,
         });
@@ -1077,9 +1046,9 @@ pub fn polish_project_with_precomputed_analyses(
             &step_sys,
             &user_prompt,
             step_prefix,
-            150,
+            120,
             step_timeout,
-            has_complete_step_lines,
+            has_complete_polish_step_lines,
             |sub| {
                 on_progress(
                     (frac_start + sub * frac_span).min(if is_single { 0.98 } else { 0.86 }),
@@ -1097,7 +1066,9 @@ pub fn polish_project_with_precomputed_analyses(
             }
         };
 
-        if (outcome.timed_out || outcome.hit_token_limit) && !has_complete_step_lines(&outcome.text) {
+        if (outcome.timed_out || outcome.hit_token_limit)
+            && !has_complete_polish_step_lines(&outcome.text)
+        {
             if outcome.timed_out {
                 timed_out_steps += 1;
                 consecutive_timeouts += 1;
@@ -1107,11 +1078,10 @@ pub fn polish_project_with_precomputed_analyses(
         }
         consecutive_timeouts = 0;
 
-        let (ai_title, ai_desc, ai_tip) = parse_step_lines(&outcome.text);
+        let (ai_title, ai_desc, _ai_tip) = parse_step_lines(&outcome.text);
 
         let min_title_chars = if matches!(lang, "zh" | "ja" | "ko") { 2 } else { 4 };
         let min_desc_chars = if matches!(lang, "zh" | "ja" | "ko") { 8 } else { 16 };
-        let min_tip_chars = if matches!(lang, "zh" | "ja" | "ko") { 6 } else { 12 };
 
         let accepted_title = ai_title.filter(|t| {
             is_valid_output_for_lang(t, min_title_chars, lang)
@@ -1150,32 +1120,8 @@ pub fn polish_project_with_precomputed_analyses(
             accepted_desc.unwrap_or_else(|| fallback.description.clone()),
         );
 
-        let explicit_no_tip = ai_tip.as_deref().is_some_and(is_empty_tip_sentinel);
-        let accepted_tip = ai_tip
-            .map(|t| clean_tip_line(&t))
-            .filter(|t| !is_empty_tip_sentinel(t))
-            .filter(|t| {
-                let low = t.to_lowercase();
-                is_valid_output_for_lang(t, min_tip_chars, lang)
-                    && t.chars().count() <= 170
-                    && !t.eq_ignore_ascii_case(&final_desc)
-                    && !low.contains("neem contact")
-                    && !low.contains("als je de actie niet goed begrijpt")
-                    && !low.contains("correct is ingedrukt")
-            })
-            .map(ensure_sentence_end);
-
-        let final_tip = if let Some(t) = accepted_tip {
-            t
-        } else if !step.tip.trim().is_empty() {
-            step.tip.trim().to_string()
-        } else if explicit_no_tip {
-            String::new()
-        } else if lang == "nl" {
-            smart_contextual_tip(step, eff_label)
-        } else {
-            String::new()
-        };
+        // AI polish leaves tips empty unless the author manually wrote a tip on this slide.
+        let final_tip = preserve_existing_tip(step);
 
         polished_steps.push(AiPolishedStep {
             index: i,
@@ -1381,29 +1327,51 @@ pub fn polish_project_with_precomputed_analyses(
     })
 }
 
-fn build_translate_step_system_prompt(target_lang: &str) -> String {
+fn build_translate_step_system_prompt(target_lang: &str, include_tip: bool) -> String {
     let meta = crate::i18n::language_meta(target_lang);
     if meta.code == "nl" {
-        "Je bent een precieze vertaler van stapsgewijze softwarehandleidingen. \
-Vertaal de gegeven titel, uitleg en eventuele tip naar natuurlijk, helder Nederlands in de gebiedende wijs. \
+        if include_tip {
+            "Je bent een precieze vertaler van stapsgewijze softwarehandleidingen. \
+Vertaal de gegeven titel, uitleg en tip naar natuurlijk, helder Nederlands in de gebiedende wijs. \
 BELANGRIJK: behoud exacte schermnamen, knopnamen, menu-items, bestandsnamen, sneltoetsen en ingevoerde waarden tussen enkele aanhalingstekens ('...') letterlijk zodat ze overeenkomen met de screenshots. \
 Verzin niets extra en gebruik geen HTML of Markdown. \
 Geef exact drie regels:\n\
 Titel: vertaalde korte actietitel zonder punt\n\
 Uitleg: vertaalde uitleg in 1 of 2 heldere zinnen\n\
-Tip: vertaalde tip, of letterlijk 'geen' als de brontip 'geen' is."
-            .to_string()
-    } else {
+Tip: vertaalde tip"
+                .to_string()
+        } else {
+            "Je bent een precieze vertaler van stapsgewijze softwarehandleidingen. \
+Vertaal de gegeven titel en uitleg naar natuurlijk, helder Nederlands in de gebiedende wijs. \
+BELANGRIJK: behoud exacte schermnamen, knopnamen, menu-items, bestandsnamen, sneltoetsen en ingevoerde waarden tussen enkele aanhalingstekens ('...') letterlijk zodat ze overeenkomen met de screenshots. \
+Verzin niets extra, voeg geen tip toe en gebruik geen HTML of Markdown. \
+Geef exact twee regels:\n\
+Titel: vertaalde korte actietitel zonder punt\n\
+Uitleg: vertaalde uitleg in 1 of 2 heldere zinnen"
+                .to_string()
+        }
+    } else if include_tip {
         format!(
             "You are a precise translator of step-by-step software manuals. \
-Translate the given title, description, and optional tip into natural, clear {} ({}) using concise imperative phrasing. \
+Translate the given title, description, and tip into natural, clear {} ({}) using concise imperative phrasing. \
 IMPORTANT: keep exact single-quoted on-screen UI labels, menu items, filenames, shortcuts, and typed values ('...') verbatim so they still match the screenshots. \
 Do not invent extra steps or details. No HTML or Markdown. \
 Return exactly three lines using these exact key labels:\n\
 Title: translated short action title in {} without trailing period\n\
 Description: translated 1 or 2 clear sentences in {}\n\
-Tip: translated tip in {}, or literally 'none' if the source tip is 'none'.",
+Tip: translated tip in {}",
             meta.english_name, meta.native_name, meta.english_name, meta.english_name, meta.english_name
+        )
+    } else {
+        format!(
+            "You are a precise translator of step-by-step software manuals. \
+Translate the given title and description into natural, clear {} ({}) using concise imperative phrasing. \
+IMPORTANT: keep exact single-quoted on-screen UI labels, menu items, filenames, shortcuts, and typed values ('...') verbatim so they still match the screenshots. \
+Do not invent extra steps, details, or tips. No HTML or Markdown. \
+Return exactly two lines using these exact key labels:\n\
+Title: translated short action title in {} without trailing period\n\
+Description: translated 1 or 2 clear sentences in {}",
+            meta.english_name, meta.native_name, meta.english_name, meta.english_name
         )
     }
 }
@@ -1464,7 +1432,8 @@ pub fn translate_project_with_ai_with_progress(
         return Err(CANCELLED_ERR.to_string());
     }
 
-    let step_sys = build_translate_step_system_prompt(lang);
+    let step_sys_no_tip = build_translate_step_system_prompt(lang, false);
+    let step_sys_with_tip = build_translate_step_system_prompt(lang, true);
     let step_prefix = if lang == "nl" { "Titel:" } else { "Title:" };
     let step_timeout = match cfg.builtin_preset {
         BuiltInModelPreset::Qwen3B => Duration::from_secs(120),
@@ -1520,31 +1489,51 @@ pub fn translate_project_with_ai_with_progress(
             continue;
         }
 
-        let user_prompt = if lang == "nl" {
-            format!(
-                "Titel: {}\nUitleg: {}\nTip: {}",
-                step.title.trim(),
-                step.description.trim(),
-                if has_src_tip { src_tip } else { "geen" }
-            )
+        let step_sys = if has_src_tip {
+            &step_sys_with_tip
         } else {
+            &step_sys_no_tip
+        };
+        let user_prompt = if lang == "nl" {
+            if has_src_tip {
+                format!(
+                    "Titel: {}\nUitleg: {}\nTip: {}",
+                    step.title.trim(),
+                    step.description.trim(),
+                    src_tip
+                )
+            } else {
+                format!("Titel: {}\nUitleg: {}", step.title.trim(), step.description.trim())
+            }
+        } else if has_src_tip {
             format!(
                 "Title: {}\nDescription: {}\nTip: {}",
                 step.title.trim(),
                 step.description.trim(),
-                if has_src_tip { src_tip } else { "none" }
+                src_tip
             )
+        } else {
+            format!(
+                "Title: {}\nDescription: {}",
+                step.title.trim(),
+                step.description.trim()
+            )
+        };
+        let stop_fn: fn(&str) -> bool = if has_src_tip {
+            has_complete_step_lines
+        } else {
+            has_complete_polish_step_lines
         };
 
         let outcome = match local_llm::run_inprocess_qwen_chat_streaming(
             cfg.builtin_preset,
             &model_path,
-            &step_sys,
+            step_sys,
             &user_prompt,
             step_prefix,
-            180,
+            if has_src_tip { 180 } else { 130 },
             step_timeout,
-            has_complete_step_lines,
+            stop_fn,
             |sub| {
                 on_progress((frac_start + sub * frac_span).min(0.84), label_msg.clone());
             },
@@ -1565,7 +1554,7 @@ pub fn translate_project_with_ai_with_progress(
             }
         };
 
-        if (outcome.timed_out || outcome.hit_token_limit) && !has_complete_step_lines(&outcome.text) {
+        if (outcome.timed_out || outcome.hit_token_limit) && !stop_fn(&outcome.text) {
             if outcome.timed_out {
                 timed_out_steps += 1;
                 consecutive_timeouts += 1;
@@ -1762,10 +1751,9 @@ fn build_step_system_prompt(project: &Project, cfg: &AiConfig, lang: &str) -> St
         format!(
             "Je bent een Nederlandse handleidingschrijver ({tone_nl}). \
 Schrijf concreet, natuurlijk Nederlands in de gebiedende wijs (nooit 'Je zult', 'De gebruiker' of vage zinnen zoals 'om de actie te volgen'). \
-Gebruik de context van de handleiding en de zichtbare schermtekst om duidelijk uit te leggen wat iemand doet en waarom, maar verzin niets wat niet op het scherm staat. Herhaal nooit het woord 'schermnaam' of losse veldlabels met dubbele punten. Geen HTML. \
-Geef exact drie regels: eerst 'Titel:' met een korte concrete actietitel van 3 tot 6 woorden zonder punt (niet de schermnaam), \
-daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop-, link- of veldnaam, \
-en als derde regel 'Tip:' — schrijf bij gewone klikstappen meestal letterlijk 'Tip: geen'; geef alleen een korte praktische tip bij een echt aandachtspunt, waarschuwing of bestaande auteurstip (herhaal nooit de uitleg en verzin geen extra e-mails of personen)."
+Gebruik de context van de handleiding en de zichtbare schermtekst om duidelijk uit te leggen wat iemand doet en waarom, maar verzin niets wat niet op het scherm staat. Herhaal nooit het woord 'schermnaam' of losse veldlabels met dubbele punten. Geen HTML en geen tip-regel. \
+Geef exact twee regels: eerst 'Titel:' met een korte concrete actietitel van 3 tot 6 woorden zonder punt (niet de schermnaam), \
+en daarna 'Uitleg:' met 1 of 2 duidelijke Nederlandse zinnen met de exacte knop-, link- of veldnaam."
         )
     } else {
         let meta = crate::i18n::language_meta(lang);
@@ -1778,11 +1766,10 @@ en als derde regel 'Tip:' — schrijf bij gewone klikstappen meestal letterlijk 
         };
         format!(
             "You are a technical guide writer writing strictly in {} ({}) with a {style_en} tone. \
-Use the guide context and visible screen text to explain clearly what the user does and why, without inventing UI elements not shown on screen. No HTML. \
-Return exactly three lines using these exact key labels: \
+Use the guide context and visible screen text to explain clearly what the user does and why, without inventing UI elements not shown on screen. No HTML and no tip line. \
+Return exactly two lines using these exact key labels: \
 first 'Title:' with a short concrete action title (3 to 6 words, no trailing period), \
-second 'Description:' with 1 or 2 clear sentences in {} mentioning the exact button, link, or field label, \
-and third 'Tip:' — write literally 'Tip: none' for routine clicks; only include a brief practical tip for an important caveat, warning, or existing author tip (never repeat the description).",
+and second 'Description:' with 1 or 2 clear sentences in {} mentioning the exact button, link, or field label.",
             meta.english_name, meta.native_name, meta.english_name
         )
     };
@@ -2096,17 +2083,6 @@ fn build_step_user_prompt(
             truncate_str(step.description.trim(), 160)
         ));
     }
-    if !step.tip.trim().is_empty() {
-        lines.push(format!(
-            "{}: {}",
-            if is_nl {
-                "Bestaande tip van auteur (verbeter of behoud)"
-            } else {
-                "Existing author tip (keep or improve)"
-            },
-            truncate_str(step.tip.trim(), 140)
-        ));
-    }
 
     lines.join("\n")
 }
@@ -2319,6 +2295,33 @@ fn is_empty_tip_sentinel(raw: &str) -> bool {
                 | "-"
                 | "—"
         )
+}
+
+fn has_complete_polish_step_lines(partial: &str) -> bool {
+    let mut saw_title = false;
+    let mut saw_desc = false;
+    let mut after_desc_line = false;
+
+    for line in partial.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if saw_title && saw_desc {
+                return true;
+            }
+            continue;
+        }
+        if strip_key_prefix(t, &["titel", "title"]).is_some() {
+            saw_title = true;
+        } else if let Some(rest) = strip_key_prefix(t, &["uitleg", "beschrijving", "description"]) {
+            if rest.chars().count() >= 14 {
+                saw_desc = true;
+            }
+        } else if saw_desc {
+            after_desc_line = true;
+        }
+    }
+
+    saw_title && saw_desc && (after_desc_line || partial.ends_with('\n'))
 }
 
 fn has_complete_step_lines(partial: &str) -> bool {
@@ -2652,11 +2655,15 @@ mod tests {
 
     #[test]
     fn translation_prompts_and_apply_ai_translation_handle_all_languages_and_copy_tags() {
-        let sys_de = build_translate_step_system_prompt("de");
-        assert!(sys_de.contains("German (Deutsch)"));
-        assert!(sys_de.contains("verbatim"));
+        let sys_de_no_tip = build_translate_step_system_prompt("de", false);
+        assert!(sys_de_no_tip.contains("German (Deutsch)"));
+        assert!(sys_de_no_tip.contains("verbatim"));
+        assert!(!sys_de_no_tip.contains("Tip:"));
 
-        let sys_ja = build_translate_step_system_prompt("ja");
+        let sys_de_tip = build_translate_step_system_prompt("de", true);
+        assert!(sys_de_tip.contains("Tip:"));
+
+        let sys_ja = build_translate_step_system_prompt("ja", false);
         assert!(sys_ja.contains("Japanese (日本語)"));
 
         let sys_nl = build_translate_cover_system_prompt("nl");
@@ -2695,6 +2702,82 @@ mod tests {
         assert_eq!(proj.steps[0].title, "Click 'Extract All...'");
         assert_eq!(proj.steps[0].tip, "Check the destination folder.");
         assert_eq!(proj.steps[0].ui_info.app_name, "File Explorer");
+    }
+
+    #[test]
+    fn ai_polish_and_translate_leave_empty_tips_empty_and_preserve_author_tips() {
+        let mut proj = Project::new_localized("Handleiding testen", crate::model::BrandingConfig::default(), "nl");
+        let mut s_type = Step::new_manual("Typ in 'Zoek'", "Typ 'github' in 'Zoek' in Microsoft Edge.");
+        s_type.kind = StepKind::TypeText;
+        s_type.typed_text = Some("github".to_string());
+        s_type.ui_info.name = "Zoek".to_string();
+        s_type.ui_info.app_name = "Microsoft Edge".to_string();
+        s_type.tip.clear();
+
+        let mut s_save = Step::new_manual("Klik op 'Opslaan'", "Klik op 'Opslaan'.");
+        s_save.kind = StepKind::LeftClick;
+        s_save.ui_info.name = "Opslaan".to_string();
+        s_save.tip.clear();
+
+        let mut s_dbl = Step::new_manual("Dubbelklik op 'Setup.exe'", "Dubbelklik op 'Setup.exe'.");
+        s_dbl.kind = StepKind::DoubleClick;
+        s_dbl.tip = "   ".to_string();
+
+        let mut s_pw = Step::new_manual("Typ je wachtwoord", "Typ je wachtwoord.");
+        s_pw.kind = StepKind::TypeText;
+        s_pw.mask_typed_text = true;
+        s_pw.ui_info.is_password = true;
+        s_pw.tip.clear();
+
+        let mut s_custom = Step::new_manual("Klik op 'Versturen'", "Klik op 'Versturen'.");
+        s_custom.kind = StepKind::LeftClick;
+        s_custom.tip = "Eigen tip van gebruiker.".to_string();
+
+        let s_type_id = s_type.id.clone();
+        proj.steps = vec![s_type, s_save, s_dbl, s_pw, s_custom];
+
+        let cfg = AiConfig::default();
+        let sys_nl = build_step_system_prompt(&proj, &cfg, "nl");
+        assert!(sys_nl.contains("exact twee regels"));
+        assert!(!sys_nl.contains("'Tip:'"));
+        let sys_en = build_step_system_prompt(&proj, &cfg, "en");
+        assert!(sys_en.contains("exactly two lines"));
+        assert!(!sys_en.contains("'Tip:'"));
+
+        assert!(has_complete_polish_step_lines(
+            "Titel: Zoek op GitHub\nUitleg: Typ 'github' in het zoekveld van Microsoft Edge.\n"
+        ));
+        assert!(!has_complete_polish_step_lines("Titel: Zoek op GitHub\n"));
+
+        let analyses = vec![ScreenshotAnalysis::default(); proj.steps.len()];
+        let res = build_offline_polish_from_analyses(&proj, &analyses);
+        assert_eq!(res.steps.len(), 5);
+        assert!(res.steps[0].tip.is_empty(), "AI must leave TypeText tip empty, got: {}", res.steps[0].tip);
+        assert!(res.steps[1].tip.is_empty(), "AI must leave Opslaan tip empty, got: {}", res.steps[1].tip);
+        assert!(res.steps[2].tip.is_empty(), "AI must trim whitespace-only tip to empty, got: {}", res.steps[2].tip);
+        assert!(res.steps[3].tip.is_empty(), "AI must leave password tip empty, got: {}", res.steps[3].tip);
+        assert_eq!(res.steps[4].tip, "Eigen tip van gebruiker.");
+
+        // Also ensure apply_ai_translation NEVER injects a tip onto an empty-tip step
+        let tr = AiTranslateResult {
+            project_id: proj.id.clone(),
+            target_lang: "en".to_string(),
+            create_copy: false,
+            title: None,
+            subtitle: None,
+            introduction: None,
+            steps: vec![AiTranslatedStep {
+                index: 0,
+                step_id: s_type_id,
+                title: "Search GitHub".to_string(),
+                description: "Type 'github' in 'Zoek' in Microsoft Edge.".to_string(),
+                tip: "Hallucinated tip that must be ignored.".to_string(),
+            }],
+            translated_steps: 1,
+            timed_out_steps: 0,
+        };
+        apply_ai_translation(&mut proj, &tr);
+        assert!(proj.steps[0].tip.is_empty(), "Translation must never populate an empty tip!");
     }
 
     #[test]

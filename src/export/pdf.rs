@@ -842,5 +842,108 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn empty_tips_emit_zero_tip_ui_across_pdf_docx_pptx_html() {
+        use crate::model::Step;
+
+        let tmp = std::env::temp_dir().join(format!("guideslide_notip_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("screenshots")).unwrap();
+        let shot = image::RgbaImage::from_pixel(640, 360, image::Rgba([30, 41, 59, 255]));
+        shot.save(tmp.join("screenshots/s1.png")).unwrap();
+
+        let mut proj = Project::new_localized(
+            "Geen lege tips test",
+            crate::model::BrandingConfig::default(),
+            "nl",
+        );
+        let mut s1 = Step::new_manual("Klik op 'Start'", "Klik op 'Start' om te beginnen.");
+        s1.screenshot_file = Some("screenshots/s1.png".to_string());
+        s1.image_width = 640;
+        s1.image_height = 360;
+        s1.tip = String::new();
+
+        let mut s2 = Step::new_manual("Typ je naam", "Typ 'Jan' in het naamveld.");
+        s2.screenshot_file = Some("screenshots/s1.png".to_string());
+        s2.image_width = 640;
+        s2.image_height = 360;
+        s2.tip = "   \t\n ".to_string(); // whitespace-only must ALSO be treated as empty!
+
+        proj.steps = vec![s1, s2];
+
+        // 1. PDF: zero "Tip:" text & zero amber tip fill color (0.996 0.953 0.78)
+        let pdf_path = tmp.join("no_tips.pdf");
+        export_pdf(&proj, &tmp, &pdf_path, 85).unwrap();
+        let pdf_bytes = std::fs::read(&pdf_path).unwrap();
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(!pdf_text.contains("Tip:"), "PDF must not render 'Tip:' when tips are empty!");
+        assert!(
+            !pdf_text.contains("0.996 0.953 0.78"),
+            "PDF must not draw amber tip banner when tips are empty!"
+        );
+
+        // 2. DOCX: zero amber tip callout table (FEF3C7) & zero "Tip:" run
+        let docx_path = tmp.join("no_tips.docx");
+        crate::export::docx::export_docx(&proj, &tmp, &docx_path, 85).unwrap();
+        let mut docx_zip = zip::ZipArchive::new(std::fs::File::open(&docx_path).unwrap()).unwrap();
+        let mut doc_xml = String::new();
+        std::io::Read::read_to_string(&mut docx_zip.by_name("word/document.xml").unwrap(), &mut doc_xml).unwrap();
+        assert!(!doc_xml.contains("Tip:"), "DOCX must not render 'Tip:' when tips are empty!");
+        assert!(!doc_xml.contains("FEF3C7"), "DOCX must not emit amber tip box when tips are empty!");
+
+        // 3. PPTX: zero TipBG / TipText shapes & zero amber tip fill (FEF3C7)
+        let pptx_path = tmp.join("no_tips.pptx");
+        crate::export::pptx::export_pptx(&proj, &tmp, &pptx_path).unwrap();
+        let mut pptx_zip = zip::ZipArchive::new(std::fs::File::open(&pptx_path).unwrap()).unwrap();
+        for slide_name in ["ppt/slides/slide2.xml", "ppt/slides/slide3.xml"] {
+            let mut xml = String::new();
+            std::io::Read::read_to_string(&mut pptx_zip.by_name(slide_name).unwrap(), &mut xml).unwrap();
+            assert!(!xml.contains("TipBG"), "PPTX {slide_name} must not emit TipBG when tip is empty!");
+            assert!(!xml.contains("TipText"), "PPTX {slide_name} must not emit TipText when tip is empty!");
+            assert!(!xml.contains("FEF3C7"), "PPTX {slide_name} must not emit amber tip fill when tip is empty!");
+            assert!(!xml.contains("Tip:"), "PPTX {slide_name} must not emit 'Tip:' when tip is empty!");
+        }
+
+        // 4. HTML: zero empty #tipBox DOM element when all tips are empty, and trimmed empty JSON tips
+        let html_path = tmp.join("no_tips.html");
+        crate::export::html::export_interactive_html(&proj, &tmp, &html_path, 85).unwrap();
+        let html_txt = std::fs::read_to_string(&html_path).unwrap();
+        assert!(
+            !html_txt.contains("id=\"tipBox\""),
+            "HTML must omit #tipBox DOM element completely when no step has a tip!"
+        );
+        assert!(
+            html_txt.contains("\"tip\":\"\""),
+            "HTML payload must trim whitespace-only tips to empty string!"
+        );
+
+        // 5. Sanity check: once the author DOES write a real tip on step 1, it renders ONLY on step 1!
+        proj.steps[0].tip = "Handmatige tip van auteur.".to_string();
+        let docx_path2 = tmp.join("one_tip.docx");
+        crate::export::docx::export_docx(&proj, &tmp, &docx_path2, 85).unwrap();
+        let mut docx_zip2 = zip::ZipArchive::new(std::fs::File::open(&docx_path2).unwrap()).unwrap();
+        let mut doc_xml2 = String::new();
+        std::io::Read::read_to_string(&mut docx_zip2.by_name("word/document.xml").unwrap(), &mut doc_xml2).unwrap();
+        assert_eq!(doc_xml2.matches("FEF3C7").count(), 1, "DOCX must render amber tip box ONLY for the step with a real tip!");
+        assert!(doc_xml2.contains("Handmatige tip van auteur."));
+
+        let pptx_path2 = tmp.join("one_tip.pptx");
+        crate::export::pptx::export_pptx(&proj, &tmp, &pptx_path2).unwrap();
+        let mut pptx_zip2 = zip::ZipArchive::new(std::fs::File::open(&pptx_path2).unwrap()).unwrap();
+        let mut s2_xml = String::new();
+        let mut s3_xml = String::new();
+        std::io::Read::read_to_string(&mut pptx_zip2.by_name("ppt/slides/slide2.xml").unwrap(), &mut s2_xml).unwrap();
+        std::io::Read::read_to_string(&mut pptx_zip2.by_name("ppt/slides/slide3.xml").unwrap(), &mut s3_xml).unwrap();
+        assert!(s2_xml.contains("TipBG") && s2_xml.contains("Handmatige tip van auteur."));
+        assert!(!s3_xml.contains("TipBG") && !s3_xml.contains("FEF3C7"));
+
+        let html_path2 = tmp.join("one_tip.html");
+        crate::export::html::export_interactive_html(&proj, &tmp, &html_path2, 85).unwrap();
+        let html_txt2 = std::fs::read_to_string(&html_path2).unwrap();
+        assert!(html_txt2.contains("id=\"tipBox\""));
+        assert!(html_txt2.contains("Handmatige tip van auteur."));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 

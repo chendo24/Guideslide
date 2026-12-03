@@ -77,7 +77,7 @@ fn prepare_html_step(
         num: idx + 1,
         title: step.title.clone(),
         description: step.description.clone(),
-        tip: step.tip.clone(),
+        tip: step.tip.trim().to_string(),
         action: step.kind.label_localized(lang).to_string(),
         app_name: step.ui_info.app_name.clone(),
         image_data_uri,
@@ -235,6 +235,11 @@ pub fn export_interactive_html(
     } else {
         format!(r#"<div class="intro-box">{intro_esc}</div>"#)
     };
+    let tip_box_html = if project.steps.iter().any(|s| !s.tip.trim().is_empty()) {
+        r#"<div class="tip-box" id="tipBox" hidden style="display:none"></div>"#
+    } else {
+        ""
+    };
     let favicon_b64 = B64.encode(include_bytes!("../../assets/favicon.svg"));
 
     let html = format!(
@@ -372,6 +377,7 @@ pub fn export_interactive_html(
     background: rgba(245,158,11,0.12); border-left: 3px solid #f59e0b; padding: 10px 13px;
     border-radius: 7px; color: #fbbf24; font-size: 0.87rem; line-height: 1.48; white-space: pre-line;
   }}
+  .tip-box:empty, .tip-box[hidden] {{ display: none !important; }}
   :root[data-theme="light"] .tip-box {{
     background: rgba(180,83,9,0.09); border-left-color: #b45309; color: #92400e;
   }}
@@ -449,7 +455,7 @@ pub fn export_interactive_html(
         </div>
         <h2 class="step-title" id="stepTitle"></h2>
         <p class="step-desc" id="stepDesc"></p>
-        <div class="tip-box" id="tipBox" style="display:none"></div>
+        {tip_box_html}
         <div class="nav-row">
           <button class="btn" id="prevBtn" onclick="prevStep()">{prev_btn}</button>
           <button class="btn primary" id="nextBtn" onclick="nextStep()">{next_btn}</button>
@@ -543,11 +549,16 @@ function renderSlide() {{
   document.getElementById('stepDesc').textContent = s.description;
 
   const tipBox = document.getElementById('tipBox');
-  if (s.tip && s.tip.trim()) {{
-    tipBox.style.display = 'block';
-    tipBox.textContent = 'Tip: ' + s.tip;
-  }} else {{
-    tipBox.style.display = 'none';
+  if (tipBox) {{
+    if (s.tip && s.tip.trim()) {{
+      tipBox.hidden = false;
+      tipBox.style.display = 'block';
+      tipBox.textContent = 'Tip: ' + s.tip.trim();
+    }} else {{
+      tipBox.textContent = '';
+      tipBox.hidden = true;
+      tipBox.style.display = 'none';
+    }}
   }}
 
   const img = document.getElementById('stepImg');

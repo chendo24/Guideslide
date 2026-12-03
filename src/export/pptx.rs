@@ -865,13 +865,15 @@ fn build_step_slide_xml(
     ));
     next_id += 1;
 
+    let has_tip = !step.tip.trim().is_empty();
+    let desc_h = if has_tip { 2_180_000 } else { 3_420_000 };
     shapes.push_str(&text_box(
         next_id,
         "DescBody",
         card_x + 220_000,
         card_y + 1_040_000,
         card_w - 440_000,
-        2_180_000,
+        desc_h,
         &step.description,
         1450,
         false,
@@ -880,7 +882,7 @@ fn build_step_slide_xml(
     ));
     next_id += 1;
 
-    if !step.tip.trim().is_empty() {
+    if has_tip {
         shapes.push_str(&round_rect_shape(
             next_id,
             "TipBG",
