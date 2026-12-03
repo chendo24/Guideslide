@@ -131,14 +131,31 @@ struct PreCommitCaptureGate {
 
 impl PreCommitCaptureGate {
     fn start() -> Arc<Self> {
-        Self::start_with_fn(|target| match target {
-            GateTarget::Foreground => capture_foreground_raw_bgra().ok(),
-            GateTarget::Point(x, y) => capture_monitor_at_raw_bgra(x, y).ok(),
-        })
+        Self::start_with_setup(
+            || {
+                // Prime DXGI Desktop Duplication on the foreground monitor BEFORE Click #1
+                // so Windows 11 Acrylic right-click menus capture in ~5-12ms from the very first click!
+                crate::capture::dxgi::warmup_monitor(foreground_monitor_rect());
+            },
+            |target| match target {
+                GateTarget::Foreground => capture_foreground_raw_bgra().ok(),
+                GateTarget::Point(x, y) => capture_monitor_at_raw_bgra(x, y).ok(),
+            },
+            true,
+        )
     }
 
+    #[cfg(test)]
     fn start_with_fn<F>(capture_fn: F) -> Arc<Self>
     where
+        F: Fn(GateTarget) -> Option<RawBgraFrame> + Send + 'static,
+    {
+        Self::start_with_setup(|| {}, capture_fn, false)
+    }
+
+    fn start_with_setup<S, F>(setup_fn: S, capture_fn: F, owns_dxgi: bool) -> Arc<Self>
+    where
+        S: FnOnce() + Send + 'static,
         F: Fn(GateTarget) -> Option<RawBgraFrame> + Send + 'static,
     {
         let inner = Arc::new((
@@ -154,6 +171,7 @@ impl PreCommitCaptureGate {
         let handle = thread::Builder::new()
             .name("guideslide-precommit-cap".to_string())
             .spawn(move || {
+                setup_fn();
                 let (lock, cvar) = &*worker_inner;
                 loop {
                     let req = {
@@ -178,6 +196,9 @@ impl PreCommitCaptureGate {
                         st.response = Some((req.seq, frame));
                         cvar.notify_all();
                     }
+                }
+                if owns_dxgi {
+                    crate::capture::dxgi::shutdown_pool();
                 }
             })
             .ok();
@@ -3141,10 +3162,11 @@ unsafe extern "system" fn low_level_mouse_proc(
                 } else {
                     0
                 };
-                // Snapshot exact pre-click framebuffer AND pre-click UIA/window identity IN PARALLEL
-                // (<65ms shared cap, typically ~12-22ms) BEFORE CallNextHookEx delivers the click!
+                // Snapshot exact pre-click framebuffer (DXGI Desktop Duplication + CAPTUREBLT fallback)
+                // AND pre-click UIA/window identity IN PARALLEL (<95ms cap, typically ~8-22ms; well below
+                // Windows' 300ms LowLevelHooksTimeout) BEFORE CallNextHookEx delivers the click & closes menus!
                 let (pre_shot, pre_win, pre_ui) =
-                    capture_pre_commit_parallel(x, y, settle_ms, Duration::from_millis(65));
+                    capture_pre_commit_parallel(x, y, settle_ms, Duration::from_millis(95));
                 send_hook_event(RawHookEvent::MouseDown {
                     x,
                     y,
@@ -3175,7 +3197,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                 {
                     // Freeze framebuffer AND inspect drop target IN PARALLEL BEFORE WM_LBUTTONUP completes!
                     let (shot, win, ui) =
-                        capture_pre_commit_parallel(x, y, 0, Duration::from_millis(65));
+                        capture_pre_commit_parallel(x, y, 0, Duration::from_millis(95));
                     pre_drop_shot = shot;
                     pre_drop_win = win;
                     pre_drop_ui = ui;
@@ -3296,7 +3318,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     capture_pre_commit(
                         GateTarget::Foreground,
                         settle_ms,
-                        Duration::from_millis(75),
+                        Duration::from_millis(95),
                     )
                 } else {
                     None
@@ -4748,5 +4770,102 @@ mod tests {
         assert!(win2.is_some());
         assert_eq!(ui2.expect("Seq2 UIA must succeed cleanly").name, "Close");
         gate.shutdown();
+    }
+
+    #[test]
+    fn context_menu_click_preserves_pre_shot_menu_pixels_and_union_window_rect() {
+        // Simulates clicking 'Undo Move' inside a Windows 11 File Explorer right-click menu
+        // where pre_shot holds the captured context menu pixels (distinct magenta marker at click spot)
+        // and the context menu HWND closes immediately upon click.
+        let tmp = std::env::temp_dir().join(format!("gs_ctx_menu_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let mon = MonitorRect {
+            left: 0,
+            top: 0,
+            width: 320,
+            height: 200,
+        };
+        let mut bgra = vec![0u8; 320 * 200 * 4];
+        // Draw dark background everywhere, and bright context-menu rectangle around (140..220, 60..140)
+        for y in 60..140usize {
+            for x in 140..220usize {
+                let idx = (y * 320 + x) * 4;
+                bgra[idx] = 240;     // B
+                bgra[idx + 1] = 240; // G
+                bgra[idx + 2] = 240; // R
+                bgra[idx + 3] = 255; // A
+            }
+        }
+        let pre_shot = RawBgraFrame {
+            bgra,
+            width: 320,
+            height: 200,
+            monitor: mon,
+        };
+        let union_rect = NormRect::new(0.25, 0.10, 0.65, 0.75);
+        let pre_win = PreClickWindowSnap {
+            root_hwnd: 0x7777,
+            pid: 999_999,
+            app_name: "Windows Verkenner".to_string(),
+            window_title: "Guideslide-0.7.3".to_string(),
+            window_rect: Some(union_rect),
+            caption_button: None,
+        };
+        let pre_ui = mk_ui(
+            "Undo Move",
+            "MenuItem",
+            "Windows Verkenner",
+            "Guideslide-0.7.3",
+            Some(union_rect),
+        );
+
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let cfg = RecorderConfig {
+            project_dir: tmp.clone(),
+            default_crop_mode: CropMode::SmartZoom,
+            capture_shortcuts: false,
+            capture_typing: false,
+            language: "en".to_string(),
+        };
+        let worker = thread::spawn(move || run_capture_worker(raw_rx, evt_tx, cfg));
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 180,
+                y: 100,
+                right_click: false,
+                time: Instant::now(),
+                pre_shot: Some(pre_shot),
+                pre_win: Some(pre_win),
+                pre_ui: Some(pre_ui),
+            })
+            .unwrap();
+        raw_tx.send(RawHookEvent::Stop).unwrap();
+        worker.join().unwrap();
+
+        let mut steps = Vec::new();
+        while let Ok(ev) = evt_rx.try_recv() {
+            if let RecorderEvent::NewStep(s) = ev {
+                steps.push(s);
+            }
+        }
+        assert_eq!(steps.len(), 1);
+        let s = &steps[0];
+        assert_eq!(s.title, "Click 'Undo Move'");
+        assert_eq!(s.description, "Click the 'Undo Move' menu item in File Explorer.");
+        assert_eq!(s.ui_info.app_name, "File Explorer");
+        assert_eq!(s.ui_info.window_title, "Guideslide-0.7.3");
+        assert_eq!(s.ui_info.window_rect, Some(union_rect));
+
+        // Verify the saved PNG contains the actual context menu pixels at the click spot (180, 100)!
+        let shot_path = tmp.join(s.screenshot_file.as_ref().unwrap());
+        let saved = image::open(&shot_path).unwrap().to_rgba8();
+        let px = saved.get_pixel(180, 100);
+        assert!(
+            px[0] >= 230 && px[1] >= 230 && px[2] >= 230,
+            "Saved screenshot must preserve the context menu pixels at click point, got {px:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

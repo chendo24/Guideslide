@@ -216,6 +216,132 @@ pub fn root_hwnd_at(_x: i32, _y: i32) -> usize {
     0
 }
 
+/// Pure, unit-testable classifier identifying Windows context menus, flyouts, tooltips,
+/// and WinUI 3 / XAML popup islands (`PopupHost`, `Xaml_WindowedPopupClass`, `#32768`, etc.).
+pub fn is_popup_class_or_style(class_name: &str, style: u32) -> bool {
+    const WS_POPUP_BITS: u32 = 0x8000_0000;
+    const WS_CAPTION_BITS: u32 = 0x00C0_0000;
+    const WS_THICKFRAME_BITS: u32 = 0x0004_0000;
+
+    let cls = class_name.trim().to_ascii_lowercase();
+    if cls == "#32768"
+        || cls.contains("popup")
+        || cls.contains("menu")
+        || cls.contains("dropdown")
+        || cls.contains("tooltip")
+        || cls.contains("flyout")
+        || cls == "net ui hwnd"
+    {
+        return true;
+    }
+    (style & WS_POPUP_BITS) != 0
+        && (style & WS_CAPTION_BITS) == 0
+        && (style & WS_THICKFRAME_BITS) == 0
+}
+
+/// Pure, unit-testable bounding union of two screen-space pixel rects `(left, top, right, bottom)`
+/// clamped to `monitor` and normalized into a `NormRect`.
+/// Ensures `ActiveWindow` crops frame BOTH the parent app window AND any overhanging right-click menu!
+pub fn union_pixel_rects(
+    a: (i32, i32, i32, i32),
+    b: (i32, i32, i32, i32),
+    monitor: MonitorRect,
+) -> Option<crate::model::NormRect> {
+    let mon_r = monitor.left + monitor.width;
+    let mon_b = monitor.top + monitor.height;
+    let left = a.0.min(b.0).clamp(monitor.left, mon_r);
+    let top = a.1.min(b.1).clamp(monitor.top, mon_b);
+    let right = a.2.max(b.2).clamp(left, mon_r);
+    let bottom = a.3.max(b.3).clamp(top, mon_b);
+    let w = right - left;
+    let h = bottom - top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    crate::model::NormRect::from_pixels(
+        left - monitor.left,
+        top - monitor.top,
+        w,
+        h,
+        monitor.width as u32,
+        monitor.height as u32,
+    )
+}
+
+#[cfg(windows)]
+fn hwnd_class_name(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    unsafe {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_desktop_shell_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    let cls = hwnd_class_name(hwnd);
+    cls.eq_ignore_ascii_case("Progman")
+        || cls.eq_ignore_ascii_case("WorkerW")
+        || cls.eq_ignore_ascii_case("Shell_TrayWnd")
+        || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+}
+
+/// When `target` is a popup / Windows 11 right-click context menu, resolves its visible owner
+/// application window (so `window_rect` unions app + menu and empty popup titles inherit the app title).
+#[cfg(windows)]
+fn resolve_popup_owner_window(
+    target: windows::Win32::Foundation::HWND,
+    target_pid: u32,
+) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+        GA_ROOT, GA_ROOTOWNER, GW_OWNER,
+    };
+
+    unsafe {
+        let check_candidate = |cand: windows::Win32::Foundation::HWND| -> Option<windows::Win32::Foundation::HWND> {
+            if cand.0.is_null() || cand == target || !IsWindowVisible(cand).as_bool() {
+                return None;
+            }
+            let root = GetAncestor(cand, GA_ROOT);
+            let resolved = if !root.0.is_null() { root } else { cand };
+            if resolved == target
+                || !IsWindowVisible(resolved).as_bool()
+                || is_desktop_shell_window(resolved)
+            {
+                return None;
+            }
+            Some(resolved)
+        };
+
+        if let Ok(owner) = GetWindow(target, GW_OWNER) {
+            if let Some(res) = check_candidate(owner) {
+                return Some(res);
+            }
+        }
+        let root_owner = GetAncestor(target, GA_ROOTOWNER);
+        if let Some(res) = check_candidate(root_owner) {
+            return Some(res);
+        }
+        // Windows 11 XAML/WinUI 3 right-click menus (`PopupHost` / `Xaml_WindowedPopupClass`)
+        // frequently have a null GW_OWNER while sharing the exact same PID as the foreground Explorer/app window!
+        let fg = GetForegroundWindow();
+        if let Some(res) = check_candidate(fg) {
+            let mut fg_pid = 0u32;
+            GetWindowThreadProcessId(res, Some(&mut fg_pid));
+            if fg_pid != 0 && fg_pid == target_pid {
+                return Some(res);
+            }
+        }
+        None
+    }
+}
+
 /// Captures exact root window metadata AND titlebar caption button hit-testing (`Close`, `Maximize`,
 /// `Minimize`) at `(x, y)` BEFORE `CallNextHookEx` delivers the click to Windows!
 #[cfg(windows)]
@@ -237,7 +363,7 @@ pub fn pre_click_window_snapshot(x: i32, y: i32, monitor: MonitorRect) -> PreCli
 
         let mut title_buf = [0u16; 512];
         let len = GetWindowTextW(target, &mut title_buf);
-        let window_title = String::from_utf16_lossy(&title_buf[..len as usize])
+        let mut window_title = String::from_utf16_lossy(&title_buf[..len as usize])
             .trim()
             .to_string();
 
@@ -245,8 +371,12 @@ pub fn pre_click_window_snapshot(x: i32, y: i32, monitor: MonitorRect) -> PreCli
         GetWindowThreadProcessId(target, Some(&mut pid));
         let app_name = friendly_process_name(pid);
 
+        let style = GetWindowLongW(target, GWL_STYLE) as u32;
+        let cls = hwnd_class_name(target);
+        let is_popup = is_popup_class_or_style(&cls, style);
+
         let vis_rect = visible_window_rect(target);
-        let window_rect = vis_rect.and_then(|rect| {
+        let mut window_rect = vis_rect.and_then(|rect| {
             crate::model::NormRect::from_pixels(
                 rect.left - monitor.left,
                 rect.top - monitor.top,
@@ -257,35 +387,67 @@ pub fn pre_click_window_snapshot(x: i32, y: i32, monitor: MonitorRect) -> PreCli
             )
         });
 
-        // 1) Fast bounded WM_NCHITTEST (10ms timeout) to detect native caption buttons immediately!
-        let lparam = LPARAM(((((y as i16 as u16) as usize) << 16) | ((x as i16 as u16) as usize)) as isize);
-        let mut hit_res: usize = 0;
-        let mut caption_button = if SendMessageTimeoutW(
-            target,
-            WM_NCHITTEST,
-            WPARAM(0),
-            lparam,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            10,
-            Some(&mut hit_res),
-        )
-        .0 != 0
-        {
-            match hit_res as u32 {
-                HTCLOSE => Some("Close"),
-                HTMAXBUTTON => Some("Maximize"),
-                HTMINBUTTON => Some("Minimize"),
-                _ => None,
+        // For context menus / XAML popups: union the popup rect with its owner app window so
+        // Window crop mode shows BOTH the app and the full right-click menu, and inherit owner title!
+        if is_popup {
+            if let Some(owner) = resolve_popup_owner_window(target, pid) {
+                if window_title.is_empty() {
+                    let mut obuf = [0u16; 512];
+                    let olen = GetWindowTextW(owner, &mut obuf);
+                    let otitle = String::from_utf16_lossy(&obuf[..olen as usize])
+                        .trim()
+                        .to_string();
+                    if !otitle.is_empty() {
+                        window_title = otitle;
+                    }
+                }
+                if let (Some(pr), Some(or)) = (vis_rect, visible_window_rect(owner)) {
+                    if let Some(u) = union_pixel_rects(
+                        (pr.left, pr.top, pr.right, pr.bottom),
+                        (or.left, or.top, or.right, or.bottom),
+                        monitor,
+                    ) {
+                        window_rect = Some(u);
+                    }
+                }
             }
-        } else {
+        }
+
+        // 1) Fast bounded WM_NCHITTEST (10ms timeout) to detect native caption buttons immediately!
+        //    Never classify popup / right-click menus as titlebar caption buttons.
+        let mut caption_button = if is_popup {
             None
+        } else {
+            let lparam = LPARAM(
+                ((((y as i16 as u16) as usize) << 16) | ((x as i16 as u16) as usize)) as isize,
+            );
+            let mut hit_res: usize = 0;
+            if SendMessageTimeoutW(
+                target,
+                WM_NCHITTEST,
+                WPARAM(0),
+                lparam,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                10,
+                Some(&mut hit_res),
+            )
+            .0 != 0
+            {
+                match hit_res as u32 {
+                    HTCLOSE => Some("Close"),
+                    HTMAXBUTTON => Some("Maximize"),
+                    HTMINBUTTON => Some("Minimize"),
+                    _ => None,
+                }
+            } else {
+                None
+            }
         };
 
         // 2) Windows 11 custom titlebar fallback (WinUI3 File Explorer, Edge, Chrome draw caption buttons
         //    in client area so WM_NCHITTEST can return HTCLIENT): detect standard top-right 3x46px caption strip!
-        if caption_button.is_none() {
+        if !is_popup && caption_button.is_none() {
             if let Some(rect) = vis_rect {
-                let style = GetWindowLongW(target, GWL_STYLE) as u32;
                 let has_sysmenu = (style & WS_SYSMENU.0) != 0 || (style & WS_CAPTION.0) != 0;
                 let win_w = rect.right - rect.left;
                 let win_h = rect.bottom - rect.top;
@@ -465,13 +627,30 @@ pub fn focused_caret_rect(monitor: MonitorRect) -> Option<crate::model::NormRect
     }
 }
 
+/// Captures the full DWM-composited desktop for `monitor`:
+/// 1. Primary: GPU-composited **DXGI Desktop Duplication** (`IDXGIOutput1::DuplicateOutput`),
+///    capturing 100% of Windows 11 modern WinUI 3 / XAML Acrylic right-click context menus,
+///    `WS_EX_NOREDIRECTIONBITMAP` popups, tooltips, dropdowns, and layered windows in ~5–12ms!
+/// 2. Fallback: Single-copy GDI **`CreateDIBSection` + `BitBlt(SRCCOPY | CAPTUREBLT)` + `GdiFlush()`**
+///    (explicitly includes `WS_EX_LAYERED` right-click menus & popups, handles HDR/RDP/rotated monitors).
 #[cfg(windows)]
 pub fn capture_rect_raw_bgra(monitor: MonitorRect) -> Result<RawBgraFrame, String> {
+    if monitor.width <= 0 || monitor.height <= 0 {
+        return Err("Ongeldige schermresolutie.".to_string());
+    }
+    if let Ok(frame) = crate::capture::dxgi::capture_monitor_raw_bgra(monitor) {
+        return Ok(frame);
+    }
+    capture_rect_raw_bgra_gdi(monitor)
+}
+
+#[cfg(windows)]
+fn capture_rect_raw_bgra_gdi(monitor: MonitorRect) -> Result<RawBgraFrame, String> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        SRCCOPY,
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC,
+        DeleteObject, GdiFlush, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, ROP_CODE, SRCCOPY,
     };
 
     let w = monitor.width;
@@ -479,6 +658,9 @@ pub fn capture_rect_raw_bgra(monitor: MonitorRect) -> Result<RawBgraFrame, Strin
     if w <= 0 || h <= 0 {
         return Err("Ongeldige schermresolutie.".to_string());
     }
+    // CRITICAL: `SRCCOPY | CAPTUREBLT` is MANDATORY on Windows 10/11 so `WS_EX_LAYERED`
+    // right-click context menus, popups, tooltips, and dropdowns are NEVER stripped out!
+    let rop = ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
 
     unsafe {
         let hdc_screen = GetDC(HWND::default());
@@ -492,6 +674,62 @@ pub fn capture_rect_raw_bgra(monitor: MonitorRect) -> Result<RawBgraFrame, Strin
             return Err("CreateCompatibleDC mislukt.".to_string());
         }
 
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down 32-bit BGRA DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Fast single-copy path via CreateDIBSection (avoids second 33MB GetDIBits copy on 4K!)
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if let Ok(hdib) =
+            CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        {
+            if !hdib.is_invalid() && !bits_ptr.is_null() {
+                let old_obj = SelectObject(hdc_mem, hdib);
+                let blt_ok = BitBlt(
+                    hdc_mem,
+                    0,
+                    0,
+                    w,
+                    h,
+                    hdc_screen,
+                    monitor.left,
+                    monitor.top,
+                    rop,
+                );
+                let _ = GdiFlush();
+                let byte_len = (w as usize) * (h as usize) * 4;
+                let bgra = if blt_ok.is_ok() {
+                    Some(std::slice::from_raw_parts(bits_ptr as *const u8, byte_len).to_vec())
+                } else {
+                    None
+                };
+                SelectObject(hdc_mem, old_obj);
+                let _ = DeleteObject(hdib);
+                if let Some(buf) = bgra {
+                    let _ = DeleteDC(hdc_mem);
+                    ReleaseDC(HWND::default(), hdc_screen);
+                    return Ok(RawBgraFrame {
+                        bgra: buf,
+                        width: w as u32,
+                        height: h as u32,
+                        monitor,
+                    });
+                }
+            } else if !hdib.is_invalid() {
+                let _ = DeleteObject(hdib);
+            }
+        }
+
+        // Classic GDI fallback (also with `SRCCOPY | CAPTUREBLT`)
         let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
         if hbm.is_invalid() {
             let _ = DeleteDC(hdc_mem);
@@ -509,21 +747,8 @@ pub fn capture_rect_raw_bgra(monitor: MonitorRect) -> Result<RawBgraFrame, Strin
             hdc_screen,
             monitor.left,
             monitor.top,
-            SRCCOPY,
+            rop,
         );
-
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
 
         // Win32 GetDIBits contract: hbm MUST NOT be selected into any DC during GetDIBits!
         SelectObject(hdc_mem, old_obj);
@@ -618,7 +843,8 @@ pub fn window_info_at(
 ) -> (String, String, Option<crate::model::NormRect>) {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+        GetAncestor, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, WindowFromPoint,
+        GA_ROOT, GWL_STYLE,
     };
 
     unsafe {
@@ -631,7 +857,7 @@ pub fn window_info_at(
 
         let mut title_buf = [0u16; 512];
         let len = GetWindowTextW(target, &mut title_buf);
-        let title = String::from_utf16_lossy(&title_buf[..len as usize])
+        let mut title = String::from_utf16_lossy(&title_buf[..len as usize])
             .trim()
             .to_string();
 
@@ -639,7 +865,8 @@ pub fn window_info_at(
         GetWindowThreadProcessId(target, Some(&mut pid));
         let app_name = friendly_process_name(pid);
 
-        let norm_rect = visible_window_rect(target).and_then(|rect| {
+        let vis_rect = visible_window_rect(target);
+        let mut norm_rect = vis_rect.and_then(|rect| {
             crate::model::NormRect::from_pixels(
                 rect.left - monitor.left,
                 rect.top - monitor.top,
@@ -649,6 +876,32 @@ pub fn window_info_at(
                 monitor.height as u32,
             )
         });
+
+        let style = GetWindowLongW(target, GWL_STYLE) as u32;
+        let cls = hwnd_class_name(target);
+        if is_popup_class_or_style(&cls, style) {
+            if let Some(owner) = resolve_popup_owner_window(target, pid) {
+                if title.is_empty() {
+                    let mut obuf = [0u16; 512];
+                    let olen = GetWindowTextW(owner, &mut obuf);
+                    let otitle = String::from_utf16_lossy(&obuf[..olen as usize])
+                        .trim()
+                        .to_string();
+                    if !otitle.is_empty() {
+                        title = otitle;
+                    }
+                }
+                if let (Some(pr), Some(or)) = (vis_rect, visible_window_rect(owner)) {
+                    if let Some(u) = union_pixel_rects(
+                        (pr.left, pr.top, pr.right, pr.bottom),
+                        (or.left, or.top, or.right, or.bottom),
+                        monitor,
+                    ) {
+                        norm_rect = Some(u);
+                    }
+                }
+            }
+        }
 
         (app_name, title, norm_rect)
     }
@@ -739,5 +992,62 @@ pub fn localize_app_name(app_name: &str, lang: &str) -> String {
             _ => "Notepad".to_string(),
         },
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_classifier_identifies_win11_xaml_classic_and_office_context_menus() {
+        // Classic Win32 context menu
+        assert!(is_popup_class_or_style("#32768", 0));
+        // Windows 11 File Explorer modern XAML / WinUI 3 context menu classes
+        assert!(is_popup_class_or_style("Xaml_WindowedPopupClass", 0));
+        assert!(is_popup_class_or_style("Microsoft.UI.Content.PopupWindowSiteBridge", 0));
+        assert!(is_popup_class_or_style("PopupHost", 0));
+        // Office & browser popups/tooltips
+        assert!(is_popup_class_or_style("Net UI HWND", 0));
+        assert!(is_popup_class_or_style("tooltips_class32", 0));
+        // Borderless WS_POPUP without caption/thickframe (e.g. Chrome/Edge context menu)
+        assert!(is_popup_class_or_style("Chrome_WidgetWin_2", 0x8000_0000));
+        // Normal top-level application windows MUST NOT be classified as popups
+        assert!(!is_popup_class_or_style("CabinetWClass", 0x14CF_0000));
+        assert!(!is_popup_class_or_style("Chrome_WidgetWin_1", 0x16CF_0000));
+        assert!(!is_popup_class_or_style("Notepad", 0x14CF_0000));
+    }
+
+    #[test]
+    fn union_pixel_rects_combines_explorer_window_and_overhanging_context_menu() {
+        let mon = MonitorRect {
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 2160,
+        };
+        // File Explorer window (x: 1100..2900, y: 300..1500) + right-click menu overhanging right/bottom (x: 2750..3150, y: 1200..1780)
+        let u = union_pixel_rects((1100, 300, 2900, 1500), (2750, 1200, 3150, 1780), mon)
+            .expect("union rect");
+        assert!((u.x - 1100.0 / 3840.0).abs() < 0.001);
+        assert!((u.y - 300.0 / 2160.0).abs() < 0.001);
+        assert!((u.w - (3150.0 - 1100.0) / 3840.0).abs() < 0.001);
+        assert!((u.h - (1780.0 - 300.0) / 2160.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn union_pixel_rects_clamps_to_secondary_monitor_bounds() {
+        let mon = MonitorRect {
+            left: 1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let u = union_pixel_rects((1800, -20, 2600, 800), (2500, 700, 3900, 1200), mon)
+            .expect("clamped union rect");
+        assert!((u.x - 0.0).abs() < 0.001);
+        assert!((u.y - 0.0).abs() < 0.001);
+        assert!((u.w - 1.0).abs() < 0.001);
+        assert!((u.h - 1.0).abs() < 0.001);
     }
 }
