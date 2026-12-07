@@ -393,10 +393,46 @@ fn resolve_popup_owner_window(
     }
 }
 
+/// Returns the current title text of a top-level HWND via read-only kernel atom lookup
+/// (zero cross-process `WM_GETTEXT` message send; safe even if the window is busy).
+#[cfg(windows)]
+pub fn window_title_of_hwnd(hwnd_usize: usize) -> String {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    if hwnd_usize == 0 {
+        return String::new();
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_usize as *mut core::ffi::c_void);
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn window_title_of_hwnd(_hwnd_usize: usize) -> String {
+    String::new()
+}
+
 /// Captures exact root window metadata AND titlebar caption button hit-testing (`Close`, `Maximize`,
 /// `Minimize`) at `(x, y)` BEFORE `CallNextHookEx` delivers the click to Windows!
+///
+/// When `allow_nchittest` is `false`, performs ONLY read-only kernel/DWM queries (~0.15ms, ZERO
+/// `SendMessage` calls!) so it is 100% deadlock-free even directly inside `WH_MOUSE_LL`!
 #[cfg(windows)]
-pub fn pre_click_window_snapshot(x: i32, y: i32, monitor: MonitorRect) -> PreClickWindowSnap {
+fn pre_click_window_snapshot_inner(
+    x: i32,
+    y: i32,
+    monitor: MonitorRect,
+    allow_nchittest: bool,
+) -> PreClickWindowSnap {
     use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, SendMessageTimeoutW,
@@ -463,9 +499,14 @@ pub fn pre_click_window_snapshot(x: i32, y: i32, monitor: MonitorRect) -> PreCli
             }
         }
 
-        // 1) Fast bounded WM_NCHITTEST (10ms timeout) to detect native caption buttons immediately!
-        //    Never classify popup / right-click menus as titlebar caption buttons.
-        let mut caption_button = if is_popup {
+        // 1) Fast bounded WM_NCHITTEST (6ms timeout, ONLY when pointer is in top 64px titlebar strip!)
+        //    Never send WM_NCHITTEST on normal client-area clicks or from inside WH_MOUSE_LL!
+        let near_titlebar = vis_rect.is_some_and(|r| {
+            let dpi_scale = (monitor.width as f32 / 1920.0).clamp(1.0, 2.5);
+            let strip = (64.0 * dpi_scale).round() as i32;
+            y >= r.top && y <= r.top + strip
+        });
+        let mut caption_button = if is_popup || !allow_nchittest || !near_titlebar {
             None
         } else {
             let lparam = LPARAM(
@@ -478,7 +519,7 @@ pub fn pre_click_window_snapshot(x: i32, y: i32, monitor: MonitorRect) -> PreCli
                 WPARAM(0),
                 lparam,
                 SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                10,
+                6,
                 Some(&mut hit_res),
             )
             .0 != 0
@@ -531,8 +572,27 @@ pub fn pre_click_window_snapshot(x: i32, y: i32, monitor: MonitorRect) -> PreCli
     }
 }
 
+#[cfg(windows)]
+pub fn pre_click_window_snapshot(x: i32, y: i32, monitor: MonitorRect) -> PreClickWindowSnap {
+    pre_click_window_snapshot_inner(x, y, monitor, true)
+}
+
+#[cfg(windows)]
+pub fn pre_click_window_snapshot_readonly(x: i32, y: i32, monitor: MonitorRect) -> PreClickWindowSnap {
+    pre_click_window_snapshot_inner(x, y, monitor, false)
+}
+
 #[cfg(not(windows))]
 pub fn pre_click_window_snapshot(_x: i32, _y: i32, _monitor: MonitorRect) -> PreClickWindowSnap {
+    PreClickWindowSnap::default()
+}
+
+#[cfg(not(windows))]
+pub fn pre_click_window_snapshot_readonly(
+    _x: i32,
+    _y: i32,
+    _monitor: MonitorRect,
+) -> PreClickWindowSnap {
     PreClickWindowSnap::default()
 }
 
@@ -714,8 +774,17 @@ impl Drop for CachedGdiDib {
 static GDI_DIB_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedGdiDib>>> =
     std::sync::OnceLock::new();
 
+static LAST_GDI_BLT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns the most recent GDI `BitBlt(CAPTUREBLT)` freeze duration in milliseconds (0 if unused).
+/// Used by `PreCommitCaptureGate` to adaptively detect slow VM virtual display drivers (`>50ms`).
+pub fn last_gdi_blt_ms() -> u64 {
+    LAST_GDI_BLT_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(windows)]
 pub fn shutdown_gdi_cache() {
+    LAST_GDI_BLT_MS.store(0, std::sync::atomic::Ordering::Relaxed);
     if let Some(m) = GDI_DIB_CACHE.get() {
         if let Ok(mut g) = m.lock() {
             *g = None;
@@ -724,7 +793,22 @@ pub fn shutdown_gdi_cache() {
 }
 
 #[cfg(not(windows))]
-pub fn shutdown_gdi_cache() {}
+pub fn shutdown_gdi_cache() {
+    LAST_GDI_BLT_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Captures `monitor` directly via the cached reusable GDI `CreateDIBSection` (skipping DXGI),
+/// used by `PreCommitCaptureGate`'s continuous background rolling `FrameRing` on VMs/RDP where DXGI is unavailable!
+#[cfg(windows)]
+pub fn capture_rect_raw_bgra_gdi_only(monitor: MonitorRect) -> Result<RawBgraFrame, String> {
+    let mut noop = || {};
+    capture_rect_raw_bgra_gdi_two_stage(monitor, &mut noop)
+}
+
+#[cfg(not(windows))]
+pub fn capture_rect_raw_bgra_gdi_only(_monitor: MonitorRect) -> Result<RawBgraFrame, String> {
+    Err("Alleen beschikbaar op Windows.".to_string())
+}
 
 /// 2-stage DWM-composited desktop capture for `monitor`:
 /// 1. Primary: Live **DXGI Desktop Duplication** (`CopyResource` GPU freeze in ~1-4ms -> `on_frozen()`,
@@ -836,6 +920,7 @@ where
                 }
             }
             if let Some(ref dib) = *guard {
+                let blt_t0 = std::time::Instant::now();
                 let blt_ok = BitBlt(
                     dib.hdc_mem,
                     0,
@@ -848,6 +933,8 @@ where
                     rop,
                 );
                 let _ = GdiFlush();
+                let blt_ms = blt_t0.elapsed().as_millis() as u64;
+                LAST_GDI_BLT_MS.store(blt_ms, std::sync::atomic::Ordering::Relaxed);
                 ReleaseDC(HWND::default(), hdc_screen);
                 if blt_ok.is_ok() {
                     // Pixels are NOW frozen in our private DIB memory! Unblock hook BEFORE 33MB memcpy!

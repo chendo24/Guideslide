@@ -4141,6 +4141,35 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
             let dir = st.project_dir.clone();
             let _ = st.project.save_to_dir(&dir);
         }
+        RecorderEvent::EnrichStepLabel {
+            step_id,
+            name,
+            control_type,
+            element_rect,
+            title,
+            description,
+        } => {
+            if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
+                // Only enrich unmodified click steps whose UIA name was empty (never overwrite
+                // a step upgraded to TypeText/DragDrop or edited by the user!)
+                let is_click = matches!(
+                    s.kind,
+                    StepKind::LeftClick | StepKind::RightClick | StepKind::DoubleClick
+                );
+                if is_click && s.ui_info.name.is_empty() && !name.is_empty() {
+                    s.ui_info.name = name;
+                    s.ui_info.control_type = control_type;
+                    if s.ui_info.element_rect.is_none() {
+                        s.ui_info.element_rect = element_rect;
+                    }
+                    s.title = title.clone();
+                    s.description = description;
+                    last_label = Some(title);
+                    let dir = st.project_dir.clone();
+                    let _ = st.project.save_to_dir(&dir);
+                }
+            }
+        }
         RecorderEvent::StatusMessage(m) => {
             return Err(m);
         }

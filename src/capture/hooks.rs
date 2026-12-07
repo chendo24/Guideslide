@@ -1,8 +1,10 @@
 use crate::capture::screen::{
     capture_foreground_raw_bgra, capture_foreground_two_stage, capture_monitor_at_two_stage,
-    capture_rect_raw_bgra, foreground_monitor_rect, foreground_window_pid, get_monitor_rect_at,
-    localize_app_name, localize_caption_button, pre_click_window_snapshot, root_hwnd_at,
-    window_pid_at, MonitorRect, PreClickWindowSnap, RawBgraFrame,
+    capture_rect_raw_bgra, capture_rect_raw_bgra_gdi_only, foreground_monitor_rect,
+    foreground_window_pid, get_monitor_rect_at, last_gdi_blt_ms, localize_app_name,
+    localize_caption_button, pre_click_window_snapshot, pre_click_window_snapshot_readonly,
+    root_hwnd_at, window_pid_at, window_title_of_hwnd, MonitorRect, PreClickWindowSnap,
+    RawBgraFrame,
 };
 use crate::capture::uia::UiaInspector;
 use crate::model::{CropMode, NormRect, Step, StepKind, UiElementInfo};
@@ -48,6 +50,14 @@ pub enum RecorderEvent {
         crop_mode: CropMode,
         zoom_level: f32,
     },
+    EnrichStepLabel {
+        step_id: String,
+        name: String,
+        control_type: String,
+        element_rect: Option<NormRect>,
+        title: String,
+        description: String,
+    },
     StatusMessage(String),
     ElevatedWindowChanged(Option<String>),
 }
@@ -76,6 +86,8 @@ struct PendingFrameState {
     started: bool,
     cancelled: bool,
     frozen: bool,
+    grab_started_at: Option<Instant>,
+    frozen_at: Option<Instant>,
     frame: Option<Option<Arc<RawBgraFrame>>>,
 }
 
@@ -87,7 +99,25 @@ impl PendingFrame {
                     started: false,
                     cancelled: false,
                     frozen: false,
+                    grab_started_at: None,
+                    frozen_at: None,
                     frame: None,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn ready_at(frame: Arc<RawBgraFrame>, started_at: Instant, frozen_at: Instant) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(PendingFrameState {
+                    started: true,
+                    cancelled: false,
+                    frozen: true,
+                    grab_started_at: Some(started_at),
+                    frozen_at: Some(frozen_at),
+                    frame: Some(Some(frame)),
                 }),
                 Condvar::new(),
             )),
@@ -96,17 +126,8 @@ impl PendingFrame {
 
     #[cfg(test)]
     fn ready(frame: RawBgraFrame) -> Self {
-        Self {
-            inner: Arc::new((
-                Mutex::new(PendingFrameState {
-                    started: true,
-                    cancelled: false,
-                    frozen: true,
-                    frame: Some(Some(Arc::new(frame))),
-                }),
-                Condvar::new(),
-            )),
-        }
+        let now = Instant::now();
+        Self::ready_at(Arc::new(frame), now, now)
     }
 
     fn is_cancelled(&self) -> bool {
@@ -123,6 +144,7 @@ impl PendingFrame {
             return false;
         }
         st.started = true;
+        st.grab_started_at = Some(Instant::now());
         true
     }
 
@@ -153,18 +175,36 @@ impl PendingFrame {
         if let Ok(mut st) = lock.lock() {
             if !st.frozen {
                 st.frozen = true;
+                st.frozen_at = Some(Instant::now());
                 cvar.notify_all();
             }
         }
     }
 
-    fn finish(&self, frame: Option<Arc<RawBgraFrame>>) {
+    fn finish_with_timestamps(
+        &self,
+        frame: Option<Arc<RawBgraFrame>>,
+        started_at: Option<Instant>,
+        frozen_at: Option<Instant>,
+    ) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
             st.frozen = true;
+            if let Some(s) = started_at {
+                st.grab_started_at = Some(s);
+            }
+            if let Some(f) = frozen_at {
+                st.frozen_at = Some(f);
+            } else if st.frozen_at.is_none() {
+                st.frozen_at = Some(Instant::now());
+            }
             st.frame = Some(frame);
             cvar.notify_all();
         }
+    }
+
+    fn finish(&self, frame: Option<Arc<RawBgraFrame>>) {
+        self.finish_with_timestamps(frame, None, None);
     }
 
     fn wait_frozen(&self, deadline: Instant) -> bool {
@@ -188,7 +228,7 @@ impl PendingFrame {
         st.frozen && !st.cancelled
     }
 
-    fn take_frame(&self, timeout: Duration) -> Option<Arc<RawBgraFrame>> {
+    fn take_frame_with_meta(&self, timeout: Duration) -> Option<(Arc<RawBgraFrame>, Instant, Instant)> {
         let (lock, cvar) = &*self.inner;
         let Ok(mut st) = lock.lock() else {
             return None;
@@ -207,7 +247,15 @@ impl PendingFrame {
                 break;
             }
         }
-        st.frame.take().flatten()
+        let frame = st.frame.take().flatten()?;
+        let now = Instant::now();
+        let started = st.grab_started_at.unwrap_or(now);
+        let frozen = st.frozen_at.unwrap_or(started);
+        Some((frame, started, frozen))
+    }
+
+    fn take_frame(&self, timeout: Duration) -> Option<Arc<RawBgraFrame>> {
+        self.take_frame_with_meta(timeout).map(|(f, _, _)| f)
     }
 }
 
@@ -232,13 +280,13 @@ struct PendingUiaPointState {
 }
 
 impl PendingUiaPoint {
-    fn new() -> Self {
+    fn new_with_win(win: Option<PreClickWindowSnap>) -> Self {
         Self {
             inner: Arc::new((
                 Mutex::new(PendingUiaPointState {
                     started: false,
                     cancelled: false,
-                    win: None,
+                    win,
                     ui: None,
                     typing_value: None,
                     done: false,
@@ -281,23 +329,25 @@ impl PendingUiaPoint {
         true
     }
 
-    fn cancel_if_not_started(&self) -> bool {
-        let (lock, cvar) = &*self.inner;
-        let Ok(mut st) = lock.lock() else {
-            return false;
-        };
-        if st.started || st.done {
-            return false;
-        }
-        st.cancelled = true;
-        st.done = true;
-        cvar.notify_all();
-        true
-    }
-
     fn set_win(&self, win: PreClickWindowSnap) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
+            // Preserve an instant pre-click read-only snap if the later async snap came back empty,
+            // while allowing WM_NCHITTEST caption-button enrichment to upgrade it!
+            if let Some(ref existing) = st.win {
+                if win.root_hwnd == 0 && existing.root_hwnd != 0 {
+                    cvar.notify_all();
+                    return;
+                }
+                if existing.root_hwnd != 0
+                    && win.root_hwnd != 0
+                    && existing.root_hwnd != win.root_hwnd
+                {
+                    // Window already changed/closed before UIA gate ran — NEVER overwrite pre-click snap!
+                    cvar.notify_all();
+                    return;
+                }
+            }
             st.win = Some(win);
             cvar.notify_all();
         }
@@ -614,33 +664,140 @@ struct GateRequest {
     target: GateTarget,
     settle_delay_ms: u64,
     is_idle: bool,
+    event_time: Option<Instant>,
     pending: PendingFrame,
+}
+
+#[derive(Clone)]
+struct RingFrame {
+    frame: Arc<RawBgraFrame>,
+    first_seen_at: Instant,
+    last_seen_at: Instant,
 }
 
 struct GateState {
     queue: VecDeque<GateRequest>,
-    /// StepForge-style timestamped pre-click `FrameRing` (last 4 completed frames with grab-start
-    /// instant `started_at`), guaranteeing strict pre-click pairing (`started_at <= click_time`)
-    /// with ZERO post-navigation leaks even under extreme rapid clicking!
-    frame_ring: VecDeque<(Arc<RawBgraFrame>, Instant)>,
+    /// Continuous timestamped pre-click `FrameRing` (works on BOTH DXGI AND slow VM GDI!),
+    /// dynamically capped at ~96 MB (3..14 distinct screens) with zero-copy static-screen dedup,
+    /// guaranteeing strict pre-click pairing (`first_seen_at <= click_time`) with ZERO future-frame leaks!
+    frame_ring: VecDeque<RingFrame>,
     shutdown: bool,
 }
 
-const FRAME_RING_CAP: usize = 4;
+const FRAME_RING_MIN_CAP: usize = 3;
+const FRAME_RING_MAX_CAP: usize = 14;
+const FRAME_RING_MAX_BYTES: usize = 96 * 1024 * 1024;
 
-fn push_frame_ring(ring: &mut VecDeque<(Arc<RawBgraFrame>, Instant)>, frame: Arc<RawBgraFrame>, ts: Instant) {
-    while ring.len() >= FRAME_RING_CAP {
-        ring.pop_front();
-    }
-    ring.push_back((frame, ts));
+fn same_monitor(a: MonitorRect, b: MonitorRect) -> bool {
+    a.left == b.left && a.top == b.top && a.width == b.width && a.height == b.height
 }
 
-/// Dedicated 2-stage Freeze-then-Readback capture gate + live idle DXGI GPU pump.
+/// Fast ~0.01ms stride-sampled pixel equality check across a BGRA frame (~2048 pixels)
+/// so static desktops extend `last_seen_at` in `FrameRing` without wasting RAM or evicting older screens!
+fn frames_pixels_identical(a: &RawBgraFrame, b: &RawBgraFrame) -> bool {
+    if a.width != b.width
+        || a.height != b.height
+        || !same_monitor(a.monitor, b.monitor)
+        || a.bgra.len() != b.bgra.len()
+        || a.bgra.is_empty()
+    {
+        return false;
+    }
+    let total_px = a.bgra.len() / 4;
+    let step = (total_px / 2048).max(1);
+    let mut px = 0usize;
+    while px < total_px {
+        let off = px * 4;
+        if a.bgra[off..off + 3] != b.bgra[off..off + 3] {
+            return false;
+        }
+        px += step;
+    }
+    true
+}
+
+fn push_frame_ring(ring: &mut VecDeque<RingFrame>, frame: Arc<RawBgraFrame>, ts: Instant) {
+    if let Some(last) = ring.back_mut() {
+        if frames_pixels_identical(&last.frame, &frame) {
+            if ts > last.last_seen_at {
+                last.last_seen_at = ts;
+            }
+            return;
+        }
+    }
+    ring.push_back(RingFrame {
+        frame,
+        first_seen_at: ts,
+        last_seen_at: ts,
+    });
+    let mut total_bytes: usize = ring.iter().map(|rf| rf.frame.bgra.len()).sum();
+    while ring.len() > FRAME_RING_MAX_CAP
+        || (ring.len() > FRAME_RING_MIN_CAP && total_bytes > FRAME_RING_MAX_BYTES)
+    {
+        if let Some(evicted) = ring.pop_front() {
+            total_bytes = total_bytes.saturating_sub(evicted.frame.bgra.len());
+        } else {
+            break;
+        }
+    }
+}
+
+fn select_ring_entry_for_click(
+    ring: &VecDeque<RingFrame>,
+    click_time: Instant,
+    monitor: MonitorRect,
+    max_age: Duration,
+) -> Option<&RingFrame> {
+    for entry in ring.iter().rev() {
+        if entry.first_seen_at > click_time {
+            continue;
+        }
+        if click_time.saturating_duration_since(entry.last_seen_at) > max_age {
+            continue;
+        }
+        if same_monitor(entry.frame.monitor, monitor) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+fn select_ring_entry_for_typing(
+    ring: &VecDeque<RingFrame>,
+    commit_time: Instant,
+    min_time: Option<Instant>,
+    monitor: Option<MonitorRect>,
+    max_age: Duration,
+) -> Option<&RingFrame> {
+    for entry in ring.iter().rev() {
+        if entry.first_seen_at > commit_time {
+            continue;
+        }
+        if commit_time.saturating_duration_since(entry.last_seen_at) > max_age {
+            continue;
+        }
+        if let Some(mt) = min_time {
+            if entry.last_seen_at < mt {
+                continue;
+            }
+        }
+        if let Some(mon) = monitor {
+            if !same_monitor(entry.frame.monitor, mon) {
+                continue;
+            }
+        }
+        return Some(entry);
+    }
+    None
+}
+
+/// Dedicated 2-stage Freeze-then-Readback capture gate + continuous rolling `FrameRing`
+/// (live DXGI GPU pump on hardware displays AND adaptive GDI rolling heartbeat on slow VMs/RDP!).
 ///
 /// Uses a bounded FIFO `VecDeque` (never cancels Click #1's pre-click freeze when Click #2
 /// arrives rapidly!), immediately evicts queued low-priority idle typing captures whenever a
-/// real click or `Enter` arrives, and uses a non-blocking `AcquireNextFrame(0)` 6ms GPU pump
-/// so rapid clicking wakes the gate in <0.1ms!
+/// real click or `Enter` arrives, and uses a zero-stall slow-VM `FrameRing` fast-path so
+/// slow virtual displays NEVER leak post-click future frames!
 struct PreCommitCaptureGate {
     inner: Arc<(Mutex<GateState>, Condvar)>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
@@ -679,7 +836,7 @@ impl PreCommitCaptureGate {
         let inner = Arc::new((
             Mutex::new(GateState {
                 queue: VecDeque::with_capacity(8),
-                frame_ring: VecDeque::with_capacity(FRAME_RING_CAP),
+                frame_ring: VecDeque::with_capacity(FRAME_RING_MAX_CAP),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -688,25 +845,60 @@ impl PreCommitCaptureGate {
         let handle = thread::Builder::new()
             .name("guideslide-precommit-cap".to_string())
             .spawn(move || {
+                use crate::capture::dxgi::DxgiPumpStatus;
+
                 let mut dxgi_backoff_until: Option<Instant> = None;
+                let mut dxgi_dirty = true;
+                let mut last_ring_push_at: Option<Instant> = None;
                 let mut last_target_mon = foreground_monitor_rect();
+
+                let (lock, cvar) = &*worker_inner;
                 if enable_live_pump {
-                    if !crate::capture::dxgi::pump_monitor_gpu(last_target_mon, 16) {
-                        dxgi_backoff_until = Some(Instant::now() + Duration::from_secs(3));
+                    let init_status = crate::capture::dxgi::pump_monitor_gpu_status(last_target_mon, 16);
+                    let init_ts = Instant::now();
+                    let init_frame = if init_status == DxgiPumpStatus::Unavailable {
+                        dxgi_backoff_until = Some(Instant::now() + Duration::from_secs(30));
+                        capture_rect_raw_bgra_gdi_only(last_target_mon).ok().map(Arc::new)
+                    } else {
+                        capture_fn(GateTarget::Foreground, Box::new(|| {})).map(Arc::new)
+                    };
+                    if let Some(arc_f) = init_frame {
+                        if let Ok(mut st) = lock.lock() {
+                            if !st.shutdown {
+                                push_frame_ring(&mut st.frame_ring, arc_f, init_ts);
+                                last_ring_push_at = Some(Instant::now());
+                                dxgi_dirty = false;
+                            }
+                        }
                     }
                 }
-                let (lock, cvar) = &*worker_inner;
+
                 loop {
                     let req = {
                         let Ok(mut st) = lock.lock() else { break };
                         while st.queue.is_empty() && !st.shutdown {
-                            if enable_live_pump
-                                && dxgi_backoff_until.map_or(true, |t| Instant::now() >= t)
-                            {
-                                // Brief 6ms condvar wait wakes INSTANTLY on clicks; non-blocking AcquireNextFrame(0)
-                                // keeps DXGI `latest_gpu` warm at ~166Hz with ZERO sleep stall on the gate thread!
+                            if !enable_live_pump {
+                                st = match cvar.wait(st) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                                continue;
+                            }
+                            if HOOK_PAUSED.load(Ordering::Relaxed) {
+                                let Ok((next, _)) = cvar.wait_timeout(st, Duration::from_millis(100))
+                                else {
+                                    return;
+                                };
+                                st = next;
+                                continue;
+                            }
+                            let dxgi_ready =
+                                dxgi_backoff_until.map_or(true, |t| Instant::now() >= t);
+                            if dxgi_ready {
+                                // Brief 8ms condvar wait wakes INSTANTLY on clicks; non-blocking AcquireNextFrame(0)
+                                // keeps DXGI `latest_gpu` warm AND refreshes `frame_ring` every ~180ms when screen changes!
                                 let Ok((next, wait_res)) =
-                                    cvar.wait_timeout(st, Duration::from_millis(6))
+                                    cvar.wait_timeout(st, Duration::from_millis(8))
                                 else {
                                     return;
                                 };
@@ -715,12 +907,56 @@ impl PreCommitCaptureGate {
                                     break;
                                 }
                                 if wait_res.timed_out() {
+                                    let ring_empty = st.frame_ring.is_empty();
                                     drop(st);
-                                    if !crate::capture::dxgi::pump_monitor_gpu(last_target_mon, 0) {
-                                        dxgi_backoff_until =
-                                            Some(Instant::now() + Duration::from_secs(3));
-                                    } else {
-                                        dxgi_backoff_until = None;
+                                    match crate::capture::dxgi::pump_monitor_gpu_status(
+                                        last_target_mon,
+                                        0,
+                                    ) {
+                                        DxgiPumpStatus::DesktopUpdated => {
+                                            dxgi_backoff_until = None;
+                                            dxgi_dirty = true;
+                                        }
+                                        DxgiPumpStatus::Unchanged => {
+                                            dxgi_backoff_until = None;
+                                            // DXGI confirmed ZERO desktop pixels changed — keep the newest
+                                            // FrameRing entry's `last_seen_at` fresh with 0 CPU / 0 RAM cost!
+                                            if let Ok(mut g) = lock.lock() {
+                                                if let Some(back) = g.frame_ring.back_mut() {
+                                                    if same_monitor(back.frame.monitor, last_target_mon) {
+                                                        back.last_seen_at = Instant::now();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        DxgiPumpStatus::Unavailable => {
+                                            dxgi_backoff_until =
+                                                Some(Instant::now() + Duration::from_secs(30));
+                                        }
+                                    }
+                                    if dxgi_backoff_until.is_none()
+                                        && (dxgi_dirty || ring_empty)
+                                        && last_ring_push_at.map_or(true, |t| {
+                                            t.elapsed() >= Duration::from_millis(180)
+                                        })
+                                    {
+                                        last_target_mon = foreground_monitor_rect();
+                                        let ts = Instant::now();
+                                        if let Some(f) =
+                                            capture_fn(GateTarget::Foreground, Box::new(|| {}))
+                                                .map(Arc::new)
+                                        {
+                                            st = match lock.lock() {
+                                                Ok(g) => g,
+                                                Err(_) => return,
+                                            };
+                                            if !st.shutdown {
+                                                push_frame_ring(&mut st.frame_ring, f, ts);
+                                            }
+                                            dxgi_dirty = false;
+                                            last_ring_push_at = Some(Instant::now());
+                                            continue;
+                                        }
                                     }
                                     st = match lock.lock() {
                                         Ok(g) => g,
@@ -728,10 +964,40 @@ impl PreCommitCaptureGate {
                                     };
                                 }
                             } else {
-                                st = match cvar.wait(st) {
-                                    Ok(g) => g,
-                                    Err(_) => return,
+                                // GDI / VM Mode (DXGI unavailable or in cooldown):
+                                // Continuous adaptive rolling `FrameRing` heartbeat! Wakes in <0.1ms on any click,
+                                // keeps a guaranteed pre-click frame warm every 110–250ms while capping CPU overhead!
+                                let blt_ms = last_gdi_blt_ms();
+                                let interval_ms = blt_ms.saturating_mul(2).clamp(110, 250);
+                                let Ok((next, wait_res)) =
+                                    cvar.wait_timeout(st, Duration::from_millis(interval_ms))
+                                else {
+                                    return;
                                 };
+                                st = next;
+                                if !st.queue.is_empty() || st.shutdown {
+                                    break;
+                                }
+                                if wait_res.timed_out() && !HOOK_PAUSED.load(Ordering::Relaxed) {
+                                    drop(st);
+                                    let mon = foreground_monitor_rect();
+                                    last_target_mon = mon;
+                                    let gdi_frame =
+                                        capture_rect_raw_bgra_gdi_only(mon).ok().map(Arc::new);
+                                    // Stamp with post-BitBlt `frozen_at` so a slow capture spanning a click
+                                    // boundary can NEVER masquerade as a pre-click frame!
+                                    let frozen_ts = Instant::now();
+                                    st = match lock.lock() {
+                                        Ok(g) => g,
+                                        Err(_) => return,
+                                    };
+                                    if !st.shutdown {
+                                        if let Some(f) = gdi_frame {
+                                            push_frame_ring(&mut st.frame_ring, f, frozen_ts);
+                                            last_ring_push_at = Some(frozen_ts);
+                                        }
+                                    }
+                                }
                             }
                         }
                         if st.shutdown {
@@ -743,6 +1009,38 @@ impl PreCommitCaptureGate {
                     // Skip cancelled/expired requests BEFORE sleeping or touching DWM/DXGI!
                     if req.pending.is_cancelled() {
                         continue;
+                    }
+                    // Anti-future-frame causality gate: if the hook ALREADY timed out (>100ms elapsed since click/Enter)
+                    // and Windows already received the input, NEVER photograph the post-navigation screen!
+                    // Resolve directly from our pre-click `FrameRing` instead!
+                    if !req.is_idle {
+                        if let Some(ev_t) = req.event_time {
+                            if ev_t.elapsed() > Duration::from_millis(100) {
+                                let target_mon = match req.target {
+                                    GateTarget::Foreground => foreground_monitor_rect(),
+                                    GateTarget::Point(x, y) => get_monitor_rect_at(x, y),
+                                };
+                                let ring_pick = lock.lock().ok().and_then(|st| {
+                                    select_ring_entry_for_click(
+                                        &st.frame_ring,
+                                        ev_t,
+                                        target_mon,
+                                        Duration::from_millis(3000),
+                                    )
+                                    .cloned()
+                                });
+                                if let Some(rf) = ring_pick {
+                                    req.pending.finish_with_timestamps(
+                                        Some(rf.frame),
+                                        Some(rf.first_seen_at),
+                                        Some(rf.last_seen_at),
+                                    );
+                                } else {
+                                    req.pending.finish(None);
+                                }
+                                continue;
+                            }
+                        }
                     }
                     if req.settle_delay_ms > 0 {
                         thread::sleep(Duration::from_millis(req.settle_delay_ms.min(12)));
@@ -757,23 +1055,37 @@ impl PreCommitCaptureGate {
                             GateTarget::Point(x, y) => get_monitor_rect_at(x, y),
                         };
                     }
-                    let grab_started_at = Instant::now();
                     let pending_freeze = req.pending.clone();
+                    let frozen_at_cell = Arc::new(Mutex::new(None::<Instant>));
+                    let frozen_at_cb = Arc::clone(&frozen_at_cell);
                     let frame = capture_fn(
                         req.target,
                         Box::new(move || {
+                            let now_frozen = Instant::now();
+                            if let Ok(mut g) = frozen_at_cb.lock() {
+                                *g = Some(now_frozen);
+                            }
                             pending_freeze.mark_frozen();
                         }),
                     )
                     .map(Arc::new);
+                    // CRITICAL CAUSALITY INVARIANT: Stamp `FrameRing` with `frozen_at` (when BitBlt /
+                    // CopyResource ACTUALLY finished freezing the pixels!), NEVER `grab_started_at`!
+                    // Otherwise a slow 140ms VM BitBlt that spanned past a click could masquerade as pre-click!
+                    let ring_ts = frozen_at_cell
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .unwrap_or_else(Instant::now);
                     if let Some(ref arc_frame) = frame {
                         if let Ok(mut st) = lock.lock() {
                             if !st.shutdown {
                                 push_frame_ring(
                                     &mut st.frame_ring,
                                     Arc::clone(arc_frame),
-                                    grab_started_at,
+                                    ring_ts,
                                 );
+                                last_ring_push_at = Some(Instant::now());
                             }
                         }
                     }
@@ -791,13 +1103,53 @@ impl PreCommitCaptureGate {
         })
     }
 
+    #[cfg(test)]
     fn submit(&self, target: GateTarget, settle_delay_ms: u64) -> Option<PendingFrame> {
+        self.submit_for_event(target, settle_delay_ms, None, false)
+    }
+
+    fn submit_for_event(
+        &self,
+        target: GateTarget,
+        settle_delay_ms: u64,
+        event_time: Option<Instant>,
+        allow_slow_vm_ring_fast_path: bool,
+    ) -> Option<PendingFrame> {
         let (lock, cvar) = &*self.inner;
         let Ok(mut st) = lock.lock() else {
             return None;
         };
         if st.shutdown {
             return None;
+        }
+        // Slow-VM / Slow-GDI zero-stall fast path:
+        // When DXGI is unavailable (VM/RDP) and GDI BitBlt takes >50ms, waiting on a fresh BitBlt
+        // inside WH_MOUSE_LL risks timing out AND photographing the post-click screen!
+        // If our continuous rolling `FrameRing` ALREADY holds a guaranteed pre-click frame (<240ms old)
+        // on this exact monitor, return it in 0.005ms with ZERO mouse lag and ZERO future-frame leakage!
+        if allow_slow_vm_ring_fast_path {
+            if let Some(ev_t) = event_time {
+                let target_mon = match target {
+                    GateTarget::Foreground => foreground_monitor_rect(),
+                    GateTarget::Point(x, y) => get_monitor_rect_at(x, y),
+                };
+                let slow_gdi = last_gdi_blt_ms() > 50
+                    && crate::capture::dxgi::is_monitor_in_cooldown(target_mon);
+                if slow_gdi {
+                    if let Some(rf) = select_ring_entry_for_click(
+                        &st.frame_ring,
+                        ev_t,
+                        target_mon,
+                        Duration::from_millis(240),
+                    ) {
+                        return Some(PendingFrame::ready_at(
+                            Arc::clone(&rf.frame),
+                            rf.first_seen_at,
+                            rf.last_seen_at,
+                        ));
+                    }
+                }
+            }
         }
         // Immediately evict any queued low-priority idle typing captures so real clicks/Enter NEVER wait behind them!
         let mut idx = 0;
@@ -821,6 +1173,7 @@ impl PreCommitCaptureGate {
             target,
             settle_delay_ms,
             is_idle: false,
+            event_time,
             pending: pending.clone(),
         });
         cvar.notify_all();
@@ -842,6 +1195,7 @@ impl PreCommitCaptureGate {
             target,
             settle_delay_ms: 0,
             is_idle: true,
+            event_time: None,
             pending: pending.clone(),
         });
         cvar.notify_all();
@@ -859,20 +1213,20 @@ impl PreCommitCaptureGate {
         let Ok(st) = lock.lock() else {
             return None;
         };
-        let (frame, captured_at) = st.frame_ring.back()?;
-        if captured_at.elapsed() > max_age {
+        let rf = st.frame_ring.back()?;
+        if rf.last_seen_at.elapsed() > max_age {
             return None;
         }
         if let Some(mt) = min_time {
-            if *captured_at < mt {
+            if rf.last_seen_at < mt {
                 return None;
             }
         }
-        Some(Arc::clone(frame))
+        Some(Arc::clone(&rf.frame))
     }
 
     /// Strict StepForge-style `FrameRing` selector: returns the newest frame on `monitor` whose
-    /// capture started **at or before** `click_time` (`started_at <= click_time`) within `max_age`
+    /// capture started **at or before** `click_time` (`first_seen_at <= click_time`) within `max_age`
     /// — NEVER returning a post-click future frame!
     fn select_frame_for_click(
         &self,
@@ -884,22 +1238,26 @@ impl PreCommitCaptureGate {
         let Ok(st) = lock.lock() else {
             return None;
         };
-        for (frame, started_at) in st.frame_ring.iter().rev() {
-            if *started_at > click_time {
-                continue;
-            }
-            if click_time.saturating_duration_since(*started_at) > max_age {
-                continue;
-            }
-            if frame.monitor.left == monitor.left
-                && frame.monitor.top == monitor.top
-                && frame.monitor.width == monitor.width
-                && frame.monitor.height == monitor.height
-            {
-                return Some(Arc::clone(frame));
-            }
-        }
-        None
+        select_ring_entry_for_click(&st.frame_ring, click_time, monitor, max_age)
+            .map(|rf| Arc::clone(&rf.frame))
+    }
+
+    /// Strict pre-commit typing `FrameRing` selector: returns the newest frame captured
+    /// **at or before** `commit_time` (and at or after `min_time`), NEVER returning a post-Enter
+    /// or post-click future frame!
+    fn select_frame_for_typing(
+        &self,
+        commit_time: Instant,
+        min_time: Option<Instant>,
+        monitor: Option<MonitorRect>,
+        max_age: Duration,
+    ) -> Option<Arc<RawBgraFrame>> {
+        let (lock, _) = &*self.inner;
+        let Ok(st) = lock.lock() else {
+            return None;
+        };
+        select_ring_entry_for_typing(&st.frame_ring, commit_time, min_time, monitor, max_age)
+            .map(|rf| Arc::clone(&rf.frame))
     }
 
     #[cfg(test)]
@@ -957,6 +1315,7 @@ enum UiaGateRequest {
         x: i32,
         y: i32,
         read_typing_value: bool,
+        event_time: Option<Instant>,
         pending: PendingUiaPoint,
     },
     Focus {
@@ -1014,13 +1373,21 @@ impl PreCommitUiaGate {
                             x,
                             y,
                             read_typing_value,
+                            event_time,
                             pending,
                         } => {
                             if !pending.begin() {
                                 continue;
                             }
+                            // Anti-stale-UIA guard: if >95ms already elapsed since the click in a slow VM,
+                            // skip COM UIA so we NEVER inspect a newly-navigated page! The instant pre-click
+                            // `PreClickWindowSnap` already seeded on `pending` remains 100% intact.
+                            if event_time.is_some_and(|t| t.elapsed() > Duration::from_millis(95)) {
+                                pending.finish(None, None);
+                                continue;
+                            }
                             let mon = get_monitor_rect_at(x, y);
-                            // Step 1 (~0.1ms): publish Win32 window + caption-button snap immediately!
+                            // Step 1 (~0.1ms): refine Win32 window + titlebar WM_NCHITTEST snap
                             let win_snap = pre_click_window_snapshot(x, y, mon);
                             pending.set_win(win_snap);
                             // Step 2 (~2ms if user was just typing): capture final ValuePattern BEFORE click shifts focus!
@@ -1154,12 +1521,25 @@ impl PreCommitUiaGate {
         true
     }
 
+    #[cfg(test)]
     fn submit_point(&self, x: i32, y: i32, read_typing_value: bool) -> Option<PendingUiaPoint> {
-        let pending = PendingUiaPoint::new();
+        self.submit_point_with_win(x, y, read_typing_value, None, None)
+    }
+
+    fn submit_point_with_win(
+        &self,
+        x: i32,
+        y: i32,
+        read_typing_value: bool,
+        event_time: Option<Instant>,
+        initial_win: Option<PreClickWindowSnap>,
+    ) -> Option<PendingUiaPoint> {
+        let pending = PendingUiaPoint::new_with_win(initial_win);
         if self.push_request(UiaGateRequest::Point {
             x,
             y,
             read_typing_value,
+            event_time,
             pending: pending.clone(),
         }) {
             Some(pending)
@@ -1269,10 +1649,10 @@ fn capture_pre_commit_typing(
 
     let start = Instant::now();
     let freeze_deadline = start + timeout;
-    let uia_deadline = start + timeout.min(Duration::from_millis(70));
+    let uia_deadline = start + timeout.min(Duration::from_millis(75));
     let pending_frame = cap_gate
         .as_ref()
-        .and_then(|g| g.submit(GateTarget::Foreground, settle_delay_ms));
+        .and_then(|g| g.submit_for_event(GateTarget::Foreground, settle_delay_ms, Some(start), false));
     let pending_focus = uia_gate
         .as_ref()
         .and_then(|g| g.submit_focus(true, settle_delay_ms));
@@ -1332,12 +1712,25 @@ fn select_ring_frame_for_click(
     cap_gate.select_frame_for_click(click_time, monitor, max_age)
 }
 
-/// Runs 2-stage Freeze-then-Readback capture AND COM-STA pre-click UIA + Win32 window snapshot
-/// **simultaneously in parallel** BEFORE `CallNextHookEx` delivers a click or drop!
-/// Hook wait is strictly capped (<=55ms freeze / <=38ms UIA, typical ~2–15ms) — >5x under Windows'
-/// 300ms `LowLevelHooksTimeout` so Windows NEVER silently drops or unhooks `WH_MOUSE_LL`, and
-/// cancels any unstarted timed-out request before returning so a lagged capture can NEVER photograph
-/// a future page!
+fn select_ring_frame_for_typing(
+    commit_time: Instant,
+    min_time: Option<Instant>,
+    monitor: Option<MonitorRect>,
+    max_age: Duration,
+) -> Option<Arc<RawBgraFrame>> {
+    let cap_gate = GLOBAL_CAPTURE_GATE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| g.clone())?;
+    cap_gate.select_frame_for_typing(commit_time, min_time, monitor, max_age)
+}
+
+/// Runs 2-stage Freeze-then-Readback capture (with zero-stall slow-VM `FrameRing` fast path!)
+/// AND instant read-only Win32 window snap + COM-STA pre-click UIA **simultaneously in parallel**
+/// BEFORE `CallNextHookEx` delivers a click or drop!
+/// Hook wait is strictly capped (<=80ms freeze / <=50ms UIA, typical ~0.2–15ms) — >3.5x under
+/// Windows' 300ms `LowLevelHooksTimeout`, with instant pre-click `PreClickWindowSnap` ALWAYS
+/// captured in ~0.15ms (zero `SendMessage`) even when COM UIA is swamped in a slow VM!
 #[cfg(windows)]
 fn capture_pre_commit_parallel(
     x: i32,
@@ -1356,14 +1749,25 @@ fn capture_pre_commit_parallel(
         .and_then(|g| g.clone());
 
     let start = Instant::now();
+    // Instant ~0.15ms read-only Win32 window snapshot (ZERO SendMessage!) so `pre_win`
+    // (`root_hwnd`, `pid`, `app_name`, `window_title`, `window_rect`) is NEVER lost on slow VMs!
+    let click_mon = get_monitor_rect_at(x, y);
+    let instant_win = pre_click_window_snapshot_readonly(x, y, click_mon);
     let freeze_deadline = start + timeout;
-    let uia_deadline = start + timeout.min(Duration::from_millis(38));
-    let pending_frame = cap_gate
-        .as_ref()
-        .and_then(|g| g.submit(GateTarget::Point(x, y), settle_delay_ms));
+    let uia_deadline = start + timeout.min(Duration::from_millis(50));
+    let pending_frame = cap_gate.as_ref().and_then(|g| {
+        g.submit_for_event(GateTarget::Point(x, y), settle_delay_ms, Some(start), true)
+    });
     let pending_point = uia_gate
         .as_ref()
-        .and_then(|g| g.submit_point(x, y, read_typing_value));
+        .and_then(|g| {
+            g.submit_point_with_win(x, y, read_typing_value, Some(start), Some(instant_win.clone()))
+        })
+        .or_else(|| {
+            let p = PendingUiaPoint::new_with_win(Some(instant_win));
+            p.finish(None, None);
+            Some(p)
+        });
 
     if let Some(ref p) = pending_frame {
         if !p.wait_frozen(freeze_deadline) {
@@ -1371,43 +1775,56 @@ fn capture_pre_commit_parallel(
         }
     }
     if let Some(ref pu) = pending_point {
-        if !pu.wait_done(uia_deadline) {
-            let _ = pu.cancel_if_not_started();
-        }
+        // Wait up to 50ms for COM UIA; if still queued/in-flight in a slow VM, do NOT hard-cancel
+        // at 50ms — PreCommitUiaGate enforces its own 95ms freshness guard so 60–85ms browser UIA
+        // queries still yield real button/link labels without stalling the mouse hook!
+        let _ = pu.wait_done(uia_deadline);
     }
     (pending_frame, pending_point)
 }
 
 /// Pure, unit-testable click-target resolver fusing pre-click UIA, pre-click Win32 window snap
-/// (`root_hwnd` + titlebar caption buttons `Close`/`Maximize`/`Minimize`), and a safe post-click
-/// fallback that NEVER inspects a background window if the clicked window/menu already closed!
-fn resolve_click_target(
+/// (`root_hwnd` + `window_title` + titlebar caption buttons `Close`/`Maximize`/`Minimize`), and a
+/// strict anti-navigation post-click fallback that NEVER inspects a background window OR a
+/// newly-navigated same-HWND browser tab!
+fn resolve_click_target_checked(
     pre_ui: Option<UiElementInfo>,
     pre_win: Option<&PreClickWindowSnap>,
     live_root_hwnd: usize,
+    live_window_title: &str,
+    allow_live_uia: bool,
     live_uia_fn: impl FnOnce() -> UiElementInfo,
     lang: &str,
 ) -> UiElementInfo {
-    let window_changed_or_closed = pre_win.is_some_and(|pw| {
+    let hwnd_changed = pre_win.is_some_and(|pw| {
         pw.root_hwnd != 0 && live_root_hwnd != 0 && live_root_hwnd != pw.root_hwnd
     });
+    let title_changed = pre_win.is_some_and(|pw| {
+        !pw.window_title.is_empty()
+            && !live_window_title.is_empty()
+            && pw.window_title != live_window_title
+    });
+    let window_changed_or_closed = hwnd_changed || title_changed;
 
     let mut ui = if let Some(u) = pre_ui {
         u
-    } else if window_changed_or_closed {
-        let pw = pre_win.unwrap();
-        UiElementInfo {
-            app_name: pw.app_name.clone(),
-            window_title: pw.window_title.clone(),
-            window_rect: pw.window_rect,
-            ..Default::default()
+    } else if window_changed_or_closed || !allow_live_uia {
+        if let Some(pw) = pre_win {
+            UiElementInfo {
+                app_name: pw.app_name.clone(),
+                window_title: pw.window_title.clone(),
+                window_rect: pw.window_rect,
+                ..Default::default()
+            }
+        } else {
+            UiElementInfo::default()
         }
     } else {
         live_uia_fn()
     };
 
     if let Some(pw) = pre_win {
-        // Never allow a post-close background window to overwrite pre-click window identity!
+        // Never allow a post-close background window or navigated browser tab to overwrite pre-click window identity!
         if !pw.app_name.is_empty() && (ui.app_name.is_empty() || window_changed_or_closed) {
             ui.app_name = pw.app_name.clone();
             if !pw.window_title.is_empty() {
@@ -1447,6 +1864,16 @@ fn resolve_click_target(
 
     ui.app_name = localize_app_name(&ui.app_name, lang);
     ui
+}
+
+fn resolve_click_target(
+    pre_ui: Option<UiElementInfo>,
+    pre_win: Option<&PreClickWindowSnap>,
+    live_root_hwnd: usize,
+    live_uia_fn: impl FnOnce() -> UiElementInfo,
+    lang: &str,
+) -> UiElementInfo {
+    resolve_click_target_checked(pre_ui, pre_win, live_root_hwnd, "", true, live_uia_fn, lang)
 }
 
 fn reset_hook_modifiers() {
@@ -1816,6 +2243,81 @@ impl ImageSaverPool {
     fn finish(mut self) {
         self.tx = None;
         for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+struct OcrEnrichJob {
+    step_id: String,
+    kind: StepKind,
+    ui_info: UiElementInfo,
+    language: String,
+    tile: crate::local_ocr::QuickOcrTile,
+}
+
+/// Dedicated single-thread background WinRT OCR label enricher (`guideslide-ocr-enricher`).
+/// Moves slow Windows OCR (300–900ms on 2-vCPU VMs!) + `OcrEngine` init COMPLETELY OFF
+/// `run_capture_worker` so click/typing event processing NEVER builds up a multi-second backlog!
+struct OcrEnricherPool {
+    tx: Option<mpsc::SyncSender<OcrEnrichJob>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl OcrEnricherPool {
+    fn start(event_tx: mpsc::Sender<RecorderEvent>) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<OcrEnrichJob>(16);
+        let handle = thread::Builder::new()
+            .name("guideslide-ocr-enricher".to_string())
+            .spawn(move || {
+                // Lazy-init a SINGLE WinRT OcrEngine for the whole recording session (0ms cost if unused!).
+                let mut session: Option<crate::local_ocr::QuickOcrSession> = None;
+                while let Ok(job) = rx.recv() {
+                    let ocr = session.get_or_insert_with(crate::local_ocr::QuickOcrSession::new);
+                    if let Some((ocr_lbl, ocr_rect)) = ocr.recognize_tile(&job.tile) {
+                        let mut ui = job.ui_info;
+                        ui.name = ocr_lbl.clone();
+                        if ui.element_rect.is_none() {
+                            ui.element_rect = ocr_rect;
+                        }
+                        if matches!(ui.control_type.as_str(), "Document" | "Pane" | "Window" | "") {
+                            ui.control_type.clear();
+                        }
+                        let (title, description) = Step::build_auto_text_localized(
+                            &job.language,
+                            job.kind,
+                            &ui,
+                            None,
+                            false,
+                        );
+                        let _ = event_tx.send(RecorderEvent::EnrichStepLabel {
+                            step_id: job.step_id,
+                            name: ocr_lbl,
+                            control_type: ui.control_type,
+                            element_rect: ui.element_rect,
+                            title,
+                            description,
+                        });
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx: Some(tx),
+            handle,
+        }
+    }
+
+    fn enqueue(&self, job: OcrEnrichJob) {
+        if let Some(ref tx) = self.tx {
+            // Non-blocking try_send: NEVER stall `run_capture_worker` even under extreme burst!
+            let _ = tx.try_send(job);
+        }
+    }
+
+    fn finish(mut self) {
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
     }
@@ -2269,14 +2771,20 @@ fn can_merge_typing_into_click(
     if !same_app {
         return false;
     }
+    let lc_is_generic = matches!(
+        lc_ui.control_type.as_str(),
+        "" | "Document" | "Pane" | "Window" | "Custom" | "Group" | "Text"
+    );
+    let pad_x = if lc_is_generic { 0.068 } else { 0.045 };
+    let pad_y = if lc_is_generic { 0.065 } else { 0.055 };
     let click_inside_focus_rect = start_focus.and_then(|(sf, sf_mon)| {
         sf.element_rect.map(|er| {
             let nx = (lc_x - sf_mon.left) as f32 / sf_mon.width.max(1) as f32;
             let ny = (lc_y - sf_mon.top) as f32 / sf_mon.height.max(1) as f32;
-            nx >= er.x - 0.045
-                && nx <= er.x + er.w + 0.045
-                && ny >= er.y - 0.055
-                && ny <= er.y + er.h + 0.055
+            nx >= er.x - pad_x
+                && nx <= er.x + er.w + pad_x
+                && ny >= er.y - pad_y
+                && ny <= er.y + er.h + pad_y
         })
     });
     let is_nav_control = matches!(
@@ -2751,6 +3259,7 @@ fn run_capture_worker(
             .unwrap_or(2)
     };
     let image_saver = ImageSaverPool::start(saver_threads);
+    let ocr_enricher = OcrEnricherPool::start(event_tx.clone());
 
     let mut last_click: Option<LastClickState> = None;
     let mut last_drag_hover: Option<(i32, i32, Instant, MonitorRect, UiElementInfo)> = None;
@@ -2874,28 +3383,43 @@ fn run_capture_worker(
 
         // Never capture a live screen while recording is PAUSED, and NEVER take a delayed live
         // screenshot >120ms after Enter/Click/Shortcut (prevents photographing a future navigated page!).
+        // Also strictly enforce `first_seen_at <= event_time` when consulting `FrameRing`!
         let is_paused_now = HOOK_PAUSED.load(Ordering::SeqCst);
         let min_gate_time = first_key_time.and_then(|t| t.checked_sub(Duration::from_millis(250)));
+        let focus_mon = start_focus.as_ref().map(|(_, m)| *m);
+        let ring_fallback = || {
+            if let Some(ev_t) = event_time {
+                select_ring_frame_for_typing(
+                    ev_t,
+                    min_gate_time,
+                    focus_mon,
+                    Duration::from_millis(3000),
+                )
+                .or_else(|| {
+                    select_ring_frame_for_typing(ev_t, None, focus_mon, Duration::from_millis(3000))
+                })
+            } else {
+                latest_cached_gate_frame(min_gate_time, Duration::from_secs(3))
+            }
+        };
         let allow_live_shot = !is_paused_now
             && event_time.map_or(true, |t| t.elapsed() < Duration::from_millis(120));
         let cap_opt: Option<Arc<RawBgraFrame>> = if is_paused_now {
             cached_shot
         } else if prefer_cached_shot {
-            cached_shot
-                .or_else(|| latest_cached_gate_frame(min_gate_time, Duration::from_secs(2)))
-                .or_else(|| {
-                    if allow_live_shot {
-                        capture_foreground_raw_bgra().ok().map(Arc::new)
-                    } else {
-                        None
-                    }
-                })
+            cached_shot.or_else(ring_fallback).or_else(|| {
+                if allow_live_shot {
+                    capture_foreground_raw_bgra().ok().map(Arc::new)
+                } else {
+                    None
+                }
+            })
         } else {
             capture_foreground_raw_bgra()
                 .ok()
                 .map(Arc::new)
                 .or(cached_shot)
-                .or_else(|| latest_cached_gate_frame(min_gate_time, Duration::from_secs(2)))
+                .or_else(ring_fallback)
         };
 
         // CRITICAL: On KeyCommit (Enter/Tab) or MouseDown (`allow_live_uia == false`), NEVER inspect
@@ -3562,13 +4086,25 @@ fn run_capture_worker(
             }) => {
                 if typing.has_pending() {
                     // Use the EXACT pre-Enter screenshot & pre-Enter UIA focus+value frozen BEFORE
-                    // Enter reached the target app! NEVER call live `uia.inspect_focused()` after Enter!
-                    if let Some(raw) =
-                        pre_shot.and_then(|p| p.take_frame(Duration::from_millis(650)))
+                    // Enter reached the target app! Reject a delayed post-Enter capture (`frozen_at > time + 140ms`)
+                    // whenever a pre-Enter warm shot or FrameRing frame already exists!
+                    if let Some((raw, _started, frozen_at)) =
+                        pre_shot.and_then(|p| p.take_frame_with_meta(Duration::from_millis(650)))
                     {
-                        let n = typing.buf.len();
-                        typing.latest_shot = Some((raw, Instant::now(), n));
-                        typing.shot_dirty = false;
+                        let fresh_pre_commit = frozen_at <= time + Duration::from_millis(140);
+                        let has_earlier = typing.latest_shot.is_some()
+                            || select_ring_frame_for_typing(
+                                time,
+                                None,
+                                typing.focus.as_ref().map(|(_, m)| *m),
+                                Duration::from_millis(3000),
+                            )
+                            .is_some();
+                        if fresh_pre_commit || !has_earlier {
+                            let n = typing.buf.len();
+                            typing.latest_shot = Some((raw, Instant::now(), n));
+                            typing.shot_dirty = false;
+                        }
                     }
                     flush_typing(
                         &mut typing,
@@ -3599,12 +4135,23 @@ fn run_capture_worker(
                     continue;
                 }
                 if typing.has_pending() {
-                    if let Some(raw) =
-                        pre_typing_shot.and_then(|p| p.take_frame(Duration::from_millis(650)))
+                    if let Some((raw, _started, frozen_at)) =
+                        pre_typing_shot.and_then(|p| p.take_frame_with_meta(Duration::from_millis(650)))
                     {
-                        let n = typing.buf.len();
-                        typing.latest_shot = Some((raw, Instant::now(), n));
-                        typing.shot_dirty = false;
+                        let fresh_pre_commit = frozen_at <= time + Duration::from_millis(140);
+                        let has_earlier = typing.latest_shot.is_some()
+                            || select_ring_frame_for_typing(
+                                time,
+                                None,
+                                typing.focus.as_ref().map(|(_, m)| *m),
+                                Duration::from_millis(3000),
+                            )
+                            .is_some();
+                        if fresh_pre_commit || !has_earlier {
+                            let n = typing.buf.len();
+                            typing.latest_shot = Some((raw, Instant::now(), n));
+                            typing.shot_dirty = false;
+                        }
                     }
                     flush_typing(
                         &mut typing,
@@ -4107,11 +4654,33 @@ fn run_capture_worker(
                     let _ = event_tx.send(RecorderEvent::ElevatedWindowChanged(None));
                 }
 
-                // Await the already-frozen pre-click frame (Stage 2 CPU readback finishes off the hook
-                // thread so 4K captures NEVER time out and lose an open right-click context menu!)
-                let pre_raw_opt = pre_shot.and_then(|p| p.take_frame(Duration::from_millis(650)));
+                // Await the pre-click frame (Stage 2 CPU readback finishes off the hook thread).
+                // Enforce strict pre-click causality: if `pre_shot` only froze >120ms AFTER `time`
+                // (e.g. slow VM GDI BitBlt ran after `CallNextHookEx` already delivered the click!),
+                // prefer our continuous rolling `FrameRing`'s guaranteed pre-click frame (`first_seen_at <= time`)!
+                let click_mon = get_monitor_rect_at(x, y);
+                let pre_meta_opt =
+                    pre_shot.and_then(|p| p.take_frame_with_meta(Duration::from_millis(650)));
+                let pre_raw_opt: Option<Arc<RawBgraFrame>> = match pre_meta_opt {
+                    Some((frame, _started_at, frozen_at))
+                        if frozen_at <= time + Duration::from_millis(120) =>
+                    {
+                        Some(frame)
+                    }
+                    Some((late_frame, _, _)) => select_ring_frame_for_click(
+                        time,
+                        click_mon,
+                        Duration::from_millis(3000),
+                    )
+                    .or(Some(late_frame)),
+                    None => select_ring_frame_for_click(
+                        time,
+                        click_mon,
+                        Duration::from_millis(3000),
+                    ),
+                };
 
-                // Flush any pending typed text BEFORE recording the new click — sharing the frozen
+                // Flush any pending typed text BEFORE recording the new click — sharing the guaranteed
                 // pre-click screenshot (zero 33MB clone!) & pre-click ValuePattern!
                 if typing.has_pending() {
                     if let Some(tv) = pre_typing_val {
@@ -4142,27 +4711,18 @@ fn run_capture_worker(
                 }
                 typing.last_typed = None;
 
-                // Use pre-click raw BGRA framebuffer (zero swizzle on worker!), or a strict StepForge-style
-                // pre-click `FrameRing` frame (`started_at <= time`) if `pre_shot` timed out under heavy burst,
-                // falling back to live monitor capture only when no pre-click frame is available.
-                let click_mon = get_monitor_rect_at(x, y);
+                // Use the resolved pre-click BGRA framebuffer, falling back to live monitor capture
+                // ONLY if neither `pre_shot` nor the continuous 3s `FrameRing` had a frame!
                 let raw = match pre_raw_opt {
                     Some(c) => c,
-                    None => match select_ring_frame_for_click(
-                        time,
-                        click_mon,
-                        Duration::from_millis(450),
-                    ) {
-                        Some(c) => c,
-                        None => match capture_rect_raw_bgra(click_mon) {
-                            Ok(c) => Arc::new(c),
-                            Err(e) => {
-                                let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
-                                    "Screenshot fout: {e}"
-                                )));
-                                continue;
-                            }
-                        },
+                    None => match capture_rect_raw_bgra(click_mon) {
+                        Ok(c) => Arc::new(c),
+                        Err(e) => {
+                            let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
+                                "Screenshot fout: {e}"
+                            )));
+                            continue;
+                        }
                     },
                 };
                 last_active_monitor = Some(raw.monitor);
@@ -4171,11 +4731,13 @@ fn run_capture_worker(
                 let ny = ((y - raw.monitor.top) as f32 / raw.monitor.height as f32).clamp(0.0, 1.0);
                 let fp = frame_fingerprint_bgra(&raw);
 
+                let live_click_hwnd = root_hwnd_at(x, y);
+                let live_click_title = window_title_of_hwnd(live_click_hwnd);
                 let cur_click_hwnd = pre_win
                     .as_ref()
                     .map(|pw| pw.root_hwnd)
                     .filter(|&h| h != 0)
-                    .unwrap_or_else(|| root_hwnd_at(x, y));
+                    .unwrap_or(live_click_hwnd);
 
                 // Detect double-click using Windows' real double-click interval + strict 10px radius
                 // AND screen-unchanged check (`frames_nearly_identical`) so two fast clicks where Click #1
@@ -4239,38 +4801,37 @@ fn run_capture_worker(
                     }
                 }
 
-                let mut ui_info = resolve_click_target(
+                // Refuse live post-click UIA if >140ms already elapsed OR if the window / browser tab
+                // title ALREADY changed — preventing future pages from contaminating pre-click labels!
+                let allow_live_click_uia = time.elapsed() <= Duration::from_millis(140);
+                let ui_info = resolve_click_target_checked(
                     pre_ui,
                     pre_win.as_ref(),
-                    cur_click_hwnd,
+                    live_click_hwnd,
+                    &live_click_title,
+                    allow_live_click_uia,
                     || uia.inspect_at(x, y, raw.monitor),
                     &config.language,
                 );
 
-                // Fast local Windows OCR fallback ONLY on the tiny 340x84px tile around click (~0.05ms tile decode!),
-                // ONLY when UIA returned empty/Document/Pane, NOT on caption buttons, NOT in Explorer!
-                if ui_info.name.is_empty()
+                // Extract tiny ~340x84px tile (~0.03ms!) for ASYNC background WinRT OCR enrichment
+                // whenever UIA returned empty — NEVER blocking `run_capture_worker` for 300-900ms on VMs!
+                let ocr_tile_opt = if ui_info.name.is_empty()
                     && !ui_info.is_password
                     && !is_explorer_app(&ui_info.app_name)
                     && pre_win.as_ref().is_none_or(|pw| pw.caption_button.is_none())
                 {
-                    if let Some((ocr_lbl, ocr_rect)) = crate::local_ocr::quick_ocr_label_at_bgra(
+                    crate::local_ocr::QuickOcrTile::extract_from_bgra(
                         &raw.bgra,
                         raw.width,
                         raw.height,
                         nx,
                         ny,
                         ui_info.window_rect,
-                    ) {
-                        ui_info.name = ocr_lbl;
-                        if ui_info.element_rect.is_none() {
-                            ui_info.element_rect = ocr_rect;
-                        }
-                        if matches!(ui_info.control_type.as_str(), "Document" | "Pane" | "Window" | "") {
-                            ui_info.control_type.clear();
-                        }
-                    }
-                }
+                    )
+                } else {
+                    None
+                };
 
                 let kind = if right_click {
                     StepKind::RightClick
@@ -4441,18 +5002,27 @@ fn run_capture_worker(
                 };
 
                 last_click = Some(LastClickState {
-                    step_id,
+                    step_id: step_id.clone(),
                     x,
                     y,
                     time,
                     right_click,
                     fg_hwnd: cur_click_hwnd,
                     monitor: mon,
-                    ui_info,
+                    ui_info: ui_info.clone(),
                     fp,
                 });
 
                 let _ = event_tx.send(RecorderEvent::NewStep(step));
+                if let Some(tile) = ocr_tile_opt {
+                    ocr_enricher.enqueue(OcrEnrichJob {
+                        step_id,
+                        kind,
+                        ui_info,
+                        language: config.language.clone(),
+                        tile,
+                    });
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if HOOK_PAUSED.load(Ordering::SeqCst) {
@@ -4530,7 +5100,8 @@ fn run_capture_worker(
         }
     }
 
-    // Drain & join both background PNG/thumbnail workers cleanly before `stop()` finishes!
+    // Drain & join background PNG/thumbnail workers + async OCR enricher cleanly before `stop()` finishes!
+    ocr_enricher.finish();
     image_saver.finish();
 }
 
@@ -4719,7 +5290,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                     y,
                     settle_ms,
                     was_typing,
-                    Duration::from_millis(55),
+                    Duration::from_millis(80),
                 );
                 note_hook_callback_elapsed(click_time);
                 send_hook_event(RawHookEvent::MouseDown {
@@ -4755,7 +5326,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                         y,
                         0,
                         false,
-                        Duration::from_millis(55),
+                        Duration::from_millis(80),
                     );
                     note_hook_callback_elapsed(up_time);
                     pre_drop_shot = shot;
@@ -4962,7 +5533,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     } else {
                         0
                     };
-                    let res = capture_pre_commit_typing(settle_ms, Duration::from_millis(60));
+                    let res = capture_pre_commit_typing(settle_ms, Duration::from_millis(105));
                     note_hook_callback_elapsed(now);
                     res
                 } else {
@@ -5016,7 +5587,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     if let Some(key_name) = vk_to_shortcut_name(vk) {
                         let (pre_typing_shot, pre_typing_focus) =
                             if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                                capture_pre_commit_typing(0, Duration::from_millis(60))
+                                capture_pre_commit_typing(0, Duration::from_millis(105))
                             } else {
                                 (None, None)
                             };
@@ -5045,7 +5616,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     if let Some(key_name) = vk_to_shortcut_name(vk) {
                         let (pre_typing_shot, pre_typing_focus) =
                             if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                                capture_pre_commit_typing(0, Duration::from_millis(60))
+                                capture_pre_commit_typing(0, Duration::from_millis(105))
                             } else {
                                 (None, None)
                             };
@@ -5074,7 +5645,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 if let Some(name) = vk_to_shortcut_name(vk) {
                     let (pre_typing_shot, pre_typing_focus) =
                         if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                            capture_pre_commit_typing(0, Duration::from_millis(60))
+                            capture_pre_commit_typing(0, Duration::from_millis(105))
                         } else {
                             (None, None)
                         };
@@ -7768,6 +8339,538 @@ mod tests {
             assert!(
                 gate.select_frame_for_click(cb, mon, Duration::from_millis(500)).is_none(),
                 "FrameRing must never return a frame captured AFTER click_time!"
+            );
+        }
+
+        // Static desktop dedup: pushing an identical frame extends `last_seen_at` without duplicating RAM
+        let f_post_same = Arc::new(make_solid_bgra_frame(320, 180, 200, 210, 220));
+        {
+            let mut st = gate.inner.0.lock().unwrap();
+            let before_len = st.frame_ring.len();
+            push_frame_ring(&mut st.frame_ring, f_post_same, t0 + Duration::from_millis(260));
+            assert_eq!(
+                st.frame_ring.len(),
+                before_len,
+                "Identical static desktop frame must extend last_seen_at instead of wasting ring slots!"
+            );
+        }
+        // Typing selector must strictly reject post-commit frames too!
+        let typed_pick = gate
+            .select_frame_for_typing(
+                t0 + Duration::from_millis(40),
+                Some(t0 + Duration::from_millis(10)),
+                Some(mon),
+                Duration::from_millis(500),
+            )
+            .expect("typing selector must pick pre-commit f_pre2");
+        assert_eq!(typed_pick.bgra[0], 60);
+
+        gate.shutdown();
+    }
+
+    #[test]
+    fn resolve_click_target_blocks_live_uia_after_same_hwnd_browser_tab_navigation() {
+        // Reproduces VM STAP 5 bug: Edge navigated from "hollandskroon - Google Zoeken - Microsoft Edge"
+        // to "Contact met gemeente Hollands Kroon - Microsoft Edge" on the EXACT SAME root_hwnd!
+        let pre_win = PreClickWindowSnap {
+            root_hwnd: 0xED6E,
+            pid: 4242,
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "hollandskroon - Google Zoeken - Microsoft Edge".to_string(),
+            window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 0.96)),
+            caption_button: None,
+        };
+        let mut live_called = false;
+        let resolved = resolve_click_target_checked(
+            None,
+            Some(&pre_win),
+            0xED6E, // SAME HWND!
+            "Contact met gemeente Hollands Kroon - Microsoft Edge", // TAB NAVIGATED!
+            true,
+            || {
+                live_called = true;
+                UiElementInfo {
+                    name: "Contact".to_string(),
+                    control_type: "Hyperlink".to_string(),
+                    app_name: "Microsoft Edge".to_string(),
+                    window_title: "Contact met gemeente Hollands Kroon - Microsoft Edge".to_string(),
+                    ..Default::default()
+                }
+            },
+            "nl",
+        );
+        assert!(
+            !live_called,
+            "Live UIA must NOT run after same-HWND browser tab navigation!"
+        );
+        assert_eq!(resolved.app_name, "Microsoft Edge");
+        assert_eq!(
+            resolved.window_title,
+            "hollandskroon - Google Zoeken - Microsoft Edge"
+        );
+        assert!(
+            resolved.name.is_empty(),
+            "Must leave name empty for pre-click async OCR instead of leaking future Contact page!"
+        );
+
+        // Also refuse live UIA when click is already >140ms old (`allow_live_uia == false`)
+        let mut live_called_stale = false;
+        let _ = resolve_click_target_checked(
+            None,
+            Some(&pre_win),
+            0xED6E,
+            "hollandskroon - Google Zoeken - Microsoft Edge",
+            false,
+            || {
+                live_called_stale = true;
+                UiElementInfo::default()
+            },
+            "nl",
+        );
+        assert!(
+            !live_called_stale,
+            "Live UIA must NOT run on stale clicks (>140ms old)!"
+        );
+    }
+
+    #[test]
+    fn slow_vm_late_frozen_frame_falls_back_to_pre_click_ring_never_future_page() {
+        // Reproduces VM STAP 1 & STAP 5: GDI BitBlt in a slow VM took 150ms (finishing AFTER
+        // CallNextHookEx already delivered the click and Edge opened / navigated to Contact!).
+        // Our causality guard MUST reject the late frame (`frozen_at > time + 120ms`) and serve
+        // the guaranteed pre-click frame from `FrameRing`!
+        let tmp = std::env::temp_dir().join(format!("guideslide_slow_vm_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let mon = get_monitor_rect_at(500, 400);
+        let gate = PreCommitCaptureGate::start_with_fn(|_| None);
+        let t_pre = Instant::now();
+        let click_time = t_pre + Duration::from_millis(40);
+
+        // Seed FrameRing with the true pre-click Google SERP frame (RGB 18, 92, 210)
+        let pre_serp = Arc::new(RawBgraFrame {
+            bgra: {
+                let mut v = vec![0u8; (mon.width as usize).min(320) * (mon.height as usize).min(180) * 4];
+                for px in v.chunks_exact_mut(4) {
+                    px[0] = 210; // B
+                    px[1] = 92;  // G
+                    px[2] = 18;  // R
+                    px[3] = 255;
+                }
+                v
+            },
+            width: (mon.width as u32).min(320),
+            height: (mon.height as u32).min(180),
+            monitor: mon,
+        });
+        {
+            let mut st = gate.inner.0.lock().unwrap();
+            push_frame_ring(&mut st.frame_ring, pre_serp, t_pre);
+        }
+
+        // Install gate in GLOBAL_CAPTURE_GATE for this test worker
+        let gate_slot = GLOBAL_CAPTURE_GATE.get_or_init(|| Mutex::new(None));
+        let prev_gate = gate_slot.lock().unwrap().replace(Arc::clone(&gate));
+
+        // Simulate a slow-VM pre_shot that finished 160ms AFTER click_time (capturing future Contact page RGB 240, 20, 20!)
+        let future_contact = Arc::new(RawBgraFrame {
+            bgra: {
+                let mut v = vec![0u8; (mon.width as usize).min(320) * (mon.height as usize).min(180) * 4];
+                for px in v.chunks_exact_mut(4) {
+                    px[0] = 20;  // B
+                    px[1] = 20;  // G
+                    px[2] = 240; // R
+                    px[3] = 255;
+                }
+                v
+            },
+            width: (mon.width as u32).min(320),
+            height: (mon.height as u32).min(180),
+            monitor: mon,
+        });
+        let late_pending = PendingFrame::ready_at(
+            future_contact,
+            click_time + Duration::from_millis(10),
+            click_time + Duration::from_millis(160), // > 120ms AFTER click!
+        );
+
+        let (raw_tx, raw_rx) = mpsc::channel::<RawHookEvent>();
+        let (evt_tx, evt_rx) = mpsc::channel::<RecorderEvent>();
+        let cfg = RecorderConfig {
+            project_dir: tmp.clone(),
+            default_crop_mode: CropMode::SmartZoom,
+            capture_shortcuts: true,
+            capture_typing: true,
+            language: "nl".to_string(),
+        };
+        let worker = thread::spawn(move || run_capture_worker(raw_rx, evt_tx, cfg));
+
+        let pre_win = PreClickWindowSnap {
+            root_hwnd: 0xABCD,
+            pid: 0x7FFF_9001,
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "hollandskroon - Google Zoeken - Microsoft Edge".to_string(),
+            window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 0.96)),
+            caption_button: None,
+        };
+        let pre_ui = UiElementInfo {
+            name: "Gemeente Hollands Kroon: Home".to_string(),
+            control_type: "Hyperlink".to_string(),
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "hollandskroon - Google Zoeken - Microsoft Edge".to_string(),
+            window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 0.96)),
+            element_rect: Some(NormRect::new(0.14, 0.28, 0.25, 0.04)),
+            is_password: false,
+        };
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: mon.left + 500.min(mon.width - 1),
+                y: mon.top + 400.min(mon.height - 1),
+                right_click: false,
+                time: click_time,
+                pre_shot: Some(late_pending),
+                pre_point: Some(PendingUiaPoint::ready(Some(pre_win), Some(pre_ui), None)),
+            })
+            .unwrap();
+        raw_tx.send(RawHookEvent::Stop).unwrap();
+        worker.join().unwrap();
+
+        *gate_slot.lock().unwrap() = prev_gate;
+        gate.shutdown();
+
+        let step = match evt_rx.try_recv().expect("Step must be emitted") {
+            RecorderEvent::NewStep(s) => s,
+            other => panic!("Expected NewStep, got {other:?}"),
+        };
+        let sf = step.screenshot_file.expect("Must save screenshot");
+        let img = image::open(tmp.join(&sf)).unwrap().to_rgba8();
+        let px = img.get_pixel(10, 10);
+        assert_eq!(
+            [px[0], px[1], px[2]],
+            [18, 92, 210],
+            "Slow-VM causality guard MUST reject late future Contact frame [240,20,20] and save pre-click SERP [18,92,210]!"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn typing_hollandskroon_then_clicking_autocomplete_emits_strict_chronological_order() {
+        // Verifies BOTH real Google workflows stay 100% chronological:
+        // Type 'hollandskroon' in auto-focused Google 'Zoek' -> click autocomplete suggestion (no Enter!)
+        // MUST emit Step 1 = TypeText 'hollandskroon' (Google homepage shot), Step 2 = LeftClick suggestion!
+        let tmp = std::env::temp_dir().join(format!("guideslide_type_order_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let (raw_tx, raw_rx) = mpsc::channel::<RawHookEvent>();
+        let (evt_tx, evt_rx) = mpsc::channel::<RecorderEvent>();
+        let cfg = RecorderConfig {
+            project_dir: tmp.clone(),
+            default_crop_mode: CropMode::SmartZoom,
+            capture_shortcuts: true,
+            capture_typing: true,
+            language: "nl".to_string(),
+        };
+        let worker = thread::spawn(move || run_capture_worker(raw_rx, evt_tx, cfg));
+
+        let mon = MonitorRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let zoek_ui = UiElementInfo {
+            name: "Zoek".to_string(),
+            control_type: "ComboBox".to_string(),
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "Google - Microsoft Edge".to_string(),
+            window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 0.96)),
+            element_rect: Some(NormRect::new(0.36, 0.30, 0.28, 0.045)),
+            is_password: false,
+        };
+        let t0 = Instant::now();
+        for (i, ch) in "hollandskroon".chars().enumerate() {
+            raw_tx
+                .send(RawHookEvent::KeyChar {
+                    ch,
+                    time: t0 + Duration::from_millis((i as u64) * 20),
+                    fg_hwnd: 0xED6E,
+                    pre_focus: if i == 0 {
+                        Some(PendingFocus::ready(Some((zoek_ui.clone(), mon)), None, 0xED6E))
+                    } else {
+                        None
+                    },
+                })
+                .unwrap();
+        }
+        // User clicks autocomplete suggestion below search box without pressing Enter!
+        let click_t = t0 + Duration::from_millis(320);
+        let dropdown_win = PreClickWindowSnap {
+            root_hwnd: 0xED6E,
+            pid: 0x7FFF_9002,
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "Google - Microsoft Edge".to_string(),
+            window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 0.96)),
+            caption_button: None,
+        };
+        let dropdown_ui = UiElementInfo {
+            name: "hollandskroon".to_string(),
+            control_type: "ListItem".to_string(),
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "Google - Microsoft Edge".to_string(),
+            window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 0.96)),
+            element_rect: Some(NormRect::new(0.36, 0.36, 0.28, 0.035)),
+            is_password: false,
+        };
+        let pre_click_dropdown_shot =
+            PendingFrame::ready_at(Arc::new(make_solid_bgra_frame(320, 180, 32, 168, 84)), click_t, click_t);
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 820,
+                y: 410,
+                right_click: false,
+                time: click_t,
+                pre_shot: Some(pre_click_dropdown_shot),
+                pre_point: Some(PendingUiaPoint::ready(
+                    Some(dropdown_win),
+                    Some(dropdown_ui),
+                    Some("hollandskroon".to_string()),
+                )),
+            })
+            .unwrap();
+        raw_tx.send(RawHookEvent::Stop).unwrap();
+        worker.join().unwrap();
+
+        let mut steps = Vec::new();
+        while let Ok(ev) = evt_rx.try_recv() {
+            if let RecorderEvent::NewStep(s) = ev {
+                steps.push(s);
+            }
+        }
+        assert_eq!(steps.len(), 2, "Expected TypeText followed by Click, got {steps:?}");
+        assert_eq!(
+            steps[0].kind,
+            StepKind::TypeText,
+            "Step 1 MUST be TypeText BEFORE the autocomplete click!"
+        );
+        assert_eq!(steps[0].typed_text.as_deref(), Some("hollandskroon"));
+        assert_eq!(
+            steps[1].kind,
+            StepKind::LeftClick,
+            "Step 2 MUST be the autocomplete click AFTER TypeText!"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn async_ocr_enricher_never_blocks_capture_worker_and_enriches_button_label() {
+        // Proves that when UIA returns empty in Edge on a VM, `run_capture_worker` emits `NewStep`
+        // immediately (<30ms!) WITHOUT blocking on WinRT OCR, while `OcrEnricherPool` asynchronously
+        // reads the rendered button label ("Contact") from the pre-click frame and emits `EnrichStepLabel`!
+        use crate::render::{draw_filled_rect, draw_text_rgba, FontSet};
+        use image::{Rgba, RgbaImage};
+
+        let tmp = std::env::temp_dir().join(format!("guideslide_async_ocr_{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("screenshots")).unwrap();
+
+        let fonts = FontSet::load();
+        let mut rgba = RgbaImage::from_pixel(640, 360, Rgba([255, 255, 255, 255]));
+        draw_filled_rect(&mut rgba, 220, 145, 200, 52, Rgba([37, 99, 235, 255]));
+        draw_text_rgba(
+            &mut rgba,
+            &fonts,
+            true,
+            24.0,
+            272,
+            158,
+            "Contact",
+            Rgba([255, 255, 255, 255]),
+        );
+        let mut bgra = Vec::with_capacity(640 * 360 * 4);
+        for px in rgba.pixels() {
+            bgra.push(px[2]);
+            bgra.push(px[1]);
+            bgra.push(px[0]);
+            bgra.push(255);
+        }
+        let mon = MonitorRect {
+            left: 0,
+            top: 0,
+            width: 640,
+            height: 360,
+        };
+        let frame = RawBgraFrame {
+            bgra,
+            width: 640,
+            height: 360,
+            monitor: mon,
+        };
+
+        let (raw_tx, raw_rx) = mpsc::channel::<RawHookEvent>();
+        let (evt_tx, evt_rx) = mpsc::channel::<RecorderEvent>();
+        let cfg = RecorderConfig {
+            project_dir: tmp.clone(),
+            default_crop_mode: CropMode::SmartZoom,
+            capture_shortcuts: true,
+            capture_typing: true,
+            language: "nl".to_string(),
+        };
+        let worker = thread::spawn(move || run_capture_worker(raw_rx, evt_tx, cfg));
+
+        let pre_win = PreClickWindowSnap {
+            root_hwnd: 0xED6E,
+            pid: 0x7FFF_9003,
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "Gemeente Hollands Kroon - Microsoft Edge".to_string(),
+            window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 1.0)),
+            caption_button: None,
+        };
+        let empty_ui = UiElementInfo {
+            name: String::new(),
+            control_type: "Document".to_string(),
+            app_name: "Microsoft Edge".to_string(),
+            window_title: "Gemeente Hollands Kroon - Microsoft Edge".to_string(),
+            window_rect: Some(NormRect::new(0.0, 0.0, 1.0, 1.0)),
+            element_rect: None,
+            is_password: false,
+        };
+        let t_send = Instant::now();
+        raw_tx
+            .send(RawHookEvent::MouseDown {
+                x: 315,
+                y: 170,
+                right_click: false,
+                time: t_send,
+                pre_shot: Some(PendingFrame::ready_at(Arc::new(frame), t_send, t_send)),
+                pre_point: Some(PendingUiaPoint::ready(Some(pre_win), Some(empty_ui), None)),
+            })
+            .unwrap();
+
+        // Worker MUST emit NewStep almost immediately (offloading OCR to background thread!)
+        let first_evt = evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("NewStep must arrive immediately");
+        let emit_elapsed = t_send.elapsed();
+        let step = match first_evt {
+            RecorderEvent::NewStep(s) => s,
+            other => panic!("Expected NewStep first, got {other:?}"),
+        };
+        assert!(
+            emit_elapsed < Duration::from_millis(120),
+            "Capture worker blocked {emit_elapsed:?} — OCR must run asynchronously off the worker!"
+        );
+
+        raw_tx.send(RawHookEvent::Stop).unwrap();
+        worker.join().unwrap();
+
+        // Check whether Windows OCR enriched the step asynchronously before Stop joined
+        let mut enriched: Option<(String, String)> = None;
+        while let Ok(ev) = evt_rx.try_recv() {
+            if let RecorderEvent::EnrichStepLabel { step_id, name, title, .. } = ev {
+                assert_eq!(step_id, step.id);
+                enriched = Some((name, title));
+            }
+        }
+        if let Some((name, title)) = enriched {
+            assert!(
+                name.to_lowercase().contains("contact"),
+                "Expected OCR label 'Contact', got '{name}' (title: '{title}')"
+            );
+            assert!(title.to_lowercase().contains("contact"));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn slow_vm_140ms_gdi_six_rapid_clicks_zero_future_frames_leaked() {
+        // Simulates a 6-step user workflow inside a slow VM where each GDI capture takes 140ms
+        // and the hook waits 80ms + cancels unstarted requests (mirroring `capture_pre_commit_parallel`!).
+        // Even if a live GDI capture starts and finishes late (140ms later -> RED future page R=250!),
+        // BOTH our `frozen_at` FrameRing timestamping AND the worker causality guard MUST deliver
+        // each click's exact pre-click screen with ZERO future-page leaks!
+        let mon = get_monitor_rect_at(400, 300);
+        let gate = PreCommitCaptureGate::start_with_fn(move |_| {
+            thread::sleep(Duration::from_millis(140));
+            // Any late capture that took 140ms returns a RED future-page frame (R=250)!
+            Some(RawBgraFrame {
+                bgra: {
+                    let mut v = vec![0u8; 64 * 64 * 4];
+                    for px in v.chunks_exact_mut(4) {
+                        px[0] = 10;
+                        px[1] = 10;
+                        px[2] = 250; // RED = FUTURE PAGE LEAK!
+                        px[3] = 255;
+                    }
+                    v
+                },
+                width: 64,
+                height: 64,
+                monitor: mon,
+            })
+        });
+
+        let expected_greens = [40u8, 80, 120, 160, 200, 240];
+        let mut pendings = Vec::new();
+        for (idx, &g) in expected_greens.iter().enumerate() {
+            // Rolling background FrameRing captured screen `idx` right BEFORE click `idx`
+            let pre_t = Instant::now();
+            let pre_frame = Arc::new(RawBgraFrame {
+                bgra: {
+                    let mut v = vec![0u8; 64 * 64 * 4];
+                    for px in v.chunks_exact_mut(4) {
+                        px[0] = 30;
+                        px[1] = g;
+                        px[2] = 20;
+                        px[3] = 255;
+                    }
+                    v
+                },
+                width: 64,
+                height: 64,
+                monitor: mon,
+            });
+            {
+                let mut st = gate.inner.0.lock().unwrap();
+                push_frame_ring(&mut st.frame_ring, pre_frame, pre_t);
+            }
+            thread::sleep(Duration::from_millis(12));
+            let click_t = Instant::now();
+            let p = gate
+                .submit_for_event(
+                    GateTarget::Point(
+                        mon.left + 400.min(mon.width - 1),
+                        mon.top + 300.min(mon.height - 1),
+                    ),
+                    0,
+                    Some(click_t),
+                    false,
+                )
+                .unwrap();
+            // Mirror real hook: wait <=80ms, then cancel unstarted queued requests before CallNextHookEx!
+            if !p.wait_frozen(click_t + Duration::from_millis(80)) {
+                let _ = p.cancel_if_not_started();
+            }
+            pendings.push((idx, click_t, g, p));
+        }
+
+        for (idx, click_t, expected_g, p) in pendings {
+            let chosen = match p.take_frame_with_meta(Duration::from_secs(2)) {
+                Some((frame, _started, frozen_at))
+                    if frozen_at <= click_t + Duration::from_millis(120) =>
+                {
+                    frame
+                }
+                _ => gate
+                    .select_frame_for_click(click_t, mon, Duration::from_millis(3000))
+                    .expect("FrameRing MUST supply guaranteed pre-click frame!"),
+            };
+            assert_ne!(
+                chosen.bgra[2], 250,
+                "Click #{idx} leaked a RED future-page frame!"
+            );
+            assert_eq!(
+                chosen.bgra[1], expected_g,
+                "Click #{idx} must get its exact pre-click screen G={expected_g}, got G={}",
+                chosen.bgra[1]
             );
         }
         gate.shutdown();

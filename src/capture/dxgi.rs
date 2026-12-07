@@ -12,6 +12,17 @@
 
 use std::sync::OnceLock;
 
+/// Result of a single non-blocking DXGI GPU pump tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DxgiPumpStatus {
+    /// DWM presented a new desktop frame and `latest_gpu` was refreshed.
+    DesktopUpdated,
+    /// DXGI is healthy and active, but no new desktop pixels changed this tick.
+    Unchanged,
+    /// DXGI Desktop Duplication is unavailable or in cooldown (e.g. VM/RDP/basic display) -> use GDI!
+    Unavailable,
+}
+
 /// Pure, unit-testable helper validating whether a DXGI `AcquireNextFrame` metadata tuple
 /// represents a populated desktop image (vs a cursor-only update that would yield an all-black frame).
 pub fn dxgi_frame_has_desktop_image(last_present_time: i64, accumulated_frames: u32) -> bool {
@@ -134,7 +145,7 @@ pub fn convert_rgba16f_to_bgra8(src: &[u8], width: usize, height: usize, pitch: 
 mod imp {
     use super::{
         convert_r10g10b10a2_to_bgra8, convert_rgba16f_to_bgra8, convert_rgba8_to_bgra8,
-        dxgi_frame_has_desktop_image,
+        dxgi_frame_has_desktop_image, DxgiPumpStatus,
     };
     use crate::capture::screen::{MonitorRect, RawBgraFrame};
     use std::collections::HashMap;
@@ -235,6 +246,7 @@ mod imp {
         dupl: IDXGIOutputDuplication,
         surfaces: Option<SurfacePair>,
         has_valid_frame: bool,
+        consecutive_no_frame: u32,
         last_pump_at: Option<Instant>,
         expected_w: u32,
         expected_h: u32,
@@ -350,6 +362,7 @@ mod imp {
                     dupl,
                     surfaces: None,
                     has_valid_frame: false,
+                    consecutive_no_frame: 0,
                     last_pump_at: None,
                     expected_w: monitor.width as u32,
                     expected_h: monitor.height as u32,
@@ -497,6 +510,7 @@ mod imp {
                     }
                 }
                 if !self.has_valid_frame {
+                    self.consecutive_no_frame = self.consecutive_no_frame.saturating_add(1);
                     return Err(DxgiCaptureError::NoFrameYet);
                 }
             } else {
@@ -524,6 +538,7 @@ mod imp {
             let Some(ref s) = self.surfaces else {
                 return Err(DxgiCaptureError::NoFrameYet);
             };
+            self.consecutive_no_frame = 0;
             unsafe {
                 self.context.CopyResource(&s.staging, &s.latest_gpu);
                 self.context.Flush();
@@ -623,7 +638,7 @@ mod imp {
                     }
                     Err(e) => {
                         self.failed_until
-                            .insert(key, Instant::now() + Duration::from_secs(10));
+                            .insert(key, Instant::now() + Duration::from_secs(30));
                         return Err(e);
                     }
                 }
@@ -633,18 +648,34 @@ mod imp {
                 .ok_or(DxgiCaptureError::Unsupported("missing entry"))
         }
 
-        fn pump_once(&mut self, monitor: MonitorRect, timeout_ms: u32) -> bool {
+        fn is_in_cooldown(&self, monitor: MonitorRect) -> bool {
+            let key = MonitorKey::from(monitor);
+            self.failed_until
+                .get(&key)
+                .is_some_and(|&until| Instant::now() < until)
+        }
+
+        fn pump_once_status(&mut self, monitor: MonitorRect, timeout_ms: u32) -> DxgiPumpStatus {
             let key = MonitorKey::from(monitor);
             let Ok(dupl) = self.ensure_duplicator(monitor) else {
-                return false;
+                return DxgiPumpStatus::Unavailable;
             };
             match dupl.poll_into_latest_gpu(timeout_ms) {
-                Ok(_) => true,
+                Ok(PollOutcome::DesktopUpdated) => {
+                    dupl.consecutive_no_frame = 0;
+                    DxgiPumpStatus::DesktopUpdated
+                }
+                Ok(PollOutcome::PointerOnly | PollOutcome::Timeout) => DxgiPumpStatus::Unchanged,
                 Err(DxgiCaptureError::AccessLost) => {
                     self.monitors.remove(&key);
-                    false
+                    DxgiPumpStatus::Unavailable
                 }
-                Err(_) => false,
+                Err(_) => {
+                    self.monitors.remove(&key);
+                    self.failed_until
+                        .insert(key, Instant::now() + Duration::from_secs(30));
+                    DxgiPumpStatus::Unavailable
+                }
             }
         }
 
@@ -664,8 +695,28 @@ mod imp {
                 dupl.freeze_for_readback()
             };
             if let Err(e) = freeze_res {
-                if matches!(e, DxgiCaptureError::AccessLost) {
-                    self.monitors.remove(&key);
+                match e {
+                    DxgiCaptureError::AccessLost => {
+                        self.monitors.remove(&key);
+                    }
+                    DxgiCaptureError::NoFrameYet => {
+                        let drop_broken = self
+                            .monitors
+                            .get(&key)
+                            .is_some_and(|d| d.consecutive_no_frame >= 2);
+                        if drop_broken {
+                            // VM virtual display drivers can succeed DuplicateOutput yet never deliver frames;
+                            // put into 30s cooldown so GDI kicks in at 0ms overhead instead of burning 24ms/click!
+                            self.monitors.remove(&key);
+                            self.failed_until
+                                .insert(key, Instant::now() + Duration::from_secs(30));
+                        }
+                    }
+                    DxgiCaptureError::Unsupported(_) | DxgiCaptureError::Api(_) => {
+                        self.monitors.remove(&key);
+                        self.failed_until
+                            .insert(key, Instant::now() + Duration::from_secs(30));
+                    }
                 }
                 return Err(e);
             }
@@ -700,9 +751,17 @@ mod imp {
 
     /// Background live pump tick: keeps `latest_gpu` continuously up-to-date (~0.2ms GPU-only copy,
     /// zero CPU readback) whenever DWM presents a frame (like opening a right-click menu!).
-    pub fn pump_monitor_gpu(monitor: MonitorRect, timeout_ms: u32) -> bool {
+    pub fn pump_monitor_gpu_status(monitor: MonitorRect, timeout_ms: u32) -> DxgiPumpStatus {
         if let Ok(mut p) = pool().lock() {
-            p.pump_once(monitor, timeout_ms)
+            p.pump_once_status(monitor, timeout_ms)
+        } else {
+            DxgiPumpStatus::Unavailable
+        }
+    }
+
+    pub fn is_monitor_in_cooldown(monitor: MonitorRect) -> bool {
+        if let Ok(p) = pool().try_lock() {
+            p.is_in_cooldown(monitor)
         } else {
             false
         }
@@ -730,11 +789,21 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{capture_monitor_two_stage, pump_monitor_gpu, shutdown_pool};
+pub use imp::{
+    capture_monitor_two_stage, is_monitor_in_cooldown, pump_monitor_gpu_status, shutdown_pool,
+};
 
 #[cfg(not(windows))]
-pub fn pump_monitor_gpu(_monitor: crate::capture::screen::MonitorRect, _timeout_ms: u32) -> bool {
-    false
+pub fn pump_monitor_gpu_status(
+    _monitor: crate::capture::screen::MonitorRect,
+    _timeout_ms: u32,
+) -> DxgiPumpStatus {
+    DxgiPumpStatus::Unavailable
+}
+
+#[cfg(not(windows))]
+pub fn is_monitor_in_cooldown(_monitor: crate::capture::screen::MonitorRect) -> bool {
+    true
 }
 
 #[cfg(not(windows))]

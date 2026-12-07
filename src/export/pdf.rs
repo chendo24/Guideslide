@@ -612,9 +612,20 @@ fn take_wrapped_with_ellipsis(lines: Vec<String>, max_lines: usize) -> Vec<Strin
         return lines;
     }
     let mut out: Vec<String> = lines.into_iter().take(max_lines).collect();
-    if let Some(last) = out.last_mut() {
+    if let Some((last, init)) = out.split_last_mut() {
         let trimmed = last.trim_end_matches(|c: char| c.is_whitespace() || c == '…' || c == '.');
-        *last = format!("{trimmed}…");
+        // If truncation cut inside a single-quoted label (e.g. "Klik op 'Bekijk de planning per dorp"),
+        // cleanly close the quote after the ellipsis ("…'")!
+        let odd_single_quotes = init
+            .iter()
+            .map(|l| l.chars().filter(|&c| c == '\'').count())
+            .sum::<usize>()
+            + trimmed.chars().filter(|&c| c == '\'').count();
+        if odd_single_quotes % 2 == 1 {
+            *last = format!("{trimmed}…'");
+        } else {
+            *last = format!("{trimmed}…");
+        }
     }
     out
 }
@@ -740,6 +751,18 @@ mod tests {
         assert!(bytes.contains(&0x95)); // •
         assert!(bytes.contains(&0xE9)); // é
         assert!(bytes.contains(&0xEB)); // ë
+    }
+
+    #[test]
+    fn truncated_quoted_pdf_title_preserves_closing_quote() {
+        let wrapped = wrap_pdf_lines("Klik op 'Bekijk de planning per dorp in Hollands Kroon'", 13.0, 220.0, true);
+        let fit = take_wrapped_with_ellipsis(wrapped, 1);
+        assert_eq!(fit.len(), 1);
+        assert!(
+            fit[0].ends_with("…'"),
+            "Expected closing quote after ellipsis, got: {}",
+            fit[0]
+        );
     }
 
     #[test]

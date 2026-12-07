@@ -483,12 +483,19 @@ fn is_generic_column_cell_name(name: &str) -> bool {
 }
 
 pub(crate) fn sanitize_uia_name(raw: &str) -> String {
-    let mut cleaned = raw
-        .replace('\r', " ")
-        .replace('\n', " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    // Strip Private Use Area icon-font glyphs (FontAwesome / Segoe Fluent Icons / web button arrows)
+    // and normalize whitespace cleanly before removing noisy status suffixes.
+    let filtered: String = raw
+        .chars()
+        .map(|c| {
+            if ('\u{E000}'..='\u{F8FF}').contains(&c) || matches!(c, '\r' | '\n' | '\u{00A0}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut cleaned = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
 
     // Strip Chromium/Edge/Brave & Windows 11 Taskbar/Explorer noisy status suffixes (case-insensitive)
     let low = cleaned.to_lowercase();
@@ -543,18 +550,30 @@ pub(crate) fn sanitize_uia_name(raw: &str) -> String {
         }
     }
 
-    let mut trimmed = cleaned.trim().trim_end_matches(['-', '–', '—', ',']).trim().to_string();
+    let mut trimmed = cleaned
+        .trim()
+        .trim_end_matches([
+            '-', '–', '—', ',', '→', '➜', '➔', '⟶', '›', '»', '▸', '▶', '▾', '▼', '↗', '↘', '←',
+        ])
+        .trim()
+        .to_string();
     // Strip bare trailing Windows 11 taskbar " pinned" / " vastgemaakt" suffix (e.g. "Microsoft Edge pinned")
     for trail in [" pinned", " Pinned", " vastgemaakt", " Vastgemaakt"] {
         if let Some(base) = trimmed.strip_suffix(trail) {
-            let b = base.trim().trim_end_matches(['-', '–', '—', ',']).trim();
+            let b = base
+                .trim()
+                .trim_end_matches([
+                    '-', '–', '—', ',', '→', '➜', '➔', '⟶', '›', '»', '▸', '▶', '▾', '▼', '↗', '↘',
+                    '←',
+                ])
+                .trim();
             if !b.is_empty() {
                 trimmed = b.to_string();
                 break;
             }
         }
     }
-    let cleaned = trimmed;
+    let cleaned = trimmed.trim().to_string();
 
     // Cap overly verbose web ARIA labels cleanly
     let chars: Vec<char> = cleaned.chars().collect();
@@ -720,6 +739,19 @@ mod tests {
         assert_eq!(
             sanitize_uia_name("GitHub - Memory usage"),
             "GitHub"
+        );
+        // Strip trailing icon-font PUA glyphs & decorative button arrows (fixes "'Bekijk de planning per dorp '")
+        assert_eq!(
+            sanitize_uia_name("Bekijk de planning per dorp →"),
+            "Bekijk de planning per dorp"
+        );
+        assert_eq!(
+            sanitize_uia_name("Bekijk de planning per dorp \u{E900}"),
+            "Bekijk de planning per dorp"
+        );
+        assert_eq!(
+            sanitize_uia_name("Volgende ›"),
+            "Volgende"
         );
     }
 }

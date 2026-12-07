@@ -312,44 +312,74 @@ fn looks_like_truncated_prose_label(s: &str) -> bool {
     false
 }
 
-/// Fast local OCR lookup tightly cropped around a single click point `(nx, ny)` (~20-40ms).
-/// Used as a live recording fallback ONLY when Windows UI Automation returns empty or a generic
-/// browser `Document`/`Pane` container (e.g. GitHub repo links or web buttons).
-/// Strictly clips the OCR region inside `window_rect` (never bleeds into background windows!)
-/// and requires the click to physically hit the label (or sit immediately beside an icon on the same row).
-#[cfg(windows)]
-#[allow(dead_code)]
-pub fn quick_ocr_label_at(
-    shot: &RgbaImage,
-    nx: f32,
-    ny: f32,
-    window_rect: Option<NormRect>,
-) -> Option<(String, Option<NormRect>)> {
-    let (img_w, img_h) = shot.dimensions();
-    quick_ocr_label_from_cropper(img_w, img_h, nx, ny, window_rect, |x0, y0, cw, ch| {
-        Some(imageops::crop_imm(shot, x0, y0, cw, ch).to_image())
-    })
+/// Lightweight pre-cropped ~340x84px RGBA tile extracted in ~0.03ms from a `RawBgraFrame`
+/// so slow WinRT `Windows.Media.Ocr` recognition runs completely OFF `run_capture_worker`!
+#[derive(Debug, Clone)]
+pub struct QuickOcrTile {
+    pub tile: RgbaImage,
+    pub img_w: u32,
+    pub img_h: u32,
+    pub x0: u32,
+    pub y0: u32,
+    pub cx_px: i32,
+    pub cy_px: i32,
+    pub dpi_scale: f32,
 }
 
-/// Zero-swizzle variant of `quick_ocr_label_at` that decodes ONLY the tiny cropped tile directly
-/// from a `RawBgraFrame` (~0.05ms instead of swizzling all 33MB of a 4K frame!).
-#[cfg(windows)]
-pub fn quick_ocr_label_at_bgra(
-    bgra: &[u8],
-    img_w: u32,
-    img_h: u32,
-    nx: f32,
-    ny: f32,
-    window_rect: Option<NormRect>,
-) -> Option<(String, Option<NormRect>)> {
-    let expected = (img_w as usize)
-        .checked_mul(img_h as usize)?
-        .checked_mul(4)?;
-    if bgra.len() < expected {
-        return None;
-    }
-    let stride = (img_w as usize) * 4;
-    quick_ocr_label_from_cropper(img_w, img_h, nx, ny, window_rect, |x0, y0, cw, ch| {
+impl QuickOcrTile {
+    /// Extracts ONLY the tiny ~340x84px tile around `(nx, ny)` (strictly clipped inside `window_rect`)
+    /// directly from raw BGRA pixels without touching the rest of a 4K frame (~0.03ms!).
+    pub fn extract_from_bgra(
+        bgra: &[u8],
+        img_w: u32,
+        img_h: u32,
+        nx: f32,
+        ny: f32,
+        window_rect: Option<NormRect>,
+    ) -> Option<Self> {
+        if img_w < 32 || img_h < 32 {
+            return None;
+        }
+        let expected = (img_w as usize)
+            .checked_mul(img_h as usize)?
+            .checked_mul(4)?;
+        if bgra.len() < expected {
+            return None;
+        }
+        let dpi_scale = (img_w as f32 / 1920.0).clamp(1.0, 2.5);
+        let cx_px = (nx.clamp(0.0, 1.0) * img_w as f32).round() as i32;
+        let cy_px = (ny.clamp(0.0, 1.0) * img_h as f32).round() as i32;
+
+        // Strictly bound the OCR crop inside the clicked window so background windows can NEVER leak in!
+        let (min_x_bound, min_y_bound, max_x_bound, max_y_bound) = if let Some(wr) = window_rect {
+            let wx0 = (wr.x * img_w as f32).floor().clamp(0.0, (img_w - 1) as f32) as i32;
+            let wy0 = (wr.y * img_h as f32).floor().clamp(0.0, (img_h - 1) as f32) as i32;
+            let wx1 = ((wr.x + wr.w) * img_w as f32)
+                .ceil()
+                .clamp((wx0 + 1) as f32, img_w as f32) as i32;
+            let wy1 = ((wr.y + wr.h) * img_h as f32)
+                .ceil()
+                .clamp((wy0 + 1) as f32, img_h as f32) as i32;
+            (wx0, wy0, wx1, wy1)
+        } else {
+            (0, 0, img_w as i32, img_h as i32)
+        };
+
+        let half_w = (170.0 * dpi_scale).round() as i32;
+        let half_h = (42.0 * dpi_scale).round() as i32;
+        let bx0 = (cx_px - half_w).clamp(min_x_bound, max_x_bound);
+        let by0 = (cy_px - half_h).clamp(min_y_bound, max_y_bound);
+        let bx1 = (cx_px + half_w).clamp(bx0, max_x_bound);
+        let by1 = (cy_px + half_h).clamp(by0, max_y_bound);
+        let cw = (bx1 - bx0) as u32;
+        let ch = (by1 - by0) as u32;
+        if cw < 16 || ch < 12 {
+            return None;
+        }
+        let x0 = bx0 as u32;
+        let y0 = by0 as u32;
+
+        let stride = (img_w as usize) * 4;
         let mut out = vec![0u8; (cw as usize) * (ch as usize) * 4];
         for row in 0..ch as usize {
             let src_off = (y0 as usize + row) * stride + (x0 as usize) * 4;
@@ -363,69 +393,76 @@ pub fn quick_ocr_label_at_bgra(
                 d[3] = 255;
             }
         }
-        RgbaImage::from_raw(cw, ch, out)
-    })
+        let tile = RgbaImage::from_raw(cw, ch, out)?;
+        Some(Self {
+            tile,
+            img_w,
+            img_h,
+            x0,
+            y0,
+            cx_px,
+            cy_px,
+            dpi_scale,
+        })
+    }
+}
+
+/// Persistent WinRT `OcrEngine` session owned by the background `OcrEnricher` worker thread
+/// so live recording NEVER pays WinRT COM / language-pack activation cost per click!
+#[cfg(windows)]
+pub struct QuickOcrSession {
+    engine: Option<windows::Media::Ocr::OcrEngine>,
 }
 
 #[cfg(windows)]
-fn quick_ocr_label_from_cropper(
-    img_w: u32,
-    img_h: u32,
-    nx: f32,
-    ny: f32,
-    window_rect: Option<NormRect>,
-    crop_rgba: impl FnOnce(u32, u32, u32, u32) -> Option<RgbaImage>,
-) -> Option<(String, Option<NormRect>)> {
-    if img_w < 32 || img_h < 32 {
-        return None;
+impl QuickOcrSession {
+    pub fn new() -> Self {
+        Self {
+            engine: create_ocr_engine().ok(),
+        }
     }
-    let engine = create_ocr_engine().ok()?;
-    let dpi_scale = (img_w as f32 / 1920.0).clamp(1.0, 2.5);
-    let cx_px = (nx.clamp(0.0, 1.0) * img_w as f32).round() as i32;
-    let cy_px = (ny.clamp(0.0, 1.0) * img_h as f32).round() as i32;
 
-    // Strictly bound the OCR crop inside the clicked window so background windows can NEVER leak in!
-    let (min_x_bound, min_y_bound, max_x_bound, max_y_bound) = if let Some(wr) = window_rect {
-        let wx0 = (wr.x * img_w as f32).floor().clamp(0.0, (img_w - 1) as f32) as i32;
-        let wy0 = (wr.y * img_h as f32).floor().clamp(0.0, (img_h - 1) as f32) as i32;
-        let wx1 = ((wr.x + wr.w) * img_w as f32)
-            .ceil()
-            .clamp((wx0 + 1) as f32, img_w as f32) as i32;
-        let wy1 = ((wr.y + wr.h) * img_h as f32)
-            .ceil()
-            .clamp((wy0 + 1) as f32, img_h as f32) as i32;
-        (wx0, wy0, wx1, wy1)
-    } else {
-        (0, 0, img_w as i32, img_h as i32)
-    };
+    pub fn recognize_tile(&self, tile: &QuickOcrTile) -> Option<(String, Option<NormRect>)> {
+        let engine = self.engine.as_ref()?;
+        recognize_quick_ocr_tile_with_engine(engine, tile)
+    }
+}
 
-    let half_w = (170.0 * dpi_scale).round() as i32;
-    let half_h = (42.0 * dpi_scale).round() as i32;
-    let bx0 = (cx_px - half_w).clamp(min_x_bound, max_x_bound);
-    let by0 = (cy_px - half_h).clamp(min_y_bound, max_y_bound);
-    let bx1 = (cx_px + half_w).clamp(bx0, max_x_bound);
-    let by1 = (cy_px + half_h).clamp(by0, max_y_bound);
-    let cw = (bx1 - bx0) as u32;
-    let ch = (by1 - by0) as u32;
+#[cfg(not(windows))]
+pub struct QuickOcrSession;
+
+#[cfg(not(windows))]
+impl QuickOcrSession {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn recognize_tile(&self, _tile: &QuickOcrTile) -> Option<(String, Option<NormRect>)> {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn recognize_quick_ocr_tile_with_engine(
+    engine: &windows::Media::Ocr::OcrEngine,
+    tile: &QuickOcrTile,
+) -> Option<(String, Option<NormRect>)> {
+    let (cw, ch) = tile.tile.dimensions();
     if cw < 16 || ch < 12 {
         return None;
     }
-    let x0 = bx0 as u32;
-    let y0 = by0 as u32;
-
-    let cropped = crop_rgba(x0, y0, cw, ch)?;
     let scale = 2u32;
     let up = imageops::resize(
-        &cropped,
+        &tile.tile,
         cw * scale,
         ch * scale,
         imageops::FilterType::Triangle,
     );
 
-    let groups = run_ocr_groups(&engine, &up).ok()?;
-    let click_in_up_x = (cx_px as f32 - x0 as f32) * scale as f32;
-    let click_in_up_y = (cy_px as f32 - y0 as f32) * scale as f32;
-    let eff_scale = scale as f32 * dpi_scale;
+    let groups = run_ocr_groups(engine, &up).ok()?;
+    let click_in_up_x = (tile.cx_px as f32 - tile.x0 as f32) * scale as f32;
+    let click_in_up_y = (tile.cy_px as f32 - tile.y0 as f32) * scale as f32;
+    let eff_scale = scale as f32 * tile.dpi_scale;
     // Tight hit radius (~26px) + strict same-row check so clicking an icon-only button (e.g. `×`)
     // NEVER grabs random nearby text from another line!
     let (chosen, exact) = find_best_group_near_point(
@@ -462,17 +499,111 @@ fn quick_ocr_label_from_cropper(
     {
         return None;
     }
-    let pad_x = 6.0 * dpi_scale;
-    let pad_y = 4.0 * dpi_scale;
+    let pad_x = 6.0 * tile.dpi_scale;
+    let pad_y = 4.0 * tile.dpi_scale;
     let rect = NormRect::from_pixels(
-        (x0 as f32 + chosen.min_x / scale as f32 - pad_x).round() as i32,
-        (y0 as f32 + chosen.min_y / scale as f32 - pad_y).round() as i32,
+        (tile.x0 as f32 + chosen.min_x / scale as f32 - pad_x).round() as i32,
+        (tile.y0 as f32 + chosen.min_y / scale as f32 - pad_y).round() as i32,
         ((chosen.max_x - chosen.min_x) / scale as f32 + pad_x * 2.0).round() as i32,
         ((chosen.max_y - chosen.min_y) / scale as f32 + pad_y * 2.0).round() as i32,
-        img_w,
-        img_h,
+        tile.img_w,
+        tile.img_h,
     );
     Some((crate::model::truncate_str(&label, 52), rect))
+}
+
+/// Fast local OCR lookup tightly cropped around a single click point `(nx, ny)` (~20-40ms).
+/// Used as a live recording fallback ONLY when Windows UI Automation returns empty or a generic
+/// browser `Document`/`Pane` container (e.g. GitHub repo links or web buttons).
+/// Strictly clips the OCR region inside `window_rect` (never bleeds into background windows!)
+/// and requires the click to physically hit the label (or sit immediately beside an icon on the same row).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn quick_ocr_label_at(
+    shot: &RgbaImage,
+    nx: f32,
+    ny: f32,
+    window_rect: Option<NormRect>,
+) -> Option<(String, Option<NormRect>)> {
+    let (img_w, img_h) = shot.dimensions();
+    quick_ocr_label_from_cropper(img_w, img_h, nx, ny, window_rect, |x0, y0, cw, ch| {
+        Some(imageops::crop_imm(shot, x0, y0, cw, ch).to_image())
+    })
+}
+
+/// Zero-swizzle variant of `quick_ocr_label_at` that decodes ONLY the tiny cropped tile directly
+/// from a `RawBgraFrame` (~0.05ms instead of swizzling all 33MB of a 4K frame!).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn quick_ocr_label_at_bgra(
+    bgra: &[u8],
+    img_w: u32,
+    img_h: u32,
+    nx: f32,
+    ny: f32,
+    window_rect: Option<NormRect>,
+) -> Option<(String, Option<NormRect>)> {
+    let tile = QuickOcrTile::extract_from_bgra(bgra, img_w, img_h, nx, ny, window_rect)?;
+    let engine = create_ocr_engine().ok()?;
+    recognize_quick_ocr_tile_with_engine(&engine, &tile)
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+fn quick_ocr_label_from_cropper(
+    img_w: u32,
+    img_h: u32,
+    nx: f32,
+    ny: f32,
+    window_rect: Option<NormRect>,
+    crop_rgba: impl FnOnce(u32, u32, u32, u32) -> Option<RgbaImage>,
+) -> Option<(String, Option<NormRect>)> {
+    if img_w < 32 || img_h < 32 {
+        return None;
+    }
+    let engine = create_ocr_engine().ok()?;
+    let dpi_scale = (img_w as f32 / 1920.0).clamp(1.0, 2.5);
+    let cx_px = (nx.clamp(0.0, 1.0) * img_w as f32).round() as i32;
+    let cy_px = (ny.clamp(0.0, 1.0) * img_h as f32).round() as i32;
+
+    let (min_x_bound, min_y_bound, max_x_bound, max_y_bound) = if let Some(wr) = window_rect {
+        let wx0 = (wr.x * img_w as f32).floor().clamp(0.0, (img_w - 1) as f32) as i32;
+        let wy0 = (wr.y * img_h as f32).floor().clamp(0.0, (img_h - 1) as f32) as i32;
+        let wx1 = ((wr.x + wr.w) * img_w as f32)
+            .ceil()
+            .clamp((wx0 + 1) as f32, img_w as f32) as i32;
+        let wy1 = ((wr.y + wr.h) * img_h as f32)
+            .ceil()
+            .clamp((wy0 + 1) as f32, img_h as f32) as i32;
+        (wx0, wy0, wx1, wy1)
+    } else {
+        (0, 0, img_w as i32, img_h as i32)
+    };
+
+    let half_w = (170.0 * dpi_scale).round() as i32;
+    let half_h = (42.0 * dpi_scale).round() as i32;
+    let bx0 = (cx_px - half_w).clamp(min_x_bound, max_x_bound);
+    let by0 = (cy_px - half_h).clamp(min_y_bound, max_y_bound);
+    let bx1 = (cx_px + half_w).clamp(bx0, max_x_bound);
+    let by1 = (cy_px + half_h).clamp(by0, max_y_bound);
+    let cw = (bx1 - bx0) as u32;
+    let ch = (by1 - by0) as u32;
+    if cw < 16 || ch < 12 {
+        return None;
+    }
+    let x0 = bx0 as u32;
+    let y0 = by0 as u32;
+    let tile = QuickOcrTile {
+        tile: crop_rgba(x0, y0, cw, ch)?,
+        img_w,
+        img_h,
+        x0,
+        y0,
+        cx_px,
+        cy_px,
+        dpi_scale,
+    };
+    recognize_quick_ocr_tile_with_engine(&engine, &tile)
 }
 
 #[cfg(not(windows))]
