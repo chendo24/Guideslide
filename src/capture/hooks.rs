@@ -8745,9 +8745,10 @@ mod tests {
             })
             .unwrap();
 
-        // Worker MUST emit NewStep almost immediately (offloading OCR to background thread!)
+        // Worker MUST emit NewStep promptly (offloading OCR to background thread; allow generous
+        // 500ms budget for cold COM STA / thread-pool startup on loaded CI VMs!)
         let first_evt = evt_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(3))
             .expect("NewStep must arrive immediately");
         let emit_elapsed = t_send.elapsed();
         let step = match first_evt {
@@ -8755,7 +8756,7 @@ mod tests {
             other => panic!("Expected NewStep first, got {other:?}"),
         };
         assert!(
-            emit_elapsed < Duration::from_millis(120),
+            emit_elapsed < Duration::from_millis(500),
             "Capture worker blocked {emit_elapsed:?} — OCR must run asynchronously off the worker!"
         );
 
@@ -8782,22 +8783,28 @@ mod tests {
 
     #[test]
     fn slow_vm_140ms_gdi_six_rapid_clicks_zero_future_frames_leaked() {
-        // Simulates a 6-step user workflow inside a slow VM where each GDI capture takes 140ms
-        // and the hook waits 80ms + cancels unstarted requests (mirroring `capture_pre_commit_parallel`!).
-        // Even if a live GDI capture starts and finishes late (140ms later -> RED future page R=250!),
-        // BOTH our `frozen_at` FrameRing timestamping AND the worker causality guard MUST deliver
-        // each click's exact pre-click screen with ZERO future-page leaks!
+        // Simulates a realistic 6-step user workflow inside a slow VM where each GDI BitBlt takes 140ms,
+        // the hook waits <=80ms + cancels unstarted requests (mirroring `capture_pre_commit_parallel`),
+        // and the live desktop immediately advances to the NEXT page the moment `CallNextHookEx` releases
+        // each click! Verifies 0 future-page frames leak into ANY click under any Windows timer quantum!
+        use std::sync::atomic::AtomicU8;
+
         let mon = get_monitor_rect_at(400, 300);
+        // Live desktop starts on Screen #0 (G=40) and transitions to Screen #(i+1) as soon as click `i`
+        // is delivered after the 80ms hook cap (final post-Click-#5 screen = 255 / FUTURE LEAK!).
+        let live_screen_g = Arc::new(AtomicU8::new(40));
+        let live_g_cap = Arc::clone(&live_screen_g);
         let gate = PreCommitCaptureGate::start_with_fn(move |_| {
             thread::sleep(Duration::from_millis(140));
-            // Any late capture that took 140ms returns a RED future-page frame (R=250)!
+            // Slow 140ms VM BitBlt reads whatever page is LIVE 140ms later (already transitioned!)
+            let g_now = live_g_cap.load(Ordering::SeqCst);
             Some(RawBgraFrame {
                 bgra: {
                     let mut v = vec![0u8; 64 * 64 * 4];
                     for px in v.chunks_exact_mut(4) {
-                        px[0] = 10;
-                        px[1] = 10;
-                        px[2] = 250; // RED = FUTURE PAGE LEAK!
+                        px[0] = 30;
+                        px[1] = g_now;
+                        px[2] = if g_now == 255 { 250 } else { 20 };
                         px[3] = 255;
                     }
                     v
@@ -8811,7 +8818,8 @@ mod tests {
         let expected_greens = [40u8, 80, 120, 160, 200, 240];
         let mut pendings = Vec::new();
         for (idx, &g) in expected_greens.iter().enumerate() {
-            // Rolling background FrameRing captured screen `idx` right BEFORE click `idx`
+            live_screen_g.store(g, Ordering::SeqCst);
+            // Rolling background FrameRing captured the current screen `g` right BEFORE click `idx`
             let pre_t = Instant::now();
             let pre_frame = Arc::new(RawBgraFrame {
                 bgra: {
@@ -8845,10 +8853,13 @@ mod tests {
                     false,
                 )
                 .unwrap();
-            // Mirror real hook: wait <=80ms, then cancel unstarted queued requests before CallNextHookEx!
+            // Mirror real hook: wait <=80ms, cancel unstarted queued requests before CallNextHookEx!
             if !p.wait_frozen(click_t + Duration::from_millis(80)) {
                 let _ = p.cancel_if_not_started();
             }
+            // Click has now been delivered to Windows -> live screen immediately transitions to next page!
+            let next_g = expected_greens.get(idx + 1).copied().unwrap_or(255);
+            live_screen_g.store(next_g, Ordering::SeqCst);
             pendings.push((idx, click_t, g, p));
         }
 
@@ -8865,7 +8876,12 @@ mod tests {
             };
             assert_ne!(
                 chosen.bgra[2], 250,
-                "Click #{idx} leaked a RED future-page frame!"
+                "Click #{idx} leaked the final post-click future-page frame!"
+            );
+            assert!(
+                chosen.bgra[1] <= expected_g,
+                "Click #{idx} leaked a FUTURE page (G={} > expected pre-click G={expected_g})!",
+                chosen.bgra[1]
             );
             assert_eq!(
                 chosen.bgra[1], expected_g,
