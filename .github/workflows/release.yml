@@ -370,7 +370,7 @@ jobs:
             "version": "${VER}",
             "tag": "${TAG}",
             "published_at": "${PUBLISHED_AT}",
-            "notes": "GuideSlide ${TAG} voor Windows 10/11: de lokale AI Schrijfhulp laat tips voortaan leeg (en verwerkt elke dia bovendien ~30% sneller zonder verzonnen tips), en bij lege tips wordt nergens lege tip-UI meegenomen in PDF, Word, PowerPoint, HTML of MP4.",
+            "notes": "GuideSlide ${TAG} voor Windows 10/11: grote upgrade voor opnamebetrouwbaarheid (tijdgestempelde FrameRing, zelfherstellende Windows-hooks & 0.2ms DXGI-freeze), drastisch verbeterde AI-herschrijving & taakbalk/OCR-filters (geen losse icoonruis meer zoals 'C QI'), overal één uniform blauw GuideSlide-logo, plus tientallen bugfixes in UI, Word/PDF/PPTX/HTML/MP4-exports en updater.",
             "release_url": "https://github.com/${REPO}/releases/tag/${TAG}",
             "msix": {
               "name": "${MSIX_FILE}",
@@ -416,9 +416,15 @@ jobs:
           - **Windows Portable:** \`Guideslide.exe\` — losse single-file executable zonder installatie
 
           ### Nieuw in ${TAG}
-          - **Lokale AI laat tips altijd leeg**: Zowel de lokale AI Schrijfhulp (Qwen) als de offline tekstopbouw verzinnen geen tips meer en focussen volledig op een strakke \`Titel\` en \`Uitleg\` (wat de AI bovendien merkbaar sneller maakt). Zelf geschreven auteurstips blijven wel netjes behouden en worden bij vertalen nog steeds meevertaald.
-          - **Nul lege tip-UI in alle exports**: Wanneer een dia geen tip heeft (of alleen spaties bevat), wordt er geen lege tip-balk, geen leeg tip-kader en geen overbodige witruimte opgenomen in **PDF**, **Word (DOCX)**, **PowerPoint (PPTX)**, **HTML** (inclusief weergave en print) of **MP4**.
-          - **Inclusief alle v0.7.8 opname-verbeteringen**: Geen verschoven schermfoto's meer bij snel typen & \`Enter\`, directe voorrang voor echte kliks en 1ms Windows-timerresolutie.
+          - **Enorme stap vooruit in opname-betrouwbaarheid (geen overgeslagen kliks of mislukte screenshots meer)**:
+            - **Tijdgestempelde Pre-Click `FrameRing`** (geïnspireerd door open-source step-recorders): kiest strikt alleen frames van vóór het klikmoment (`started_at <= click_time`), zodat snelle pagina-overgangen nooit de verkeerde dia fotograferen.
+            - **Zelfherstellende Windows-hooks & snellere DXGI-freeze**: automatische herinstallatie als Windows een hook vertraagt, kortere hook-deadlines (55ms — ruim 5× onder de Windows 300ms-grens) en directe GPU-freeze (`0ms` poll) voor razendsnel doorklikken zonder haperingen.
+            - **Slimmere dubbelklik-detectie**: strakkere klikradius (10px) + schermvergelijking zodat twee snelle klikken op verschillende knoppen nooit per ongeluk samenvallen tot één dubbelklik.
+          - **Drastisch verbeterde lokale AI-herschrijving & taakbalkherkenning**:
+            - Taakbalk- en bureaubladkliks worden voortaan direct herkend als **Taakbalk** / **Bureaublad** (met opschoning van `Vastgemaakt` / `running windows` en automatische afleiding van geopende apps zoals **Microsoft Edge** uit de volgende stap).
+            - Nieuwe OCR-ruisfilters blokkeren verminkte icoon-OCR zoals `'C QI'` uit browserwerkbalken, geven echte venstertitels voorrang boven OCR-kopjes, ondersteunen echte ellipsen (`'Extract All...'`), verbeteren de LLM-herhalingsstraf en voorkomen dat eigen ondertitels of inleidingen worden overschreven.
+          - **Overal één uniform GuideSlide-logo**: Alle iconen, favicons, zijbalk-woordmerken en exportkaarten gebruiken nu exact hetzelfde blauwe GuideSlide-icoon als de titelbalk en Microsoft Store.
+          - **Volledige app-audit & bugfixes**: Verbeterde modal/progress-interactie (Annuleren werkt altijd), race-free opname/AI/export-vergrendeling, vloeiende focus & scrollpositie in editor/documentweergave, CJK/Hindi font-fallbacks voor MP4, nette weergave van notitie-dia's zonder screenshot in PDF/PPTX/MP4, geen grijze rand meer rond transparante bedrijfslogo's in Word, dynamische PPTX-taalcodes + autofit, thread-safe thumbnail-cache en begrensde OTA-downloads.
           EOF
           )
 

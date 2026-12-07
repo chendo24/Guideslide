@@ -193,6 +193,43 @@ pub fn render_mp4_frames(
                 );
 
                 blit_opaque_rgba(&mut canvas, &stage_scratch, ox, oy);
+            } else {
+                // Clean editorial card on the stage for text-only ManualNote slides (never a blank void!)
+                let card_w = (video_w as f32 * 0.72).round() as i32;
+                let card_h = (stage_h as f32 * 0.64).round() as i32;
+                let card_x = (video_w as i32 - card_w) / 2;
+                let card_y = (stage_h as i32 - card_h) / 2;
+                draw_filled_rect(&mut canvas, card_x, card_y, card_w, card_h, Rgba([22, 28, 42, 255]));
+                draw_filled_rect(&mut canvas, card_x, card_y, (6.0 * (video_h as f32 / 1080.0)).round().max(4.0) as i32, card_h, accent);
+                let sc = video_h as f32 / 1080.0;
+                let pad_x = (54.0 * sc).round() as i32;
+                let title_sz = 38.0 * sc;
+                let body_sz = 25.0 * sc;
+                let text_w = (card_w - pad_x * 2) as f32;
+                let title_end_y = draw_wrapped_text_rgba(
+                    &mut canvas,
+                    fonts,
+                    true,
+                    title_sz,
+                    card_x + pad_x,
+                    card_y + (56.0 * sc).round() as i32,
+                    text_w,
+                    2,
+                    &step.title,
+                    Rgba([248, 250, 252, 255]),
+                );
+                let _ = draw_wrapped_text_rgba(
+                    &mut canvas,
+                    fonts,
+                    false,
+                    body_sz,
+                    card_x + pad_x,
+                    title_end_y + (22.0 * sc).round() as i32,
+                    text_w,
+                    8,
+                    &step.description,
+                    Rgba([203, 213, 225, 255]),
+                );
             }
 
             // Copy pre-rendered lower-third bar in one fast memcpy + paint dynamic progress strip
@@ -293,6 +330,11 @@ fn export_mp4_windows(
         format!("H.264 encoder starten ({video_w}x{video_h} @ {fps}fps)..."),
     );
 
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
     // Use a unique sibling `.tmp.mp4` file so Media Foundation recognizes the `.mp4` container
     // AND existing output files are never corrupted on error/cancel!
     let mut tmp_os = std::ffi::OsString::from(output_path.as_os_str());

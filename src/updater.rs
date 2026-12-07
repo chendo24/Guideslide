@@ -243,10 +243,20 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// Returns true iff `candidate` is strictly newer than `current` using numeric SemVer ordering.
+/// Returns true iff `candidate` is strictly newer than `current` using numeric SemVer ordering
+/// (including proper SemVer prerelease ordering: `0.8.0-rc1 < 0.8.0`).
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    let cur_pre = current.trim().trim_start_matches(['v', 'V']).contains('-');
+    let cand_pre = candidate.trim().trim_start_matches(['v', 'V']).contains('-');
     match (parse_semver(current), parse_semver(candidate)) {
-        (Some(cur), Some(cand)) => cand > cur,
+        (Some(cur), Some(cand)) => {
+            if cand != cur {
+                cand > cur
+            } else {
+                // Same numeric version: final release (not prerelease) is newer than prerelease
+                cur_pre && !cand_pre
+            }
+        }
         _ => false,
     }
 }
@@ -556,6 +566,7 @@ pub fn download_and_verify_update_with_prefix(
             .to_string()
     })?;
 
+    const MAX_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
     let header_len = resp
         .header("Content-Length")
         .and_then(|s| s.parse::<u64>().ok())
@@ -565,6 +576,9 @@ pub fn download_and_verify_update_with_prefix(
     } else {
         header_len
     };
+    if total > MAX_UPDATE_BYTES || header_len > MAX_UPDATE_BYTES {
+        return Err("Het updatebestand is onverwacht groot en wordt voor de zekerheid geweigerd.".to_string());
+    }
 
     let mut reader = resp.into_reader();
     let mut out = File::create(&part_path)
@@ -606,6 +620,11 @@ pub fn download_and_verify_update_with_prefix(
         }
         hasher.update(&buf[..n]);
         downloaded += n as u64;
+        if downloaded > MAX_UPDATE_BYTES {
+            drop(out);
+            let _ = fs::remove_file(&part_path);
+            return Err("Het updatebestand overschrijdt de maximale grootte en is verwijderd.".to_string());
+        }
 
         if last_report.elapsed() >= Duration::from_millis(120) {
             last_report = Instant::now();
@@ -699,7 +718,7 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         if prepared.uses_installer {
-            if !is_exe_dir_writable() {
+            if detect_install_mode() == InstallMode::Installed && !is_exe_dir_writable() {
                 // Machine-wide installation (e.g. C:\Program Files\GuideSlide):
                 // launch the verified installer with official Windows UAC elevation + /ALLUSERS
                 // so it upgrades Program Files cleanly in-place instead of failing or duplicating!

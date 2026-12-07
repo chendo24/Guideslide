@@ -1673,6 +1673,38 @@ pub fn localize_builtin_app_name(app_name: &str, lang: &str) -> String {
             "pl" => "Notatnik".to_string(),
             _ => "Notepad".to_string(),
         },
+        "Taakbalk"
+        | "Taskbar"
+        | "Taskleiste"
+        | "Barre des tâches"
+        | "Barra de tareas"
+        | "Barra de Tarefas"
+        | "Barra delle applicazioni"
+        | "Pasek zadań" => match base {
+            "nl" => "Taakbalk".to_string(),
+            "de" => "Taskleiste".to_string(),
+            "fr" => "Barre des tâches".to_string(),
+            "es" => "Barra de tareas".to_string(),
+            "pt" => "Barra de Tarefas".to_string(),
+            "it" => "Barra delle applicazioni".to_string(),
+            "pl" => "Pasek zadań".to_string(),
+            _ => "Taskbar".to_string(),
+        },
+        "Bureaublad"
+        | "Desktop"
+        | "Bureau"
+        | "Escritorio"
+        | "Área de Trabalho"
+        | "Pulpit" => match base {
+            "nl" => "Bureaublad".to_string(),
+            "de" => "Desktop".to_string(),
+            "fr" => "Bureau".to_string(),
+            "es" => "Escritorio".to_string(),
+            "pt" => "Área de Trabalho".to_string(),
+            "it" => "Desktop".to_string(),
+            "pl" => "Pulpit".to_string(),
+            _ => "Desktop".to_string(),
+        },
         other => other.to_string(),
     }
 }

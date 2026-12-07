@@ -431,10 +431,13 @@ pub fn import_settings_bundle_into(
         );
     }
     if manifest.format_version > BUNDLE_FORMAT_VERSION {
-        return Err(
-            "Dit instellingenbestand is gemaakt met een nieuwere versie van GuideSlide. Werk GuideSlide eerst bij via Instellingen → Updates."
-                .to_string(),
-        );
+        #[cfg(feature = "store-msix")]
+        let hint = "Werk GuideSlide eerst bij via de Microsoft Store.";
+        #[cfg(not(feature = "store-msix"))]
+        let hint = "Werk GuideSlide eerst bij via Instellingen → Updates.";
+        return Err(format!(
+            "Dit instellingenbestand is gemaakt met een nieuwere versie van GuideSlide. {hint}"
+        ));
     }
 
     // 2. Parse settings.json
@@ -606,15 +609,16 @@ pub fn import_settings_bundle_into(
 
     let mut promoted: Vec<std::ffi::OsString> = Vec::new();
     let promote_res: Result<(), String> = (|| {
-        if let Ok(entries) = fs::read_dir(&staging_dir) {
-            for entry in entries.flatten() {
-                let fname = entry.file_name();
-                let src = entry.path();
-                let dst = target_brand_root.join(&fname);
-                fs::rename(&src, &dst)
-                    .map_err(|e| format!("Kan sjabloonbestand niet verplaatsen: {e}"))?;
-                promoted.push(fname);
-            }
+        let entries = fs::read_dir(&staging_dir)
+            .map_err(|e| format!("Kan tijdelijke sjabloonmap niet lezen: {e}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Kan sjabloonitem niet lezen: {e}"))?;
+            let fname = entry.file_name();
+            let src = entry.path();
+            let dst = target_brand_root.join(&fname);
+            fs::rename(&src, &dst)
+                .map_err(|e| format!("Kan sjabloonbestand niet verplaatsen: {e}"))?;
+            promoted.push(fname);
         }
         Ok(())
     })();

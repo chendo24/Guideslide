@@ -1,4 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="2 2 60 60" role="img" aria-label="GuideSlide">
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 56 56" role="img" aria-label="GuideSlide">
 <title>GuideSlide</title>
-<rect x="2" y="2" width="60" height="60" rx="16" fill="#0E1726"/><path d="M35.13 17.9 A15 15 0 1 0 45 32" fill="none" stroke="#FFFFFF" stroke-width="10"/><circle cx="35.13" cy="17.9" r="5" fill="#FFFFFF"/><path d="M30 32 H52 M44 24 L52 32 L44 40" fill="none" stroke="#FF8A3D" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+<defs>
+<linearGradient id="gsBg" x1="28" y1="0" x2="28" y2="56" gradientUnits="userSpaceOnUse">
+<stop offset="0%" stop-color="#4A95FF"/>
+<stop offset="48%" stop-color="#225AF6"/>
+<stop offset="100%" stop-color="#1333C4"/>
+</linearGradient>
+<linearGradient id="gsArrow" x1="35" y1="20" x2="35" y2="36" gradientUnits="userSpaceOnUse">
+<stop offset="0%" stop-color="#FFA947"/>
+<stop offset="52%" stop-color="#FF7F24"/>
+<stop offset="100%" stop-color="#F26012"/>
+</linearGradient>
+</defs>
+<rect x="0.5" y="0.5" width="55" height="55" rx="13.5" fill="url(#gsBg)"/>
+<path d="M32.1 18.2 A11.7 11.7 0 1 0 32.1 37.8" fill="none" stroke="#FFFFFF" stroke-width="6.8" stroke-linecap="round"/>
+<path d="M26.2 25.1 H37.01 L35.83 23.92 A2.6 2.6 0 0 1 39.5 20.25 L45.35 26.1 A2.6 2.6 0 0 1 45.35 29.9 L39.5 35.75 A2.6 2.6 0 0 1 35.83 32.08 L37.01 30.9 H26.2 A2.9 2.9 0 0 1 26.2 25.1 Z" fill="url(#gsArrow)"/>
 </svg>

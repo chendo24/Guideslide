@@ -619,8 +619,20 @@ struct GateRequest {
 
 struct GateState {
     queue: VecDeque<GateRequest>,
-    last_valid_frame: Option<(Arc<RawBgraFrame>, Instant)>,
+    /// StepForge-style timestamped pre-click `FrameRing` (last 4 completed frames with grab-start
+    /// instant `started_at`), guaranteeing strict pre-click pairing (`started_at <= click_time`)
+    /// with ZERO post-navigation leaks even under extreme rapid clicking!
+    frame_ring: VecDeque<(Arc<RawBgraFrame>, Instant)>,
     shutdown: bool,
+}
+
+const FRAME_RING_CAP: usize = 4;
+
+fn push_frame_ring(ring: &mut VecDeque<(Arc<RawBgraFrame>, Instant)>, frame: Arc<RawBgraFrame>, ts: Instant) {
+    while ring.len() >= FRAME_RING_CAP {
+        ring.pop_front();
+    }
+    ring.push_back((frame, ts));
 }
 
 /// Dedicated 2-stage Freeze-then-Readback capture gate + live idle DXGI GPU pump.
@@ -667,7 +679,7 @@ impl PreCommitCaptureGate {
         let inner = Arc::new((
             Mutex::new(GateState {
                 queue: VecDeque::with_capacity(8),
-                last_valid_frame: None,
+                frame_ring: VecDeque::with_capacity(FRAME_RING_CAP),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -745,6 +757,7 @@ impl PreCommitCaptureGate {
                             GateTarget::Point(x, y) => get_monitor_rect_at(x, y),
                         };
                     }
+                    let grab_started_at = Instant::now();
                     let pending_freeze = req.pending.clone();
                     let frame = capture_fn(
                         req.target,
@@ -756,7 +769,11 @@ impl PreCommitCaptureGate {
                     if let Some(ref arc_frame) = frame {
                         if let Ok(mut st) = lock.lock() {
                             if !st.shutdown {
-                                st.last_valid_frame = Some((Arc::clone(arc_frame), Instant::now()));
+                                push_frame_ring(
+                                    &mut st.frame_ring,
+                                    Arc::clone(arc_frame),
+                                    grab_started_at,
+                                );
                             }
                         }
                     }
@@ -842,7 +859,7 @@ impl PreCommitCaptureGate {
         let Ok(st) = lock.lock() else {
             return None;
         };
-        let (frame, captured_at) = st.last_valid_frame.as_ref()?;
+        let (frame, captured_at) = st.frame_ring.back()?;
         if captured_at.elapsed() > max_age {
             return None;
         }
@@ -852,6 +869,37 @@ impl PreCommitCaptureGate {
             }
         }
         Some(Arc::clone(frame))
+    }
+
+    /// Strict StepForge-style `FrameRing` selector: returns the newest frame on `monitor` whose
+    /// capture started **at or before** `click_time` (`started_at <= click_time`) within `max_age`
+    /// — NEVER returning a post-click future frame!
+    fn select_frame_for_click(
+        &self,
+        click_time: Instant,
+        monitor: MonitorRect,
+        max_age: Duration,
+    ) -> Option<Arc<RawBgraFrame>> {
+        let (lock, _) = &*self.inner;
+        let Ok(st) = lock.lock() else {
+            return None;
+        };
+        for (frame, started_at) in st.frame_ring.iter().rev() {
+            if *started_at > click_time {
+                continue;
+            }
+            if click_time.saturating_duration_since(*started_at) > max_age {
+                continue;
+            }
+            if frame.monitor.left == monitor.left
+                && frame.monitor.top == monitor.top
+                && frame.monitor.width == monitor.width
+                && frame.monitor.height == monitor.height
+            {
+                return Some(Arc::clone(frame));
+            }
+        }
+        None
     }
 
     #[cfg(test)]
@@ -890,7 +938,7 @@ impl PreCommitCaptureGate {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
             st.shutdown = true;
-            st.last_valid_frame = None;
+            st.frame_ring.clear();
             while let Some(prev) = st.queue.pop_front() {
                 prev.pending.finish(None);
             }
@@ -1168,6 +1216,30 @@ static HOOK_LBUTTON_X: AtomicI32 = AtomicI32::new(0);
 static HOOK_LBUTTON_Y: AtomicI32 = AtomicI32::new(0);
 static HOOK_LBUTTON_MS: AtomicU64 = AtomicU64::new(0);
 static HOOK_LAST_DRAG_HOVER_MS: AtomicU64 = AtomicU64::new(0);
+// Self-healing hook watchdog: if Windows stalls a callback near LowLevelHooksTimeout, re-arm hooks cleanly!
+static HOOK_THREAD_ID_GLOBAL: AtomicU32 = AtomicU32::new(0);
+static HOOK_NEEDS_REARM: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+const WM_REARM_HOOKS: u32 = 0x8000 + 17; // WM_APP + 17
+
+#[cfg(windows)]
+fn note_hook_callback_elapsed(started: Instant) {
+    if started.elapsed() >= Duration::from_millis(160)
+        && !HOOK_NEEDS_REARM.swap(true, Ordering::SeqCst)
+    {
+        let tid = HOOK_THREAD_ID_GLOBAL.load(Ordering::Relaxed);
+        if tid != 0 {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                    tid,
+                    WM_REARM_HOOKS,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        }
+    }
+}
 // Track modifier keys, toggle keys & dead-key state directly inside WH_KEYBOARD_LL (zero GetAsyncKeyState!)
 static MOD_LCTRL: AtomicBool = AtomicBool::new(false);
 static MOD_RCTRL: AtomicBool = AtomicBool::new(false);
@@ -1248,11 +1320,24 @@ fn latest_cached_gate_frame(
     cap_gate.latest_cached_frame(min_time, max_age)
 }
 
+fn select_ring_frame_for_click(
+    click_time: Instant,
+    monitor: MonitorRect,
+    max_age: Duration,
+) -> Option<Arc<RawBgraFrame>> {
+    let cap_gate = GLOBAL_CAPTURE_GATE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| g.clone())?;
+    cap_gate.select_frame_for_click(click_time, monitor, max_age)
+}
+
 /// Runs 2-stage Freeze-then-Readback capture AND COM-STA pre-click UIA + Win32 window snapshot
 /// **simultaneously in parallel** BEFORE `CallNextHookEx` delivers a click or drop!
-/// Hook wait is strictly capped (<=95ms freeze / <=55ms UIA, typical ~5–20ms) — >3x under Windows'
-/// 300ms `LowLevelHooksTimeout` — and cancels any unstarted timed-out request before returning so
-/// a lagged request can NEVER photograph a future page!
+/// Hook wait is strictly capped (<=55ms freeze / <=38ms UIA, typical ~2–15ms) — >5x under Windows'
+/// 300ms `LowLevelHooksTimeout` so Windows NEVER silently drops or unhooks `WH_MOUSE_LL`, and
+/// cancels any unstarted timed-out request before returning so a lagged capture can NEVER photograph
+/// a future page!
 #[cfg(windows)]
 fn capture_pre_commit_parallel(
     x: i32,
@@ -1272,7 +1357,7 @@ fn capture_pre_commit_parallel(
 
     let start = Instant::now();
     let freeze_deadline = start + timeout;
-    let uia_deadline = start + timeout.min(Duration::from_millis(55));
+    let uia_deadline = start + timeout.min(Duration::from_millis(38));
     let pending_frame = cap_gate
         .as_ref()
         .and_then(|g| g.submit(GateTarget::Point(x, y), settle_delay_ms));
@@ -4057,14 +4142,44 @@ fn run_capture_worker(
                 }
                 typing.last_typed = None;
 
+                // Use pre-click raw BGRA framebuffer (zero swizzle on worker!), or a strict StepForge-style
+                // pre-click `FrameRing` frame (`started_at <= time`) if `pre_shot` timed out under heavy burst,
+                // falling back to live monitor capture only when no pre-click frame is available.
+                let click_mon = get_monitor_rect_at(x, y);
+                let raw = match pre_raw_opt {
+                    Some(c) => c,
+                    None => match select_ring_frame_for_click(
+                        time,
+                        click_mon,
+                        Duration::from_millis(450),
+                    ) {
+                        Some(c) => c,
+                        None => match capture_rect_raw_bgra(click_mon) {
+                            Ok(c) => Arc::new(c),
+                            Err(e) => {
+                                let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
+                                    "Screenshot fout: {e}"
+                                )));
+                                continue;
+                            }
+                        },
+                    },
+                };
+                last_active_monitor = Some(raw.monitor);
+
+                let nx = ((x - raw.monitor.left) as f32 / raw.monitor.width as f32).clamp(0.0, 1.0);
+                let ny = ((y - raw.monitor.top) as f32 / raw.monitor.height as f32).clamp(0.0, 1.0);
+                let fp = frame_fingerprint_bgra(&raw);
+
                 let cur_click_hwnd = pre_win
                     .as_ref()
                     .map(|pw| pw.root_hwnd)
                     .filter(|&h| h != 0)
                     .unwrap_or_else(|| root_hwnd_at(x, y));
 
-                // Detect double-click using Windows' real double-click interval (520..750ms) + HiDPI 18px tolerance.
-                // Guard against collapsing two fast clicks on DIFFERENT stacked dialogs/windows OR different UI buttons!
+                // Detect double-click using Windows' real double-click interval + strict 10px radius
+                // AND screen-unchanged check (`frames_nearly_identical`) so two fast clicks where Click #1
+                // already changed the screen/opened a dialog/navigated are NEVER collapsed into a DoubleClick!
                 if !right_click {
                     if let Some(ref prev) = last_click {
                         let dt = time.saturating_duration_since(prev.time);
@@ -4086,9 +4201,10 @@ fn run_capture_worker(
                         if !prev.right_click
                             && same_window
                             && same_element
+                            && frames_nearly_identical(&prev.fp, &fp)
                             && dt < Duration::from_millis(dbl_click_ms)
-                            && dx <= 18
-                            && dy <= 18
+                            && dx <= 10
+                            && dy <= 10
                         {
                             let (title, description) = Step::build_auto_text_localized(
                                 &config.language,
@@ -4107,46 +4223,6 @@ fn run_capture_worker(
                         }
                     }
                 }
-
-                // Use pre-click raw BGRA framebuffer (zero swizzle on worker!), or a fresh gate frame if
-                // pre_shot missed on a lagging worker, falling back to live monitor capture only when needed.
-                let click_mon = get_monitor_rect_at(x, y);
-                let raw = match pre_raw_opt {
-                    Some(c) => c,
-                    None => {
-                        let recent_gate = if time.elapsed() >= Duration::from_millis(120) {
-                            latest_cached_gate_frame(
-                                time.checked_sub(Duration::from_millis(450)),
-                                Duration::from_millis(900),
-                            )
-                            .filter(|f| {
-                                f.monitor.left == click_mon.left
-                                    && f.monitor.top == click_mon.top
-                                    && f.monitor.width == click_mon.width
-                                    && f.monitor.height == click_mon.height
-                            })
-                        } else {
-                            None
-                        };
-                        match recent_gate {
-                            Some(c) => c,
-                            None => match capture_rect_raw_bgra(click_mon) {
-                                Ok(c) => Arc::new(c),
-                                Err(e) => {
-                                    let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
-                                        "Screenshot fout: {e}"
-                                    )));
-                                    continue;
-                                }
-                            },
-                        }
-                    }
-                };
-                last_active_monitor = Some(raw.monitor);
-
-                let nx = ((x - raw.monitor.left) as f32 / raw.monitor.width as f32).clamp(0.0, 1.0);
-                let ny = ((y - raw.monitor.top) as f32 / raw.monitor.height as f32).clamp(0.0, 1.0);
-                let fp = frame_fingerprint_bgra(&raw);
 
                 // Suppress accidental duplicate Windows taskbar taps while an app is still launching!
                 if !right_click && ny > 0.92 {
@@ -4528,10 +4604,12 @@ fn run_windows_hook_loop(
 
         let tid = GetCurrentThreadId();
         tid_out.store(tid, Ordering::SeqCst);
+        HOOK_THREAD_ID_GLOBAL.store(tid, Ordering::SeqCst);
+        HOOK_NEEDS_REARM.store(false, Ordering::SeqCst);
 
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0);
-        let _mouse_guard = HookGuard(mouse_hook.as_ref().ok().copied());
+        let mut mouse_guard = HookGuard(mouse_hook.as_ref().ok().copied());
         // Only register WH_KEYBOARD_LL when the user explicitly consented to typing/shortcut recognition!
         let kb_hook = if capture_typing {
             Some(SetWindowsHookExW(
@@ -4543,7 +4621,7 @@ fn run_windows_hook_loop(
         } else {
             None
         };
-        let _kb_guard = HookGuard(kb_hook.and_then(|r| r.ok()));
+        let mut kb_guard = HookGuard(kb_hook.and_then(|r| r.ok()));
         let _ = ready_tx.try_send(());
 
         if mouse_hook.is_err() {
@@ -4555,7 +4633,24 @@ fn run_windows_hook_loop(
         // Strict `> 0` check: GetMessageW returns -1 on error (which `.as_bool()` treated as true -> 100% CPU spin!)
         while !abort_flag.load(Ordering::SeqCst)
             && GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0
-        {}
+        {
+            if msg.message == WM_REARM_HOOKS && HOOK_NEEDS_REARM.swap(false, Ordering::SeqCst) {
+                // Self-healing watchdog: re-install hooks if an OS/Defender stall approached LowLevelHooksTimeout
+                if let Ok(new_m) = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0) {
+                    drop(mouse_guard);
+                    mouse_guard = HookGuard(Some(new_m));
+                }
+                if capture_typing {
+                    if let Ok(new_k) =
+                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0)
+                    {
+                        drop(kb_guard);
+                        kb_guard = HookGuard(Some(new_k));
+                    }
+                }
+            }
+        }
+        HOOK_THREAD_ID_GLOBAL.store(0, Ordering::SeqCst);
     }
 }
 
@@ -4598,6 +4693,7 @@ unsafe extern "system" fn low_level_mouse_proc(
             let y = info.pt.y;
             let my_pid = HOOK_MY_PID.load(Ordering::Relaxed);
             if my_pid == 0 || window_pid_at(x, y) != my_pid {
+                let click_time = Instant::now();
                 let now_ms = hook_now_ms();
                 if msg == WM_LBUTTONDOWN {
                     HOOK_LBUTTON_X.store(x, Ordering::Relaxed);
@@ -4614,22 +4710,23 @@ unsafe extern "system" fn low_level_mouse_proc(
                 } else {
                     0
                 };
-                // Stage 1: Freeze exact pre-click DWM framebuffer (DXGI ~1-4ms / reusable GDI CAPTUREBLT)
+                // Stage 1: Freeze exact pre-click DWM framebuffer (DXGI ~0.3–2ms / reusable GDI CAPTUREBLT)
                 // AND pre-click UIA/window identity IN PARALLEL BEFORE CallNextHookEx closes context menus!
-                // Hook wait is strictly capped at 95ms freeze (>3x under 300ms timeout) and cancels any
-                // unstarted request on timeout so a lagged capture can NEVER photograph a future page!
+                // Hook wait is strictly capped at 55ms (>5x under 300ms LowLevelHooksTimeout) with FrameRing
+                // fallback + self-healing watchdog so rapid clicks NEVER miss steps or unhook Windows!
                 let (pre_shot, pre_point) = capture_pre_commit_parallel(
                     x,
                     y,
                     settle_ms,
                     was_typing,
-                    Duration::from_millis(95),
+                    Duration::from_millis(55),
                 );
+                note_hook_callback_elapsed(click_time);
                 send_hook_event(RawHookEvent::MouseDown {
                     x,
                     y,
                     right_click: msg == WM_RBUTTONDOWN,
-                    time: Instant::now(),
+                    time: click_time,
                     pre_shot,
                     pre_point,
                 });
@@ -4638,6 +4735,7 @@ unsafe extern "system" fn low_level_mouse_proc(
             let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
             let x = info.pt.x;
             let y = info.pt.y;
+            let up_time = Instant::now();
             let was_down = HOOK_LBUTTON_DOWN.swap(false, Ordering::SeqCst);
             let mut pre_drop_shot = None;
             let mut pre_drop_point = None;
@@ -4657,8 +4755,9 @@ unsafe extern "system" fn low_level_mouse_proc(
                         y,
                         0,
                         false,
-                        Duration::from_millis(95),
+                        Duration::from_millis(55),
                     );
+                    note_hook_callback_elapsed(up_time);
                     pre_drop_shot = shot;
                     pre_drop_point = pt;
                 }
@@ -4666,7 +4765,7 @@ unsafe extern "system" fn low_level_mouse_proc(
             send_hook_event(RawHookEvent::MouseUp {
                 x,
                 y,
-                time: Instant::now(),
+                time: up_time,
                 pre_drop_shot,
                 pre_drop_point,
             });
@@ -4863,7 +4962,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     } else {
                         0
                     };
-                    capture_pre_commit_typing(settle_ms, Duration::from_millis(95))
+                    let res = capture_pre_commit_typing(settle_ms, Duration::from_millis(60));
+                    note_hook_callback_elapsed(now);
+                    res
                 } else {
                     (None, None)
                 };
@@ -4915,7 +5016,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     if let Some(key_name) = vk_to_shortcut_name(vk) {
                         let (pre_typing_shot, pre_typing_focus) =
                             if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                                capture_pre_commit_typing(0, Duration::from_millis(95))
+                                capture_pre_commit_typing(0, Duration::from_millis(60))
                             } else {
                                 (None, None)
                             };
@@ -4944,7 +5045,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     if let Some(key_name) = vk_to_shortcut_name(vk) {
                         let (pre_typing_shot, pre_typing_focus) =
                             if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                                capture_pre_commit_typing(0, Duration::from_millis(95))
+                                capture_pre_commit_typing(0, Duration::from_millis(60))
                             } else {
                                 (None, None)
                             };
@@ -4973,7 +5074,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 if let Some(name) = vk_to_shortcut_name(vk) {
                     let (pre_typing_shot, pre_typing_focus) =
                         if HOOK_TYPING_ACTIVE.swap(false, Ordering::SeqCst) {
-                            capture_pre_commit_typing(0, Duration::from_millis(95))
+                            capture_pre_commit_typing(0, Duration::from_millis(60))
                         } else {
                             (None, None)
                         };
@@ -7633,5 +7734,42 @@ mod tests {
         assert!(steps[0].title.contains("Accept"), "Step 1: {}", steps[0].title);
         assert!(steps[1].title.contains("Submit"), "Step 2: {}", steps[1].title);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn frame_ring_strictly_selects_pre_click_frames_and_rejects_post_click_future_frames() {
+        let gate = PreCommitCaptureGate::start_with_fn(|_| None);
+        let mon = MonitorRect {
+            left: 0,
+            top: 0,
+            width: 320,
+            height: 180,
+        };
+        let t0 = Instant::now();
+        let f_pre1 = Arc::new(make_solid_bgra_frame(320, 180, 10, 20, 30));
+        let f_pre2 = Arc::new(make_solid_bgra_frame(320, 180, 40, 50, 60));
+        let f_post = Arc::new(make_solid_bgra_frame(320, 180, 200, 210, 220));
+
+        {
+            let mut st = gate.inner.0.lock().unwrap();
+            push_frame_ring(&mut st.frame_ring, f_pre1, t0);
+            push_frame_ring(&mut st.frame_ring, f_pre2, t0 + Duration::from_millis(25));
+            push_frame_ring(&mut st.frame_ring, f_post, t0 + Duration::from_millis(80));
+        }
+
+        // Click at t0 + 40ms must pick f_pre2 (started at +25ms <= +40ms), NEVER f_post (+80ms)!
+        let chosen = gate
+            .select_frame_for_click(t0 + Duration::from_millis(40), mon, Duration::from_millis(500))
+            .expect("should select pre-click frame");
+        assert_eq!(chosen.bgra[0], 60, "Expected f_pre2 (B=60), got B={}", chosen.bgra[0]);
+
+        // Click BEFORE any frame in the ring must return None (strict pre-click invariant!)
+        if let Some(cb) = t0.checked_sub(Duration::from_millis(5)) {
+            assert!(
+                gate.select_frame_for_click(cb, mon, Duration::from_millis(500)).is_none(),
+                "FrameRing must never return a frame captured AFTER click_time!"
+            );
+        }
+        gate.shutdown();
     }
 }

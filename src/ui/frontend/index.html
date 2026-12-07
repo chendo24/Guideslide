@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>GuideSlide</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <script>try{if(window.matchMedia('(prefers-color-scheme:dark)').matches)document.documentElement.dataset.theme='dark';}catch(_){}</script>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -513,7 +514,7 @@
             <strong data-i18n="ai_single_title">Alleen deze dia herschrijven</strong>
             <span class="pop-mode-badge" data-i18n="ai_single_badge">Snel · ~4 sec</span>
           </span>
-          <span data-i18n="ai_single_desc">Herschrijft alleen de titel, uitleg en tip van de huidige dia met AI.</span>
+          <span data-i18n="ai_single_desc">Herschrijft alleen de titel en uitleg van de huidige dia met AI.</span>
         </span>
       </button>
 
@@ -633,7 +634,7 @@
 
           <button type="button" class="export-card" id="btnDoExportGuideslide">
             <div class="export-icon guideslide">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+              <img src="/logo-icon-blue.svg" alt="" width="24" height="24" draggable="false">
             </div>
             <div class="export-info">
               <strong data-i18n="exp_gs_title">GuideSlide (.guideslide)</strong>
@@ -942,7 +943,7 @@
           <div class="update-card">
             <div class="update-card-head">
               <div>
-                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.7.9</strong>
+                <strong class="update-version-title" id="updateCurrentVer">GuideSlide v0.8.0</strong>
                 <span class="update-mode-sub" id="updateInstallMode">Geïnstalleerde app</span>
               </div>
               <span class="ai-pill-status" id="updateStatusBadge">Nog niet gecontroleerd</span>
@@ -1131,7 +1132,7 @@
           <input type="checkbox" id="translateCreateCopy">
           <div class="translate-copy-text">
             <strong data-i18n="translate_copy_title">Opslaan als nieuwe vertaalde kopie in Bibliotheek</strong>
-            <span data-i18n="translate_copy_desc">Je originele handleiding blijft ongewijzigd bewaard en de kopie krijgt automatisch de taalcode (bijv. [EN]).</span>
+            <span data-i18n="translate_copy_desc">Je originele handleiding blijft ongewijzigd bewaard en de kopie krijgt automatisch de taalcode (bijv. (EN)).</span>
           </div>
         </label>
       </div>

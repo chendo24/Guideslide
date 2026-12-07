@@ -183,14 +183,23 @@ pub fn export_interactive_html(
         project.branding.company_name.trim()
     };
     let html_lang = es.lang_code;
+    let html_dir_attr = if html_lang == "ar" { r#" dir="rtl""# } else { "" };
     let all_steps_btn = html_escape(es.all_steps_btn);
     let theme_btn = html_escape(es.theme_btn);
     let prev_btn = html_escape(es.prev_btn);
     let next_btn = html_escape(es.next_btn);
+    let js_str = |s: &str| {
+        serde_json::to_string(s)
+            .unwrap_or_else(|_| "\"\"".to_string())
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026")
+    };
     let step_upper_esc = html_escape(es.step_upper);
-    let of_upper_esc = html_escape(es.of_upper);
-    let no_steps_title_esc = html_escape(es.no_steps_title);
-    let no_steps_desc_esc = html_escape(es.no_steps_desc);
+    let step_upper_js = js_str(es.step_upper);
+    let of_upper_js = js_str(es.of_upper);
+    let no_steps_title_js = js_str(es.no_steps_title);
+    let no_steps_desc_js = js_str(es.no_steps_desc);
     let brand_esc = html_escape(brand_raw);
     let font_css: String = project
         .branding
@@ -244,7 +253,7 @@ pub fn export_interactive_html(
 
     let html = format!(
         r##"<!DOCTYPE html>
-<html lang="{html_lang}">
+<html lang="{html_lang}"{html_dir_attr}>
 <head>
 <meta charset="UTF-8">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,{favicon_b64}">
@@ -471,10 +480,10 @@ pub fn export_interactive_html(
 <script>
 const STEPS = {steps_json};
 const SHOW_STEP_NUMBERS = {show_step_numbers_js};
-const STEP_UPPER = "{step_upper_esc}";
-const OF_UPPER = "{of_upper_esc}";
-const NO_STEPS_TITLE = "{no_steps_title_esc}";
-const NO_STEPS_DESC = "{no_steps_desc_esc}";
+const STEP_UPPER = {step_upper_js};
+const OF_UPPER = {of_upper_js};
+const NO_STEPS_TITLE = {no_steps_title_js};
+const NO_STEPS_DESC = {no_steps_desc_js};
 let idx = 0;
 
 function setView(v) {{

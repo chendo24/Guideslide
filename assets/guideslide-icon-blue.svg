@@ -1,4 +1,37 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 56 56" role="img" aria-label="GuideSlide">
 <title>GuideSlide</title>
-<g><rect width="56" height="56" rx="16" fill="#2B59F0"/><g><path d="M32.5 16.74 A13 13 0 1 0 39 28" fill="none" stroke="#FFFFFF" stroke-width="7"/><circle cx="32.5" cy="16.74" r="3.5" fill="#FFFFFF"/><path d="M27 28 H45 M39 21.5 L45.5 28 L39 34.5" fill="none" stroke="#FF8A3D" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></g></g>
+<defs>
+<linearGradient id="gsBg" x1="28" y1="0" x2="28" y2="56" gradientUnits="userSpaceOnUse">
+<stop offset="0%" stop-color="#4A95FF"/>
+<stop offset="48%" stop-color="#225AF6"/>
+<stop offset="100%" stop-color="#1333C4"/>
+</linearGradient>
+<radialGradient id="gsGlow" cx="50%" cy="14%" r="58%">
+<stop offset="0%" stop-color="#87C3FF" stop-opacity="0.48"/>
+<stop offset="100%" stop-color="#225AF6" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="gsRim" x1="28" y1="0.5" x2="28" y2="55.5" gradientUnits="userSpaceOnUse">
+<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+<stop offset="100%" stop-color="#0B1F80" stop-opacity="0.28"/>
+</linearGradient>
+<linearGradient id="gsC" x1="22" y1="14" x2="22" y2="42" gradientUnits="userSpaceOnUse">
+<stop offset="0%" stop-color="#FFFFFF"/>
+<stop offset="100%" stop-color="#EEF4FF"/>
+</linearGradient>
+<linearGradient id="gsArrow" x1="35" y1="20" x2="35" y2="36" gradientUnits="userSpaceOnUse">
+<stop offset="0%" stop-color="#FFA947"/>
+<stop offset="52%" stop-color="#FF7F24"/>
+<stop offset="100%" stop-color="#F26012"/>
+</linearGradient>
+<filter id="gsSh" x="-16%" y="-16%" width="136%" height="142%">
+<feDropShadow dx="0" dy="1.4" stdDeviation="1.4" flood-color="#0B2280" flood-opacity="0.34"/>
+</filter>
+</defs>
+<rect x="0.5" y="0.5" width="55" height="55" rx="13.5" fill="url(#gsBg)"/>
+<rect x="0.5" y="0.5" width="55" height="55" rx="13.5" fill="url(#gsGlow)"/>
+<rect x="0.75" y="0.75" width="54.5" height="54.5" rx="13.25" fill="none" stroke="url(#gsRim)" stroke-width="0.9"/>
+<g filter="url(#gsSh)">
+<path d="M32.1 18.2 A11.7 11.7 0 1 0 32.1 37.8" fill="none" stroke="url(#gsC)" stroke-width="6.2" stroke-linecap="round"/>
+<path d="M26.4 25.35 H37.01 L35.83 24.17 A2.5 2.5 0 0 1 39.37 20.63 L44.97 26.23 A2.5 2.5 0 0 1 44.97 29.77 L39.37 35.37 A2.5 2.5 0 0 1 35.83 31.83 L37.01 30.65 H26.4 A2.65 2.65 0 0 1 26.4 25.35 Z" fill="url(#gsArrow)"/>
+</g>
 </svg>

@@ -315,10 +315,13 @@ pub fn import_manual_bundle_into(
         return Err("Dit bestand is geen GuideSlide-handleidingpakket.".to_string());
     }
     if manifest.format_version > BUNDLE_FORMAT_VERSION {
-        return Err(
-            "Deze handleiding is gemaakt met een nieuwere versie van GuideSlide. Werk GuideSlide eerst bij via Instellingen → Updates."
-                .to_string(),
-        );
+        #[cfg(feature = "store-msix")]
+        let hint = "Werk GuideSlide eerst bij via de Microsoft Store.";
+        #[cfg(not(feature = "store-msix"))]
+        let hint = "Werk GuideSlide eerst bij via Instellingen → Updates.";
+        return Err(format!(
+            "Deze handleiding is gemaakt met een nieuwere versie van GuideSlide. {hint}"
+        ));
     }
 
     // 2. Parse project.json

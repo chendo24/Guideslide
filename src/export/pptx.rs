@@ -33,6 +33,11 @@ fn export_pptx_to_file(
     project_dir: &Path,
     output_path: &Path,
 ) -> Result<(), String> {
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
     let file = File::create(output_path)
         .map_err(|e| format!("Kon PowerPoint bestand niet aanmaken: {e}"))?;
     let mut zip = ZipWriter::new(file);
@@ -177,10 +182,14 @@ fn export_pptx_to_file(
     write_zip_str(&mut zip, "ppt/tableStyles.xml", TABLE_STYLES_XML, opts)?;
 
     // 6. Spec-compliant SlideMaster (with ../ relative targets and <p:txStyles>!), SlideLayout, Theme
+    let slide_master_xml = SLIDE_MASTER_XML.replace(
+        r#"lang="nl-NL""#,
+        &format!(r#"lang="{office_locale}""#),
+    );
     write_zip_str(
         &mut zip,
         "ppt/slideMasters/slideMaster1.xml",
-        SLIDE_MASTER_XML,
+        &slide_master_xml,
         opts,
     )?;
     write_zip_str(
@@ -514,7 +523,7 @@ fn build_cover_slide_xml(
         shapes.push_str(&picture_shape(9, "CompanyLogo", "rId2", lx, ly, dw, dh));
     }
 
-    wrap_slide_xml(&shapes, &project.branding.font_name)
+    wrap_slide_xml(&shapes, &project.branding.font_name, project.export_strings().office_locale)
 }
 
 fn build_step_slide_xml(
@@ -813,11 +822,12 @@ fn build_step_slide_xml(
         }
     }
 
-    // Right instruction card (editable)
-    let card_x = 8_820_000i64;
-    let card_y = 1_140_000i64;
-    let card_w = 2_990_000i64;
-    let card_h = 5_160_000i64;
+    // Instruction card (right panel alongside screenshot, or full-width centered card on text-only ManualNote slides!)
+    let (card_x, card_y, card_w, card_h) = if img_info.is_some() {
+        (8_820_000i64, 1_140_000i64, 2_990_000i64, 5_160_000i64)
+    } else {
+        (680_000i64, 1_140_000i64, 10_830_000i64, 5_160_000i64)
+    };
 
     shapes.push_str(&round_rect_shape(
         next_id,
@@ -957,7 +967,7 @@ fn build_step_slide_xml(
         "l",
     ));
 
-    wrap_slide_xml(&shapes, &project.branding.font_name)
+    wrap_slide_xml(&shapes, &project.branding.font_name, project.export_strings().office_locale)
 }
 
 fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
@@ -1006,16 +1016,16 @@ fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
             "ctr",
         ));
     }
-    wrap_slide_xml(&shapes, &project.branding.font_name)
+    wrap_slide_xml(&shapes, &project.branding.font_name, project.export_strings().office_locale)
 }
 
-fn wrap_slide_xml(shapes: &str, font_name: &str) -> String {
+fn wrap_slide_xml(shapes: &str, font_name: &str, office_locale: &str) -> String {
     let font = if font_name.trim().is_empty() {
         "Segoe UI".to_string()
     } else {
         xml_escape(font_name.trim())
     };
-    let rendered_shapes = if font == "Segoe UI" {
+    let mut rendered_shapes = if font == "Segoe UI" {
         shapes.to_string()
     } else {
         shapes.replace(
@@ -1023,6 +1033,12 @@ fn wrap_slide_xml(shapes: &str, font_name: &str) -> String {
             &format!(r#"<a:latin typeface="{font}"/>"#),
         )
     };
+    if office_locale != "nl-NL" {
+        rendered_shapes = rendered_shapes.replace(
+            r#"lang="nl-NL""#,
+            &format!(r#"lang="{office_locale}""#),
+        );
+    }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -1223,7 +1239,7 @@ fn text_box_with_anchor(
           <a:ln><a:noFill/></a:ln>
         </p:spPr>
         <p:txBody>
-          <a:bodyPr wrap="square" anchor="{anchor}" lIns="36000" rIns="36000" tIns="24000" bIns="24000"/>
+          <a:bodyPr wrap="square" anchor="{anchor}" lIns="36000" rIns="36000" tIns="24000" bIns="24000"><a:normAutofit/></a:bodyPr>
           <a:lstStyle/>
           {paras}
         </p:txBody>
@@ -1487,7 +1503,19 @@ fn clean_spliced_theme_block(block: &str) -> Option<String> {
                     return None;
                 }
             }
-            i = j;
+            // Also verify no unbound prefixed attributes (e.g. mc:Ignorable, a14:*) appear inside the tag!
+            let tag_end = cleaned[j..].find('>').map(|off| j + off).unwrap_or(bytes.len());
+            let attr_slice = &cleaned[j..tag_end];
+            for tok in attr_slice.split_whitespace() {
+                if let Some((attr_name, _)) = tok.split_once('=') {
+                    if let Some((apfx, _)) = attr_name.split_once(':') {
+                        if apfx != "a" && apfx != "xml" && apfx != "xmlns" {
+                            return None;
+                        }
+                    }
+                }
+            }
+            i = tag_end;
             continue;
         }
         i += 1;

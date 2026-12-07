@@ -235,6 +235,7 @@ mod imp {
         dupl: IDXGIOutputDuplication,
         surfaces: Option<SurfacePair>,
         has_valid_frame: bool,
+        last_pump_at: Option<Instant>,
         expected_w: u32,
         expected_h: u32,
     }
@@ -349,6 +350,7 @@ mod imp {
                     dupl,
                     surfaces: None,
                     has_valid_frame: false,
+                    last_pump_at: None,
                     expected_w: monitor.width as u32,
                     expected_h: monitor.height as u32,
                 })
@@ -458,12 +460,16 @@ mod imp {
                         if let Some(ref s) = self.surfaces {
                             self.context.CopyResource(&s.latest_gpu, &desktop_tex);
                             self.has_valid_frame = true;
+                            self.last_pump_at = Some(Instant::now());
                         }
                         Ok(PollOutcome::DesktopUpdated)
                     }
                     Err(e) => {
                         let code = e.code();
                         if code == DXGI_ERROR_WAIT_TIMEOUT {
+                            if self.has_valid_frame {
+                                self.last_pump_at = Some(Instant::now());
+                            }
                             Ok(PollOutcome::Timeout)
                         } else if code == DXGI_ERROR_ACCESS_LOST
                             || code == DXGI_ERROR_INVALID_CALL
@@ -478,7 +484,7 @@ mod imp {
             }
         }
 
-        /// Stage 1 (called BEFORE `CallNextHookEx`, ~1-4ms!):
+        /// Stage 1 (called BEFORE `CallNextHookEx`, ~0.3–2ms!):
         /// Catches the freshest DWM desktop present (e.g. open Windows 11 right-click menu + hover!)
         /// and freezes it into `staging` via a GPU-only `CopyResource` + `Flush()`.
         /// ZERO 33MB CPU Map happens here, so hooks unblock almost instantaneously!
@@ -493,8 +499,19 @@ mod imp {
                 if !self.has_valid_frame {
                     return Err(DxgiCaptureError::NoFrameYet);
                 }
-            } else if self.poll_into_latest_gpu(2)? == PollOutcome::PointerOnly {
-                let _ = self.poll_into_latest_gpu(2)?;
+            } else {
+                // When the idle pump ALREADY polled DXGI <12ms ago, use 0ms non-blocking acquire (~0.2ms!)
+                let poll_wait = if self
+                    .last_pump_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(12))
+                {
+                    0
+                } else {
+                    1
+                };
+                if self.poll_into_latest_gpu(poll_wait)? == PollOutcome::PointerOnly {
+                    let _ = self.poll_into_latest_gpu(1)?;
+                }
             }
 
             // Drain up to 2 immediate queued presents so we NEVER lag 1 frame behind a menu/hover

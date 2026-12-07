@@ -407,37 +407,49 @@ pub fn export_pdf(
                 &badge_text,
             );
 
-            // Step title (constrained so even wide uppercase titles never collide with the right-aligned action/app tag)
-            draw_pdf_text(
-                &mut c,
-                b"F2",
-                13.0,
-                badge_x + badge_w + 10.0,
-                badge_y + 5.5,
-                (0.06, 0.09, 0.16),
-                &truncate_pdf(&step.title, 32),
-            );
-
             // Action + App tag right-aligned
             let tag = if step.app_name.is_empty() {
                 step.action_label.clone()
             } else {
                 format!("{} • {}", step.action_label, step.app_name)
             };
+            let tag_trunc = truncate_pdf(&tag, 26);
+            let tag_x = MARGIN + content_w - 148.0;
             draw_pdf_text(
                 &mut c,
                 b"F1",
                 8.5,
-                MARGIN + content_w - 148.0,
+                tag_x,
                 badge_y + 6.5,
                 (0.42, 0.48, 0.56),
-                &truncate_pdf(&tag, 26),
+                &tag_trunc,
             );
 
-            // Description lines (max 3 lines with ellipsis if clipped)
+            // Step title (measured against real available width so wide uppercase titles never collide with the right-aligned tag)
+            let title_x = badge_x + badge_w + 10.0;
+            let avail_title_w = (tag_x - title_x - 10.0).max(80.0);
+            let title_fit = take_wrapped_with_ellipsis(
+                wrap_pdf_lines(&step.title, 13.0, avail_title_w, true),
+                1,
+            )
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+            draw_pdf_text(
+                &mut c,
+                b"F2",
+                13.0,
+                title_x,
+                badge_y + 5.5,
+                (0.06, 0.09, 0.16),
+                &title_fit,
+            );
+
+            // Description lines (up to 3 lines when screenshot is shown; up to 16 lines on text-only ManualNote cards!)
+            let max_desc_lines = if step_img_refs[si].is_some() { 3 } else { 16 };
             let desc_lines = take_wrapped_with_ellipsis(
                 wrap_pdf_lines(&step.description, 10.0, content_w - 24.0, false),
-                3,
+                max_desc_lines,
             );
             let mut y_after_text = badge_y - 14.0;
             for line in &desc_lines {
@@ -445,10 +457,16 @@ pub fn export_pdf(
                 y_after_text -= 13.5;
             }
 
-            // Optional Tip banner at bottom of card
+            // Optional Tip banner at bottom of card (wraps cleanly up to 2 lines)
             let mut img_bottom_limit = slot_bottom + 10.0;
             if !step.tip.trim().is_empty() {
-                let tip_h = 22.0;
+                let tip_full = format!("Tip: {}", step.tip.trim());
+                let tip_lines = take_wrapped_with_ellipsis(
+                    wrap_pdf_lines(&tip_full, 8.8, content_w - 38.0, false),
+                    2,
+                );
+                let tip_line_count = tip_lines.len().max(1);
+                let tip_h = if tip_line_count == 1 { 22.0 } else { 33.0 };
                 let tip_y = slot_bottom + 8.0;
                 c.set_fill_rgb(0.996, 0.953, 0.780);
                 c.rect(MARGIN + 10.0, tip_y, content_w - 20.0, tip_h);
@@ -456,15 +474,22 @@ pub fn export_pdf(
                 c.set_fill_rgb(0.96, 0.62, 0.04);
                 c.rect(MARGIN + 10.0, tip_y, 3.0, tip_h);
                 c.fill_nonzero();
-                draw_pdf_text(
-                    &mut c,
-                    b"F1",
-                    8.8,
-                    MARGIN + 18.0,
-                    tip_y + 7.0,
-                    (0.57, 0.25, 0.05),
-                    &format!("Tip: {}", truncate_pdf(step.tip.trim(), 92)),
-                );
+                for (li, tline) in tip_lines.iter().enumerate() {
+                    let ly = if tip_line_count == 1 {
+                        tip_y + 7.0
+                    } else {
+                        tip_y + tip_h - 12.5 - (li as f32 * 11.5)
+                    };
+                    draw_pdf_text(
+                        &mut c,
+                        b"F1",
+                        8.8,
+                        MARGIN + 18.0,
+                        ly,
+                        (0.57, 0.25, 0.05),
+                        tline,
+                    );
+                }
                 img_bottom_limit = tip_y + tip_h + 8.0;
             }
 
@@ -507,8 +532,9 @@ pub fn export_pdf(
             format!("{}  •  {}", project.title, brand_lbl)
         };
         let footer_right = format!("{} {} {} {}", es.page_word, page_idx + 1, es.of_word, total_pages);
+        let right_w = (footer_right.chars().count() as f32 * 4.8).max(52.0);
         draw_pdf_text(&mut c, b"F1", 8.5, MARGIN, 22.0, (0.55, 0.60, 0.67), &truncate_pdf(&footer_left, 75));
-        draw_pdf_text(&mut c, b"F1", 8.5, PAGE_W - MARGIN - 65.0, 22.0, (0.55, 0.60, 0.67), &footer_right);
+        draw_pdf_text(&mut c, b"F1", 8.5, PAGE_W - MARGIN - right_w, 22.0, (0.55, 0.60, 0.67), &footer_right);
 
         pdf.stream(content_id, &c.finish());
     }

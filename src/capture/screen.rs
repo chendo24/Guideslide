@@ -420,10 +420,9 @@ pub fn pre_click_window_snapshot(x: i32, y: i32, monitor: MonitorRect) -> PreCli
 
         let mut pid = 0u32;
         GetWindowThreadProcessId(target, Some(&mut pid));
-        let app_name = friendly_process_name(pid);
-
         let style = GetWindowLongW(target, GWL_STYLE) as u32;
         let cls = hwnd_class_name(target);
+        let app_name = resolve_shell_app_name(&friendly_process_name(pid), &cls, &window_title);
         let is_popup = is_popup_class_or_style(&cls, style);
 
         let vis_rect = visible_window_rect(target);
@@ -1010,7 +1009,9 @@ pub fn window_info_at(
 
         let mut pid = 0u32;
         GetWindowThreadProcessId(target, Some(&mut pid));
-        let app_name = friendly_process_name(pid);
+        let style = GetWindowLongW(target, GWL_STYLE) as u32;
+        let cls = hwnd_class_name(target);
+        let app_name = resolve_shell_app_name(&friendly_process_name(pid), &cls, &title);
 
         let vis_rect = visible_window_rect(target);
         let mut norm_rect = vis_rect.and_then(|rect| {
@@ -1024,8 +1025,6 @@ pub fn window_info_at(
             )
         });
 
-        let style = GetWindowLongW(target, GWL_STYLE) as u32;
-        let cls = hwnd_class_name(target);
         if is_popup_class_or_style(&cls, style) {
             if let Some(owner) = resolve_popup_owner_window(target, pid) {
                 if title.is_empty() {
@@ -1118,8 +1117,30 @@ pub fn friendly_process_name(pid: u32) -> String {
     }
 }
 
+/// Distinguishes the Windows Taskbar (`Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, etc.) and
+/// Desktop (`Progman`, `WorkerW`) from regular File Explorer windows (all share `explorer.exe`).
+pub fn resolve_shell_app_name(base_app: &str, class_name: &str, window_title: &str) -> String {
+    let cls = class_name.trim();
+    if cls.eq_ignore_ascii_case("Shell_TrayWnd")
+        || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+        || cls.eq_ignore_ascii_case("MSTaskListWClass")
+        || cls.eq_ignore_ascii_case("MSTaskSwWClass")
+        || cls.eq_ignore_ascii_case("NotifyIconOverflowWindow")
+    {
+        return "Taakbalk".to_string();
+    }
+    if cls.eq_ignore_ascii_case("Progman")
+        || cls.eq_ignore_ascii_case("WorkerW")
+        || window_title.eq_ignore_ascii_case("Program Manager")
+    {
+        return "Bureaublad".to_string();
+    }
+    base_app.to_string()
+}
+
 /// Localizes built-in Windows shell app names ("Windows Verkenner" <-> "File Explorer",
-/// "Kladblok" <-> "Notepad") so English/German/French guides never leak Dutch app names.
+/// "Taakbalk" <-> "Taskbar", "Bureaublad" <-> "Desktop", "Kladblok" <-> "Notepad")
+/// so non-Dutch guides never leak Dutch app names.
 pub fn localize_app_name(app_name: &str, lang: &str) -> String {
     crate::model::localize_builtin_app_name(app_name, lang)
 }

@@ -980,9 +980,9 @@ pub fn run_inprocess_qwen_chat_streaming(
 
     let mut logits = logits.ok_or_else(|| "Lege invoer voor de schrijfhulp.".to_string())?;
     let mut generated: Vec<u32> = Vec::with_capacity(allowed_new_tokens.min(256));
-    // Gentle anti-loop penalty only (too high >1.08 suppresses valid repeated Dutch nouns like 'factuur'!)
-    let repeat_window = 20usize;
-    let repeat_penalty = 1.03f32;
+    // Gentle deduplicated anti-loop penalty over a 48-token window (never compounds on common words/quotes!)
+    let repeat_window = 48usize;
+    let repeat_penalty = 1.05f32;
     let mut timed_out = false;
     let mut finished_cleanly = false;
 
@@ -1071,7 +1071,10 @@ fn sample_greedy_with_repeat_penalty(
 
     let mut scores = flat;
     let start = recent.len().saturating_sub(window);
-    for &tok in &recent[start..] {
+    let mut seen: Vec<u32> = recent[start..].to_vec();
+    seen.sort_unstable();
+    seen.dedup();
+    for tok in seen {
         if let Some(v) = scores.get_mut(tok as usize) {
             if v.is_finite() {
                 if *v > 0.0 {

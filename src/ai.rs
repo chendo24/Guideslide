@@ -364,19 +364,162 @@ fn preserve_existing_tip(step: &Step) -> String {
     step.tip.trim().to_string()
 }
 
+fn is_taskbar_app_name(app: &str) -> bool {
+    matches!(
+        app.trim().to_lowercase().as_str(),
+        "taakbalk"
+            | "taskbar"
+            | "taskleiste"
+            | "barre des tâches"
+            | "barra de tareas"
+            | "barra de tarefas"
+            | "barra delle applicazioni"
+            | "pasek zadań"
+    )
+}
+
+fn is_desktop_app_name(app: &str) -> bool {
+    matches!(
+        app.trim().to_lowercase().as_str(),
+        "bureaublad" | "desktop" | "bureau" | "escritorio" | "área de trabalho" | "pulpit"
+    )
+}
+
+fn is_explorer_app_name(app: &str) -> bool {
+    matches!(
+        app.trim().to_lowercase().as_str(),
+        "windows verkenner"
+            | "file explorer"
+            | "explorer"
+            | "datei-explorer"
+            | "explorateur de fichiers"
+            | "explorador de archivos"
+            | "explorador de arquivos"
+            | "esplora file"
+            | "eksplorator plików"
+    )
+}
+
+fn is_taskbar_click(step: &Step) -> bool {
+    if is_taskbar_app_name(&step.ui_info.app_name) {
+        return true;
+    }
+    // Backwards-compatibility for guides recorded before Shell_TrayWnd classification:
+    // a click at the very bottom taskbar strip (ny >= 0.92) attributed to Explorer with no window title.
+    if matches!(step.kind, StepKind::LeftClick | StepKind::RightClick | StepKind::DoubleClick)
+        && is_explorer_app_name(&step.ui_info.app_name)
+        && step.click_pos.is_some_and(|(_, ny)| ny >= 0.92)
+    {
+        let wt = step.ui_info.window_title.trim();
+        if wt.is_empty()
+            || wt.eq_ignore_ascii_case("Program Manager")
+            || wt.eq_ignore_ascii_case("Taakbalk")
+            || wt.eq_ignore_ascii_case("Taskbar")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_desktop_click(step: &Step) -> bool {
+    if is_desktop_app_name(&step.ui_info.app_name) {
+        return true;
+    }
+    is_explorer_app_name(&step.ui_info.app_name)
+        && step.ui_info.window_title.trim().eq_ignore_ascii_case("Program Manager")
+}
+
+/// When the user clicks an icon on the Windows Taskbar or Desktop and neither UIA nor OCR captured
+/// its label (e.g. icon-only pinned apps like Microsoft Edge), infers the launched application name
+/// from the next step's window if it switched to a real application!
+fn infer_launched_app_from_next(step: &Step, next_step: Option<&Step>) -> Option<String> {
+    if !matches!(step.kind, StepKind::LeftClick | StepKind::DoubleClick) {
+        return None;
+    }
+    let on_taskbar = is_taskbar_click(step);
+    let on_desktop = is_desktop_click(step);
+    if !on_taskbar && !on_desktop {
+        return None;
+    }
+    let next = next_step?;
+    let next_app = next.ui_info.app_name.trim();
+    if next_app.is_empty() || is_taskbar_app_name(next_app) || is_desktop_app_name(next_app) {
+        return None;
+    }
+    // If this was a legacy Explorer-attributed taskbar click, only infer if the next step switched
+    // to a distinct app (or Explorer with an actual folder window title).
+    if is_explorer_app_name(&step.ui_info.app_name) && is_explorer_app_name(next_app) {
+        if next.ui_info.window_title.trim().is_empty()
+            || next.ui_info.window_title.trim().eq_ignore_ascii_case("Program Manager")
+        {
+            return None;
+        }
+    }
+    Some(truncate_str(next_app, 48))
+}
+
+fn format_app_location_nl(step: &Step, eff_label: &str) -> String {
+    if is_taskbar_click(step) {
+        return " op de taakbalk".to_string();
+    }
+    if is_desktop_click(step) {
+        return " op het bureaublad".to_string();
+    }
+    let app = step.ui_info.app_name.trim();
+    if app.is_empty() || (!eff_label.is_empty() && app.eq_ignore_ascii_case(eff_label)) {
+        String::new()
+    } else {
+        format!(" in {app}")
+    }
+}
+
+fn join_list_nl(items: &[String]) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].clone(),
+        2 => format!("{} en {}", items[0], items[1]),
+        _ => format!(
+            "{} en {}",
+            items[..items.len() - 1].join(", "),
+            items[items.len() - 1]
+        ),
+    }
+}
+
 /// Resolves the most accurate UI button/field label by combining Windows UI Automation with
-/// real text read directly from the step's screenshot via Windows OCR.
-/// Returns `(resolved_label, came_from_photo_ocr)`. Never leaks weak UIA container garbage!
-fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis, lang: &str) -> (String, bool) {
+/// real text read directly from the step's screenshot via Windows OCR, plus taskbar/desktop
+/// launch inference from the following step when an icon-only button has no visible text.
+/// Returns `(resolved_label, came_from_photo_ocr)`. Never leaks weak UIA container or icon OCR garbage!
+fn resolve_effective_label(
+    step: &Step,
+    analysis: &ScreenshotAnalysis,
+    next_step: Option<&Step>,
+    lang: &str,
+) -> (String, bool) {
     let raw_uia = step.ui_info.name.trim();
     let cleaned_uia = local_ocr::clean_ui_label(raw_uia);
-    let uia_weak = local_ocr::is_weak_or_noisy_ui_label(raw_uia);
+    let effective_app = if is_taskbar_click(step) {
+        "Taakbalk"
+    } else if is_desktop_click(step) {
+        "Bureaublad"
+    } else {
+        step.ui_info.app_name.trim()
+    };
+    let uia_weak = local_ocr::is_weak_or_noisy_ui_label_in_context(
+        raw_uia,
+        &step.ui_info.control_type,
+        effective_app,
+    );
 
     match step.kind {
         StepKind::TypeText => {
             if let Some(ref field_lbl) = analysis.input_field_label {
                 let clean_ocr = local_ocr::clean_ui_label(field_lbl);
-                if !clean_ocr.is_empty() && (uia_weak || cleaned_uia.is_empty()) {
+                if !clean_ocr.is_empty()
+                    && !local_ocr::is_gibberish_or_icon_ocr(&clean_ocr)
+                    && (uia_weak || cleaned_uia.is_empty())
+                {
                     return (truncate_str(&clean_ocr, 48), true);
                 }
             }
@@ -407,7 +550,10 @@ fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis, lang: &st
         StepKind::LeftClick | StepKind::RightClick | StepKind::DoubleClick => {
             if let Some(ref ocr_lbl) = analysis.clicked_label {
                 let clean_ocr = local_ocr::clean_ui_label(ocr_lbl);
-                if !clean_ocr.is_empty() && clean_ocr.chars().count() <= 92 {
+                if !clean_ocr.is_empty()
+                    && !local_ocr::is_gibberish_or_icon_ocr(&clean_ocr)
+                    && clean_ocr.chars().count() <= 92
+                {
                     if uia_weak
                         || cleaned_uia.is_empty()
                         || (analysis.clicked_label_exact
@@ -418,11 +564,13 @@ fn resolve_effective_label(step: &Step, analysis: &ScreenshotAnalysis, lang: &st
                     }
                 }
             }
-            if uia_weak {
-                (String::new(), false)
-            } else {
-                (truncate_str(&cleaned_uia, 56), false)
+            if !uia_weak && !cleaned_uia.is_empty() {
+                return (truncate_str(&cleaned_uia, 56), false);
             }
+            if let Some(launched) = infer_launched_app_from_next(step, next_step) {
+                return (launched, false);
+            }
+            (String::new(), false)
         }
         _ => {
             if uia_weak {
@@ -463,17 +611,12 @@ fn is_auto_generated_title(step: &Step) -> bool {
 
 fn is_default_project_subtitle(sub: &str) -> bool {
     let t = sub.trim();
-    t.is_empty()
-        || t.eq_ignore_ascii_case("Stapsgewijze handleiding")
+    Project::is_default_cover_subtitle(t)
         || t.starts_with("Stapsgewijze werkinstructie (")
 }
 
 fn is_default_project_intro(intro: &str) -> bool {
-    let t = intro.trim();
-    t.is_empty()
-        || t.eq_ignore_ascii_case(
-            "Volg de onderstaande stappen om deze taak snel en foutloos uit te voeren.",
-        )
+    Project::is_default_cover_intro(intro)
 }
 
 fn is_auto_generated_description(step: &Step) -> bool {
@@ -556,14 +699,27 @@ pub fn build_offline_polish_from_analyses(
     analyses: &[ScreenshotAnalysis],
 ) -> AiPolishResult {
     let mut apps: Vec<String> = Vec::new();
+    let mut non_shell_apps: Vec<String> = Vec::new();
     for s in &project.steps {
         let a = s.ui_info.app_name.trim();
         if !a.is_empty() && !apps.iter().any(|x| x.eq_ignore_ascii_case(a)) {
             apps.push(a.to_string());
         }
+        if !a.is_empty()
+            && !is_taskbar_click(s)
+            && !is_desktop_click(s)
+            && !non_shell_apps.iter().any(|x| x.eq_ignore_ascii_case(a))
+        {
+            non_shell_apps.push(a.to_string());
+        }
     }
+    let display_apps = if !non_shell_apps.is_empty() {
+        &non_shell_apps
+    } else {
+        &apps
+    };
 
-    let primary_app = apps
+    let primary_app = display_apps
         .first()
         .cloned()
         .unwrap_or_else(|| "het programma".to_string());
@@ -571,7 +727,12 @@ pub fn build_offline_polish_from_analyses(
     let mut resolved_labels: Vec<(String, bool)> = Vec::with_capacity(project.steps.len());
     for (i, step) in project.steps.iter().enumerate() {
         let an = analyses.get(i).cloned().unwrap_or_default();
-        resolved_labels.push(resolve_effective_label(step, &an, "nl"));
+        resolved_labels.push(resolve_effective_label(
+            step,
+            &an,
+            project.steps.get(i + 1),
+            "nl",
+        ));
     }
 
     let photos_checked = analyses.iter().filter(|a| a.photo_checked).count();
@@ -581,11 +742,11 @@ pub fn build_offline_polish_from_analyses(
         .filter(|a| a.should_flag || !a.check_warning.is_empty())
         .count();
 
-    let intro = if apps.len() > 1 {
+    let intro = if display_apps.len() > 1 {
         format!(
             "In deze handleiding doorloop je in {} duidelijke stappen het volledige proces in {}. Volg steeds de genummerde aanwijzingen op het scherm.",
             project.steps.len(),
-            apps.join(" en ")
+            join_list_nl(display_apps)
         )
     } else {
         format!(
@@ -598,50 +759,70 @@ pub fn build_offline_polish_from_analyses(
     let mut polished = Vec::with_capacity(project.steps.len());
     for (i, step) in project.steps.iter().enumerate() {
         let an = analyses.get(i).cloned().unwrap_or_default();
-        let next_heading = analyses
-            .get(i + 1)
-            .and_then(|na| na.screen_headings.first())
-            .filter(|nh| {
-                an.screen_headings
-                    .first()
-                    .map_or(true, |cur| !cur.eq_ignore_ascii_case(nh))
+        let cur_screen = resolve_step_screen_name(step, &an);
+        let next_step = project.steps.get(i + 1);
+        let next_heading = next_step
+            .and_then(|ns| {
+                let na = analyses.get(i + 1).cloned().unwrap_or_default();
+                resolve_step_screen_name(ns, &na)
             })
-            .cloned();
+            .filter(|nh| {
+                cur_screen
+                    .as_deref()
+                    .is_none_or(|cur| !cur.eq_ignore_ascii_case(nh))
+            });
         let (eff_label, from_photo) = &resolved_labels[i];
 
-        let app_in = if step.ui_info.app_name.trim().is_empty() {
-            String::new()
-        } else {
-            format!(" in {}", step.ui_info.app_name.trim())
-        };
-        let next_clause = next_heading
-            .as_deref()
+        let app_loc = format_app_location_nl(step, eff_label);
+        let on_shell_launcher = is_taskbar_click(step) || is_desktop_click(step);
+        let launches_next_app = on_shell_launcher
+            && !eff_label.is_empty()
+            && next_step.is_some_and(|ns| {
+                let na = ns.ui_info.app_name.trim();
+                !na.is_empty()
+                    && (na.eq_ignore_ascii_case(eff_label)
+                        || eff_label.to_lowercase().contains(&na.to_lowercase()))
+            });
+        let useful_next_heading = next_heading.as_deref().filter(|h| {
+            !h.eq_ignore_ascii_case(eff_label) && !local_ocr::is_gibberish_or_icon_ocr(h)
+        });
+        let next_clause = useful_next_heading
             .map(|h| format!(" zodat '{h}' verschijnt"))
             .unwrap_or_else(|| " om naar de volgende stap te gaan".to_string());
 
         let (mut title, mut desc) = match step.kind {
             StepKind::LeftClick => {
-                if !eff_label.is_empty() {
+                if launches_next_app {
+                    (
+                        format!("Open '{eff_label}'"),
+                        format!("Klik op '{eff_label}'{app_loc} om {eff_label} te openen."),
+                    )
+                } else if !eff_label.is_empty() {
                     let t = format!("Klik op '{eff_label}'");
-                    let d = format!("Klik op '{eff_label}'{app_in}{next_clause}.");
+                    let d = format!("Klik op '{eff_label}'{app_loc}{next_clause}.");
                     (t, d)
                 } else {
                     (
                         "Klik op het gemarkeerde punt".to_string(),
-                        format!("Klik op de gemarkeerde plek op het scherm{app_in}{next_clause}."),
+                        format!("Klik op de gemarkeerde plek op het scherm{app_loc}{next_clause}."),
                     )
                 }
             }
             StepKind::DoubleClick => {
-                if !eff_label.is_empty() {
+                if launches_next_app {
                     (
                         format!("Open '{eff_label}'"),
-                        format!("Dubbelklik op '{eff_label}'{app_in} om dit te openen."),
+                        format!("Dubbelklik op '{eff_label}'{app_loc} om {eff_label} te openen."),
+                    )
+                } else if !eff_label.is_empty() {
+                    (
+                        format!("Open '{eff_label}'"),
+                        format!("Dubbelklik op '{eff_label}'{app_loc} om dit te openen."),
                     )
                 } else {
                     (
                         "Open het geselecteerde onderdeel".to_string(),
-                        format!("Dubbelklik op de gemarkeerde plek{app_in} om dit te openen."),
+                        format!("Dubbelklik op de gemarkeerde plek{app_loc} om dit te openen."),
                     )
                 }
             }
@@ -650,25 +831,26 @@ pub fn build_offline_polish_from_analyses(
                     (
                         format!("Open het menu bij '{eff_label}'"),
                         format!(
-                            "Klik met de rechtermuisknop op '{eff_label}'{app_in} om de beschikbare opties te tonen."
+                            "Klik met de rechtermuisknop op '{eff_label}'{app_loc} om de beschikbare opties te tonen."
                         ),
                     )
                 } else {
                     (
                         "Open het contextmenu".to_string(),
                         format!(
-                            "Klik met de rechtermuisknop op de gemarkeerde plek{app_in} om het keuzemenu te openen."
+                            "Klik met de rechtermuisknop op de gemarkeerde plek{app_loc} om het keuzemenu te openen."
                         ),
                     )
                 }
             }
             StepKind::TypeText => {
                 let typed = format_typed_for_prompt(step, "nl");
+                let low_lbl = eff_label.to_lowercase();
                 let field_phrase = if !eff_label.is_empty() {
-                    if eff_label.to_lowercase().starts_with("adresbalk")
-                        || eff_label.to_lowercase().starts_with("zoekveld")
-                    {
+                    if low_lbl.starts_with("adresbalk") {
                         format!("de {eff_label}")
+                    } else if low_lbl.starts_with("zoekveld") {
+                        format!("het {eff_label}")
                     } else {
                         format!("het veld '{eff_label}'")
                     }
@@ -686,28 +868,38 @@ pub fn build_offline_polish_from_analyses(
                             }
                         ),
                         format!(
-                            "Vul je eigen gegevens in bij {field_phrase}{app_in} en ga daarna verder."
+                            "Vul je eigen gegevens in bij {field_phrase}{app_loc} en ga daarna verder."
                         ),
                     )
                 } else if let Some(t) = typed {
+                    let is_search_or_url = low_lbl.contains("zoek")
+                        || low_lbl.contains("adresbalk")
+                        || t.contains(".nl")
+                        || t.contains(".com")
+                        || t.contains("http");
+                    let desc_text = if is_search_or_url || useful_next_heading.is_some() {
+                        format!(
+                            "Typ '{t}' in {field_phrase}{app_loc} en bevestig met Enter{next_clause}."
+                        )
+                    } else {
+                        format!("Typ '{t}' in {field_phrase}{app_loc}.")
+                    };
                     (
-                        if eff_label.to_lowercase().contains("zoek") {
+                        if low_lbl.contains("zoek") {
                             format!("Zoek op '{t}'")
-                        } else if eff_label.to_lowercase().contains("adresbalk") {
+                        } else if low_lbl.contains("adresbalk") {
                             format!("Ga naar '{t}'")
                         } else if !eff_label.is_empty() {
                             format!("Vul '{eff_label}' in")
                         } else {
                             format!("Typ '{t}'")
                         },
-                        format!(
-                            "Typ '{t}' in {field_phrase}{app_in} en bevestig met Enter{next_clause}."
-                        ),
+                        desc_text,
                     )
                 } else {
                     (
                         format!("Vul {field_phrase} in"),
-                        format!("Vul de gewenste gegevens in bij {field_phrase}{app_in}."),
+                        format!("Vul de gewenste gegevens in bij {field_phrase}{app_loc}."),
                     )
                 }
             }
@@ -728,12 +920,12 @@ pub fn build_offline_polish_from_analyses(
                 } else if !eff_label.is_empty() {
                     (
                         format!("Sleep '{eff_label}'"),
-                        format!("Sleep '{eff_label}'{app_in} naar de aangegeven bestemming."),
+                        format!("Sleep '{eff_label}'{app_loc} naar de aangegeven bestemming."),
                     )
                 } else {
                     (
                         "Sleep het onderdeel".to_string(),
-                        format!("Sleep het gemarkeerde onderdeel{app_in} naar de aangegeven bestemming."),
+                        format!("Sleep het gemarkeerde onderdeel{app_loc} naar de aangegeven bestemming."),
                     )
                 }
             }
@@ -771,8 +963,8 @@ pub fn build_offline_polish_from_analyses(
     AiPolishResult {
         project_id: project.id.clone(),
         title: if project.title.trim().is_empty()
-            || project.title == "Nieuwe handleiding"
-            || project.title == "Nieuwe opname"
+            || Project::is_default_new_guide_title(&project.title)
+            || Project::is_default_new_recording_title(&project.title)
         {
             Some(format!("Handleiding: werken met {primary_app}"))
         } else {
@@ -937,7 +1129,7 @@ pub fn polish_project_with_precomputed_analyses(
         .steps
         .iter()
         .enumerate()
-        .map(|(i, s)| resolve_effective_label(s, &analyses[i], lang))
+        .map(|(i, s)| resolve_effective_label(s, &analyses[i], project.steps.get(i + 1), lang))
         .collect();
 
     let step_sys = build_step_system_prompt(project, cfg, lang);
@@ -1008,17 +1200,19 @@ pub fn polish_project_with_precomputed_analyses(
         }
 
         let cur_screen = resolve_step_screen_name(step, an);
-        let next_screen = analyses
-            .get(i + 1)
-            .and_then(|na| {
-                na.screen_headings.first().cloned().or_else(|| {
-                    project
-                        .steps
-                        .get(i + 1)
-                        .and_then(|ns| resolve_step_screen_name(ns, na))
-                })
+        let next_step = project.steps.get(i + 1);
+        let next_screen = next_step
+            .and_then(|ns| {
+                analyses
+                    .get(i + 1)
+                    .and_then(|na| resolve_step_screen_name(ns, na))
             })
-            .filter(|nh| cur_screen.as_deref().is_none_or(|cur| !cur.eq_ignore_ascii_case(nh)));
+            .filter(|nh| {
+                cur_screen
+                    .as_deref()
+                    .is_none_or(|cur| !cur.eq_ignore_ascii_case(nh))
+                    && !nh.eq_ignore_ascii_case(eff_label)
+            });
         let prev_title = if is_single {
             i.checked_sub(1)
                 .and_then(|pi| project.steps.get(pi))
@@ -1037,6 +1231,7 @@ pub fn polish_project_with_precomputed_analyses(
             cur_screen.as_deref(),
             prev_title,
             next_screen.as_deref(),
+            next_step,
             lang,
         );
 
@@ -1046,7 +1241,7 @@ pub fn polish_project_with_precomputed_analyses(
             &step_sys,
             &user_prompt,
             step_prefix,
-            120,
+            140,
             step_timeout,
             has_complete_polish_step_lines,
             |sub| {
@@ -1066,13 +1261,9 @@ pub fn polish_project_with_precomputed_analyses(
             }
         };
 
-        if (outcome.timed_out || outcome.hit_token_limit)
-            && !has_complete_polish_step_lines(&outcome.text)
-        {
-            if outcome.timed_out {
-                timed_out_steps += 1;
-                consecutive_timeouts += 1;
-            }
+        if outcome.timed_out && !has_complete_polish_step_lines(&outcome.text) {
+            timed_out_steps += 1;
+            consecutive_timeouts += 1;
             polished_steps.push(fallback);
             continue;
         }
@@ -1092,23 +1283,30 @@ pub fn polish_project_with_precomputed_analyses(
                     .as_deref()
                     .is_none_or(|scr| !t.eq_ignore_ascii_case(scr.trim()))
         });
-        let action_hint = if step.kind == StepKind::Shortcut && !step.mask_typed_text {
+        let action_hint_alt = if step.kind == StepKind::Shortcut && !step.mask_typed_text {
             step.clipboard_text
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or(typed_shown.as_deref())
         } else {
-            typed_shown.as_deref()
+            None
         };
+        let clean_snippets: Vec<String> = an
+            .context_snippets
+            .iter()
+            .filter(|s| !local_ocr::is_gibberish_or_icon_ocr(s))
+            .cloned()
+            .collect();
+        let latin_lang = !matches!(lang, "zh" | "ja" | "ko" | "ar" | "ru" | "uk" | "el" | "hi");
         let accepted_desc = ai_desc.filter(|d| {
             is_valid_output_for_lang(d, min_desc_chars, lang)
-                && (lang != "nl"
+                && (!latin_lang
                     || description_matches_action_or_context(
                         d,
                         eff_label,
-                        action_hint,
-                        &an.context_snippets,
+                        typed_shown.as_deref(),
+                        action_hint_alt,
+                        &clean_snippets,
                     ))
         });
         if accepted_title.is_some() || accepted_desc.is_some() {
@@ -1181,8 +1379,10 @@ pub fn polish_project_with_precomputed_analyses(
         .join("; ");
 
     let keep_existing_title = !project.title.trim().is_empty()
-        && project.title.trim() != "Nieuwe handleiding"
-        && project.title.trim() != "Nieuwe opname";
+        && !Project::is_default_new_guide_title(&project.title)
+        && !Project::is_default_new_recording_title(&project.title);
+    let keep_existing_subtitle = !is_default_project_subtitle(&project.subtitle);
+    let keep_existing_intro = !is_default_project_intro(&project.introduction);
 
     let tone_nl = tone_instruction(&cfg.tone);
     let style_en = if cfg.tone.to_lowercase().contains("zakelijk") {
@@ -1297,17 +1497,25 @@ pub fn polish_project_with_precomputed_analyses(
             .filter(|t| is_valid_output_for_lang(t, 3, lang) && t.chars().count() <= 72)
             .or(base_t)
     };
-    let final_sub = cov_sub
-        .filter(|s| {
-            is_valid_output_for_lang(s, min_sub_len, lang)
-                && s.chars().count() <= 92
-                && !s.eq_ignore_ascii_case(project.title.trim())
-        })
-        .or_else(|| if lang == "nl" { baseline.subtitle } else { None });
-    let final_intro = cov_intro
-        .filter(|s| is_valid_output_for_lang(s, min_intro_len, lang))
-        .map(ensure_sentence_end)
-        .or_else(|| if lang == "nl" { baseline.introduction } else { None });
+    let final_sub = if keep_existing_subtitle {
+        None
+    } else {
+        cov_sub
+            .filter(|s| {
+                is_valid_output_for_lang(s, min_sub_len, lang)
+                    && s.chars().count() <= 92
+                    && !s.eq_ignore_ascii_case(project.title.trim())
+            })
+            .or_else(|| if lang == "nl" { baseline.subtitle } else { None })
+    };
+    let final_intro = if keep_existing_intro {
+        None
+    } else {
+        cov_intro
+            .filter(|s| is_valid_output_for_lang(s, min_intro_len, lang))
+            .map(ensure_sentence_end)
+            .or_else(|| if lang == "nl" { baseline.introduction } else { None })
+    };
 
     on_progress(1.0, "Foto's gecontroleerd en teksten verbeterd!".to_string());
 
@@ -1776,8 +1984,8 @@ and second 'Description:' with 1 or 2 clear sentences in {} mentioning the exact
 
     let title = project.title.trim();
     if !title.is_empty()
-        && title != "Nieuwe handleiding"
-        && title != "Nieuwe opname"
+        && !Project::is_default_new_guide_title(title)
+        && !Project::is_default_new_recording_title(title)
     {
         sys.push_str(&format!(
             "\n{}: {}.",
@@ -1807,33 +2015,72 @@ and second 'Description:' with 1 or 2 clear sentences in {} mentioning the exact
     sys
 }
 
-/// Cleans browser/app suffixes from window titles (e.g. `"Reddit News - Brave"` -> `"Reddit News"`).
+/// Cleans browser/app suffixes from window titles (e.g. `"Reddit News - Brave"` -> `"Reddit News"`),
+/// and ALWAYS prefers clean Win32 window titles over noisy top-of-screen OCR fragments!
 fn resolve_step_screen_name(step: &Step, an: &ScreenshotAnalysis) -> Option<String> {
-    if let Some(h) = an.screen_headings.first().filter(|s| !s.trim().is_empty()) {
-        return Some(truncate_str(h.trim(), 56));
-    }
+    // 1. Prefer real Win32 window title (stripped of browser profile / app suffixes)
     let wt = step.ui_info.window_title.trim();
-    if wt.is_empty() {
-        return None;
-    }
-    let cleaned = wt
-        .rsplit_once(" - ")
-        .map(|(left, right)| {
-            let rlow = right.to_lowercase();
-            if rlow.contains("brave")
+    if !wt.is_empty() {
+        let mut cleaned = wt;
+        for _ in 0..2 {
+            let Some((left, right)) = cleaned.rsplit_once(" - ") else {
+                break;
+            };
+            let rlow = right.trim().to_lowercase();
+            let is_browser_or_profile_suffix = rlow.contains("brave")
                 || rlow.contains("chrome")
                 || rlow.contains("edge")
                 || rlow.contains("firefox")
                 || rlow.contains("opera")
-            {
-                left.trim()
+                || rlow.contains("vivaldi")
+                || rlow.starts_with("work")
+                || rlow.starts_with("personal")
+                || rlow.starts_with("persoonlijk")
+                || rlow.starts_with("werk")
+                || rlow.starts_with("profile ")
+                || rlow.starts_with("profiel ")
+                || rlow.starts_with("and ")
+                || rlow.starts_with("en ");
+            if is_browser_or_profile_suffix && !left.trim().is_empty() {
+                cleaned = left.trim();
             } else {
-                wt
+                break;
             }
-        })
-        .unwrap_or(wt);
-    let cleaned = cleaned.trim();
-    (!cleaned.is_empty()).then(|| truncate_str(cleaned, 56))
+        }
+        let cleaned = cleaned.trim();
+        let clow = cleaned.to_lowercase();
+        let is_generic_title = cleaned.is_empty()
+            || matches!(
+                clow.as_str(),
+                "program manager"
+                    | "task switching"
+                    | "taakbalk"
+                    | "taskbar"
+                    | "nieuw tabblad"
+                    | "new tab"
+                    | "start"
+                    | "zoeken"
+                    | "search"
+                    | "windows verkenner"
+                    | "file explorer"
+            )
+            || local_ocr::is_gibberish_or_icon_ocr(cleaned);
+        if !is_generic_title {
+            return Some(truncate_str(cleaned, 56));
+        }
+    }
+
+    // 2. Fall back to clean OCR screen heading (strictly rejecting gibberish/icon noise like "C QI")
+    for h in &an.screen_headings {
+        let trimmed = h.trim();
+        if trimmed.chars().count() >= 4
+            && !local_ocr::is_gibberish_or_icon_ocr(trimmed)
+            && !local_ocr::is_weak_or_noisy_ui_label(trimmed)
+        {
+            return Some(truncate_str(trimmed, 56));
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1846,10 +2093,27 @@ fn build_step_user_prompt(
     cur_screen: Option<&str>,
     prev_title: Option<&str>,
     next_screen: Option<&str>,
+    next_step: Option<&Step>,
     lang: &str,
 ) -> String {
     let is_nl = lang == "nl";
-    let app = truncate_str(step.ui_info.app_name.trim(), 40);
+    let on_taskbar = is_taskbar_click(step);
+    let on_desktop = is_desktop_click(step);
+    let launches_next_app = (on_taskbar || on_desktop)
+        && !eff_label.is_empty()
+        && next_step.is_some_and(|ns| {
+            let na = ns.ui_info.app_name.trim();
+            !na.is_empty()
+                && (na.eq_ignore_ascii_case(eff_label)
+                    || eff_label.to_lowercase().contains(&na.to_lowercase()))
+        });
+    let app = if on_taskbar {
+        if is_nl { "Windows Taakbalk".to_string() } else { "Windows Taskbar".to_string() }
+    } else if on_desktop {
+        if is_nl { "Windows Bureaublad".to_string() } else { "Windows Desktop".to_string() }
+    } else {
+        truncate_str(step.ui_info.app_name.trim(), 40)
+    };
     let typed_shown = format_typed_for_prompt(step, lang);
     let ctrl_nl = crate::model::control_type_to_nl(&step.ui_info.control_type);
     let ctrl_en = match step.ui_info.control_type.as_str() {
@@ -1879,7 +2143,10 @@ fn build_step_user_prompt(
     let action_fact = if is_nl {
         match step.kind {
             StepKind::LeftClick => {
-                if !eff_label.is_empty() {
+                if launches_next_app {
+                    let surface = if on_taskbar { "de taakbalk" } else { "het bureaublad" };
+                    format!("Open '{eff_label}' via het icoon op {surface}")
+                } else if !eff_label.is_empty() {
                     if !ctrl_nl.is_empty() {
                         format!("Klik op {ctrl_nl} '{eff_label}'")
                     } else {
@@ -1899,7 +2166,10 @@ fn build_step_user_prompt(
                 }
             }
             StepKind::DoubleClick => {
-                if !eff_label.is_empty() {
+                if launches_next_app {
+                    let surface = if on_taskbar { "de taakbalk" } else { "het bureaublad" };
+                    format!("Open '{eff_label}' door te dubbelklikken op {surface}")
+                } else if !eff_label.is_empty() {
                     format!("Dubbelklik op '{eff_label}'")
                 } else {
                     "Dubbelklik op de gemarkeerde plek".to_string()
@@ -1947,7 +2217,10 @@ fn build_step_user_prompt(
     } else {
         match step.kind {
             StepKind::LeftClick => {
-                if !eff_label.is_empty() {
+                if launches_next_app {
+                    let surface = if on_taskbar { "the Windows taskbar" } else { "the desktop" };
+                    format!("Open '{eff_label}' by clicking its icon on {surface}")
+                } else if !eff_label.is_empty() {
                     if !ctrl_en.is_empty() {
                         format!("Click {ctrl_en} '{eff_label}'")
                     } else {
@@ -1967,7 +2240,10 @@ fn build_step_user_prompt(
                 }
             }
             StepKind::DoubleClick => {
-                if !eff_label.is_empty() {
+                if launches_next_app {
+                    let surface = if on_taskbar { "the Windows taskbar" } else { "the desktop" };
+                    format!("Open '{eff_label}' by double-clicking its icon on {surface}")
+                } else if !eff_label.is_empty() {
                     format!("Double-click '{eff_label}'")
                 } else {
                     "Double-click the highlighted item".to_string()
@@ -2022,6 +2298,7 @@ fn build_step_user_prompt(
         let nearby: Vec<String> = an
             .context_snippets
             .iter()
+            .filter(|s| !local_ocr::is_gibberish_or_icon_ocr(s))
             .take(3)
             .map(|s| {
                 let cleaned = s.trim().trim_end_matches([':', '|', ';']).trim();
@@ -2109,22 +2386,87 @@ fn ensure_sentence_end(mut s: String) -> String {
     s
 }
 
+fn is_grounding_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "de" | "het"
+            | "een"
+            | "van"
+            | "voor"
+            | "met"
+            | "naar"
+            | "aan"
+            | "uit"
+            | "op"
+            | "in"
+            | "en"
+            | "of"
+            | "om"
+            | "te"
+            | "deze"
+            | "dit"
+            | "die"
+            | "dat"
+            | "bij"
+            | "als"
+            | "klik"
+            | "knop"
+            | "veld"
+            | "menu"
+            | "the"
+            | "and"
+            | "for"
+            | "with"
+            | "from"
+            | "that"
+            | "this"
+            | "into"
+            | "your"
+            | "click"
+            | "button"
+            | "field"
+            | "der"
+            | "das"
+            | "und"
+            | "für"
+            | "mit"
+            | "les"
+            | "des"
+            | "pour"
+            | "avec"
+            | "los"
+            | "las"
+            | "para"
+            | "con"
+    )
+}
+
 /// Ensures the rewritten description actually references this step's button/field, typed text,
-/// or visible surrounding OCR context instead of drifting off-topic.
+/// or (when no explicit label/text exists) visible surrounding OCR context instead of drifting off-topic.
 fn description_matches_action_or_context(
     desc: &str,
     eff_label: &str,
     typed: Option<&str>,
+    alt_typed: Option<&str>,
     context_snippets: &[String],
 ) -> bool {
     if description_matches_action(desc, eff_label, typed) {
         return true;
     }
+    if let Some(alt) = alt_typed.filter(|t| !t.trim().is_empty() && !t.starts_with('[')) {
+        if description_matches_action(desc, "", Some(alt)) {
+            return true;
+        }
+    }
+    // Never let ambient OCR snippets override a real concrete button/field label!
+    if !eff_label.trim().is_empty() {
+        return false;
+    }
     let low = desc.to_lowercase();
     context_snippets.iter().take(3).any(|snip| {
         snip.split(|c: char| !c.is_alphanumeric())
             .map(|w| w.to_lowercase())
-            .filter(|w| w.chars().count() >= 4)
+            .filter(|w| w.chars().count() >= 4 && !is_grounding_stopword(w))
             .any(|w| low.contains(w.as_str()))
     })
 }
@@ -2132,15 +2474,22 @@ fn description_matches_action_or_context(
 fn description_matches_action(desc: &str, eff_label: &str, typed: Option<&str>) -> bool {
     let low = desc.to_lowercase();
     let check_words = |src: &str| -> bool {
-        let words: Vec<String> = src
+        let all_words: Vec<String> = src
             .split(|c: char| !c.is_alphanumeric())
             .map(|w| w.to_lowercase())
             .filter(|w| w.chars().count() >= 3)
             .collect();
-        if words.is_empty() {
+        let meaningful: Vec<&String> = all_words
+            .iter()
+            .filter(|w| !is_grounding_stopword(w.as_str()))
+            .collect();
+        if !meaningful.is_empty() {
+            return meaningful.iter().any(|w| low.contains(w.as_str()));
+        }
+        if all_words.is_empty() {
             return true;
         }
-        words.iter().any(|w| low.contains(w.as_str()))
+        all_words.iter().any(|w| low.contains(w.as_str()))
     };
 
     let has_label = !eff_label.trim().is_empty();
@@ -2152,6 +2501,23 @@ fn description_matches_action(desc: &str, eff_label: &str, typed: Option<&str>) 
         (false, Some(t)) => check_words(t),
         (false, None) => true,
     }
+}
+
+/// Rejects malformed dot runs (`..` or `....`) while allowing legitimate UI ellipses (`...`)
+/// such as `'Extract All...'` or `'Opslaan als...'`.
+fn has_broken_dot_run(s: &str) -> bool {
+    let mut run = 0usize;
+    for ch in s.chars() {
+        if ch == '.' {
+            run += 1;
+        } else {
+            if run == 2 || run >= 4 {
+                return true;
+            }
+            run = 0;
+        }
+    }
+    run == 2 || run >= 4
 }
 
 fn is_valid_output_for_lang(s: &str, min_len: usize, lang: &str) -> bool {
@@ -2180,15 +2546,19 @@ fn is_valid_output_for_lang(s: &str, min_len: usize, lang: &str) -> bool {
         || low.starts_with("betreft de ")
         || low.ends_with(':')
         || t.contains('|')
-        || t.contains("..")
+        || has_broken_dot_run(t)
         || t.contains(" .")
         || low == "..."
     {
         return false;
     }
-    // Reject stray Chinese characters in non-CJK languages (Qwen2.5 fallback hallucination guard)
+    // Reject stray CJK / Kana / Hangul characters in non-CJK languages (Qwen2.5 hallucination guard)
     if !matches!(lang, "zh" | "ja" | "ko")
-        && t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        && t.chars().any(|c| {
+            ('\u{3000}'..='\u{30FF}').contains(&c)
+                || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+        })
     {
         return false;
     }
@@ -2231,16 +2601,14 @@ fn sanitize_plain_line(raw: &str) -> String {
 
 fn strip_key_prefix<'a>(line: &'a str, keys: &[&str]) -> Option<&'a str> {
     let trimmed = line.trim().trim_start_matches(['-', '*', '•', '#']).trim();
-    for &k in keys {
-        // ASCII case-insensitive prefix match guaranteed to land on exact char boundary
-        if let Some(head) = trimmed.get(..k.len()) {
-            if head.eq_ignore_ascii_case(k) {
-                let rest = trimmed[k.len()..].trim_start();
-                if let Some(after_colon) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('：')) {
-                    return Some(after_colon.trim());
-                }
-            }
-        }
+    let colon_idx = trimmed.find(':').or_else(|| trimmed.find('：'))?;
+    let colon_len = trimmed[colon_idx..]
+        .chars()
+        .next()
+        .map_or(1, char::len_utf8);
+    let key_part = trimmed[..colon_idx].trim().to_lowercase();
+    if keys.iter().any(|&k| key_part == k) {
+        return Some(trimmed[colon_idx + colon_len..].trim());
     }
     None
 }
@@ -2297,6 +2665,57 @@ fn is_empty_tip_sentinel(raw: &str) -> bool {
         )
 }
 
+const TITLE_KEYS: &[&str] = &["titel", "title", "titre", "título", "titolo", "tytuł"];
+const DESC_KEYS: &[&str] = &[
+    "uitleg",
+    "beschrijving",
+    "description",
+    "beschreibung",
+    "explication",
+    "descripción",
+    "descrizione",
+    "descrição",
+    "opis",
+];
+const TIP_KEYS: &[&str] = &[
+    "tip",
+    "tipp",
+    "aandachtspunt",
+    "let op",
+    "conseil",
+    "consejo",
+    "dica",
+    "suggerimento",
+    "wskazówka",
+];
+const SUBTITLE_KEYS: &[&str] = &[
+    "ondertitel",
+    "subtitle",
+    "untertitel",
+    "sous-titre",
+    "subtítulo",
+    "sottotitolo",
+    "podtytuł",
+];
+const INTRO_KEYS: &[&str] = &[
+    "inleiding",
+    "introductie",
+    "introduction",
+    "einleitung",
+    "introducción",
+    "introduzione",
+    "introdução",
+    "wprowadzenie",
+];
+
+fn has_cjk_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        ('\u{3040}'..='\u{30FF}').contains(&c)
+            || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+    })
+}
+
 fn has_complete_polish_step_lines(partial: &str) -> bool {
     let mut saw_title = false;
     let mut saw_desc = false;
@@ -2310,10 +2729,11 @@ fn has_complete_polish_step_lines(partial: &str) -> bool {
             }
             continue;
         }
-        if strip_key_prefix(t, &["titel", "title"]).is_some() {
+        if strip_key_prefix(t, TITLE_KEYS).is_some() {
             saw_title = true;
-        } else if let Some(rest) = strip_key_prefix(t, &["uitleg", "beschrijving", "description"]) {
-            if rest.chars().count() >= 14 {
+        } else if let Some(rest) = strip_key_prefix(t, DESC_KEYS) {
+            let min_len = if has_cjk_chars(rest) { 8 } else { 16 };
+            if rest.chars().count() >= min_len {
                 saw_desc = true;
             }
         } else if saw_desc {
@@ -2338,13 +2758,14 @@ fn has_complete_step_lines(partial: &str) -> bool {
             }
             continue;
         }
-        if strip_key_prefix(t, &["titel", "title"]).is_some() {
+        if strip_key_prefix(t, TITLE_KEYS).is_some() {
             saw_title = true;
-        } else if let Some(rest) = strip_key_prefix(t, &["uitleg", "beschrijving", "description"]) {
-            if rest.chars().count() >= 18 {
+        } else if let Some(rest) = strip_key_prefix(t, DESC_KEYS) {
+            let min_len = if has_cjk_chars(rest) { 8 } else { 18 };
+            if rest.chars().count() >= min_len {
                 saw_desc = true;
             }
-        } else if let Some(rest) = strip_key_prefix(t, &["tip", "aandachtspunt", "let op"]) {
+        } else if let Some(rest) = strip_key_prefix(t, TIP_KEYS) {
             if !rest.trim().is_empty() {
                 saw_tip = true;
             }
@@ -2367,8 +2788,9 @@ fn has_complete_cover_lines(partial: &str) -> bool {
             }
             continue;
         }
-        if let Some(rest) = strip_key_prefix(t, &["inleiding", "introductie", "introduction"]) {
-            if rest.chars().count() >= 20 {
+        if let Some(rest) = strip_key_prefix(t, INTRO_KEYS) {
+            let min_len = if has_cjk_chars(rest) { 10 } else { 20 };
+            if rest.chars().count() >= min_len {
                 saw_intro = true;
             }
         } else if saw_intro {
@@ -2389,17 +2811,17 @@ fn parse_step_lines(raw: &str) -> (Option<String>, Option<String>, Option<String
         if t.is_empty() {
             continue;
         }
-        if let Some(v) = strip_key_prefix(t, &["titel", "title"]) {
+        if let Some(v) = strip_key_prefix(t, TITLE_KEYS) {
             let s = sanitize_plain_line(v);
             if !s.is_empty() && title.is_none() {
                 title = Some(s);
             }
-        } else if let Some(v) = strip_key_prefix(t, &["uitleg", "beschrijving", "description"]) {
+        } else if let Some(v) = strip_key_prefix(t, DESC_KEYS) {
             let s = sanitize_plain_line(v);
             if !s.is_empty() && desc.is_none() {
                 desc = Some(s);
             }
-        } else if let Some(v) = strip_key_prefix(t, &["tip", "aandachtspunt", "let op"]) {
+        } else if let Some(v) = strip_key_prefix(t, TIP_KEYS) {
             let s = sanitize_plain_line(v);
             if !s.is_empty() && tip.is_none() {
                 tip = Some(s);
@@ -2408,12 +2830,17 @@ fn parse_step_lines(raw: &str) -> (Option<String>, Option<String>, Option<String
             let s = sanitize_plain_line(t);
             let low = s.to_lowercase();
             let is_meta_echo = low.starts_with("actie:")
+                || low.starts_with("action:")
                 || low.starts_with("programma:")
+                || low.starts_with("application:")
                 || low.starts_with("scherm:")
+                || low.starts_with("screen:")
                 || low.starts_with("huidig scherm:")
                 || low.starts_with("volgend scherm:")
+                || low.starts_with("next screen:")
                 || low.starts_with("gevolg op volgende foto:")
                 || low.starts_with("extra toelichting:")
+                || low.starts_with("author note:")
                 || low.starts_with("handleiding:");
             if !s.is_empty() && !is_meta_echo {
                 loose_lines.push(s);
@@ -2421,15 +2848,12 @@ fn parse_step_lines(raw: &str) -> (Option<String>, Option<String>, Option<String
         }
     }
 
+    let mut loose_iter = loose_lines.into_iter();
     if title.is_none() {
-        if let Some(first) = loose_lines.first() {
-            title = Some(first.clone());
-        }
+        title = loose_iter.next();
     }
     if desc.is_none() {
-        if let Some(second) = loose_lines.get(1) {
-            desc = Some(second.clone());
-        }
+        desc = loose_iter.next();
     }
 
     if let Some(ref mut t) = title {
@@ -2459,17 +2883,17 @@ fn parse_cover_lines(raw: &str) -> (Option<String>, Option<String>, Option<Strin
         if t.is_empty() {
             continue;
         }
-        if let Some(v) = strip_key_prefix(t, &["titel", "title"]) {
+        if let Some(v) = strip_key_prefix(t, TITLE_KEYS) {
             let s = sanitize_plain_line(v);
             if !s.is_empty() && title.is_none() {
                 title = Some(s);
             }
-        } else if let Some(v) = strip_key_prefix(t, &["ondertitel", "subtitle"]) {
+        } else if let Some(v) = strip_key_prefix(t, SUBTITLE_KEYS) {
             let s = sanitize_plain_line(v);
             if !s.is_empty() && sub.is_none() {
                 sub = Some(s);
             }
-        } else if let Some(v) = strip_key_prefix(t, &["inleiding", "introductie", "introduction"]) {
+        } else if let Some(v) = strip_key_prefix(t, INTRO_KEYS) {
             let s = sanitize_plain_line(v);
             if !s.is_empty() && intro.is_none() {
                 intro = Some(s);
@@ -2627,6 +3051,7 @@ mod tests {
             scr.as_deref(),
             Some("Open Reddit News"),
             Some("Deadline Artikel"),
+            None,
             "nl",
         );
         assert!(user.contains("Stap 4 van 5"));
@@ -2649,7 +3074,7 @@ mod tests {
         let (ct, cd) = Step::build_shortcut_text_nl("Ctrl + C", &copy_step.ui_info, Some("484039"), false);
         assert!(ct.contains("484039"));
         assert!(cd.contains("484039") && cd.contains("Ctrl + C"));
-        let copy_prompt = build_step_user_prompt(0, 2, &copy_step, "", &ScreenshotAnalysis::default(), None, None, None, "nl");
+        let copy_prompt = build_step_user_prompt(0, 2, &copy_step, "", &ScreenshotAnalysis::default(), None, None, None, None, "nl");
         assert!(copy_prompt.contains("Kopieer '484039'"));
     }
 
@@ -2778,6 +3203,112 @@ mod tests {
         };
         apply_ai_translation(&mut proj, &tr);
         assert!(proj.steps[0].tip.is_empty(), "Translation must never populate an empty tip!");
+    }
+
+    #[test]
+    fn taskbar_edge_click_never_outputs_c_qi_and_infers_microsoft_edge() {
+        // Case A: Modern taskbar capture with UIA name "Microsoft Edge" + noisy OCR "C QI" on step 2
+        let mut proj = Project::new_localized("Nieuwe opname", crate::model::BrandingConfig::default(), "nl");
+        let mut s1 = Step::new_manual("Klik op 'Microsoft Edge'", "Klik op 'Microsoft Edge' op de taakbalk.");
+        s1.kind = StepKind::LeftClick;
+        s1.click_pos = Some((0.18, 0.97));
+        s1.ui_info.app_name = "Taakbalk".to_string();
+        s1.ui_info.control_type = "Button".to_string();
+        s1.ui_info.name = "Microsoft Edge".to_string();
+
+        let mut s2 = Step::new_manual("Typ in adresbalk", "Typ 'github.com' in de adresbalk.");
+        s2.kind = StepKind::TypeText;
+        s2.ui_info.app_name = "Microsoft Edge".to_string();
+        s2.ui_info.window_title = "Nieuw tabblad - Persoonlijk - Microsoft Edge".to_string();
+        s2.typed_text = Some("github.com".to_string());
+
+        proj.steps = vec![s1, s2];
+        let mut an2 = ScreenshotAnalysis::default();
+        an2.screen_headings = vec!["C QI".to_string()];
+        let analyses = vec![ScreenshotAnalysis::default(), an2];
+
+        let res = build_offline_polish_from_analyses(&proj, &analyses);
+        assert!(
+            res.steps[0].title.contains("Microsoft Edge"),
+            "Expected 'Microsoft Edge' in title, got: {}",
+            res.steps[0].title
+        );
+        assert!(
+            res.steps[0].description.contains("Microsoft Edge")
+                && res.steps[0].description.contains("taakbalk")
+                && !res.steps[0].description.contains("C QI"),
+            "Expected taskbar Microsoft Edge description without 'C QI', got: {}",
+            res.steps[0].description
+        );
+
+        // Case B: Legacy saved guide where taskbar click was attributed to "Windows Verkenner" with empty UIA name
+        let mut legacy = proj.clone();
+        legacy.steps[0].ui_info.app_name = "Windows Verkenner".to_string();
+        legacy.steps[0].ui_info.name.clear();
+        legacy.steps[0].title = "Klik op het gemarkeerde punt".to_string();
+        legacy.steps[0].description =
+            "Klik op de gemarkeerde plek op het scherm in Windows Verkenner.".to_string();
+        let res_legacy = build_offline_polish_from_analyses(&legacy, &analyses);
+        assert_eq!(res_legacy.steps[0].title, "Open 'Microsoft Edge'");
+        assert!(
+            res_legacy.steps[0].description.contains("Microsoft Edge")
+                && res_legacy.steps[0].description.contains("taakbalk")
+                && !res_legacy.steps[0].description.contains("C QI")
+                && !res_legacy.steps[0].description.contains("Windows Verkenner"),
+            "Legacy taskbar click should still infer Microsoft Edge, got: {}",
+            res_legacy.steps[0].description
+        );
+    }
+
+    #[test]
+    fn ai_validators_and_parsers_handle_ellipses_multilingual_keys_and_stopwords() {
+        // Legitimate UI ellipses pass; broken double/quad dots fail; stray kana/hangul fail in NL/EN
+        assert!(is_valid_output_for_lang("Click 'Extract All...' in File Explorer.", 10, "en"));
+        assert!(is_valid_output_for_lang("Klik op 'Opslaan als...' in het menu.", 10, "nl"));
+        assert!(!is_valid_output_for_lang("Klik op iets.. verkeerd.", 10, "nl"));
+        assert!(!is_valid_output_for_lang("Klik op iets.... verkeerd.", 10, "nl"));
+        assert!(!is_valid_output_for_lang("Klik op テスト knop.", 10, "nl"));
+        assert!(!is_valid_output_for_lang("Klik op 테스트 knop.", 10, "nl"));
+
+        // parse_step_lines recovers description even when LLM omits the Description: prefix
+        let raw_missing_key = "Titel: Open Microsoft Edge\nKlik op het pictogram van Microsoft Edge op de taakbalk.\n";
+        let (t, d, _) = parse_step_lines(raw_missing_key);
+        assert_eq!(t.as_deref(), Some("Open Microsoft Edge"));
+        assert_eq!(
+            d.as_deref(),
+            Some("Klik op het pictogram van Microsoft Edge op de taakbalk.")
+        );
+
+        // Multilingual accented keys match cleanly
+        let raw_es = "Título: Abrir Microsoft Edge\nDescripción: Haz clic en el icono de Microsoft Edge en la barra de tareas.\n";
+        let (t_es, d_es, _) = parse_step_lines(raw_es);
+        assert_eq!(t_es.as_deref(), Some("Abrir Microsoft Edge"));
+        assert_eq!(
+            d_es.as_deref(),
+            Some("Haz clic en el icono de Microsoft Edge en la barra de tareas.")
+        );
+
+        // Stopword overlap alone must NOT pass hallucinated descriptions, nor may OCR snippets override a real eff_label
+        assert!(!description_matches_action_or_context(
+            "Ga verder voor het opslaan van het scherm.",
+            "Instellingen voor weergave",
+            None,
+            None,
+            &["scherm".to_string()]
+        ));
+        assert!(description_matches_action_or_context(
+            "Klik op 'Instellingen voor weergave' links in het menu.",
+            "Instellingen voor weergave",
+            None,
+            None,
+            &[]
+        ));
+
+        // Grammar helpers: Dutch list join and article for 'zoekveld'
+        assert_eq!(
+            join_list_nl(&["Edge".to_string(), "Excel".to_string(), "Word".to_string()]),
+            "Edge, Excel en Word"
+        );
     }
 
     #[test]

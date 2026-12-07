@@ -9,6 +9,7 @@ pub struct FontSet {
     pub regular: Option<Font>,
     pub bold: Option<Font>,
     pub fallback: Option<Font>,
+    pub extra_fallbacks: Vec<Font>,
 }
 
 static GLOBAL_FONT_SET: OnceLock<FontSet> = OnceLock::new();
@@ -43,10 +44,26 @@ impl FontSet {
         let regular = load_first_font(reg_paths);
         let bold = load_first_font(bold_paths).or_else(|| load_first_font(reg_paths));
         let fallback = load_first_font(fb_paths);
+        let extra_paths: &[&str] = &[
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\meiryo.ttc",
+            r"C:\Windows\Fonts\malgun.ttf",
+            r"C:\Windows\Fonts\Nirmala.ttf",
+            r"C:\Windows\Fonts\simsun.ttc",
+        ];
+        let mut extra_fallbacks = Vec::new();
+        for p in extra_paths {
+            if let Ok(bytes) = fs::read(p) {
+                if let Ok(f) = Font::from_bytes(bytes, FontSettings::default()) {
+                    extra_fallbacks.push(f);
+                }
+            }
+        }
         Self {
             regular,
             bold,
             fallback,
+            extra_fallbacks,
         }
     }
 
@@ -66,6 +83,11 @@ impl FontSet {
             return Some((primary, ch));
         }
         if let Some(ref fb) = self.fallback {
+            if fb.lookup_glyph_index(ch) != 0 {
+                return Some((fb, ch));
+            }
+        }
+        for fb in &self.extra_fallbacks {
             if fb.lookup_glyph_index(ch) != 0 {
                 return Some((fb, ch));
             }

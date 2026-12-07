@@ -727,7 +727,7 @@ pub fn run_app() -> Result<(), String> {
                     match outcome {
                         Ok((true, new_title)) => {
                             push_snapshot_with_sync(&shared, &webview, recorder.as_ref(), true);
-                            let msg = if res.create_copy {
+                            let mut msg = if res.create_copy {
                                 format!(
                                     "Opgeslagen als '{}' in je Bibliotheek ({} van {} dia's vertaald).",
                                     new_title,
@@ -742,11 +742,18 @@ pub fn run_app() -> Result<(), String> {
                                     meta.native_name
                                 )
                             };
+                            if res.timed_out_steps > 0 {
+                                msg.push_str(&format!(
+                                    " Let op: {} {} duurde(n) te lang en gebruikte(n) de snelle omzetting.",
+                                    res.timed_out_steps,
+                                    if res.timed_out_steps == 1 { "dia" } else { "dia's" }
+                                ));
+                            }
                             push_js(
                                 &webview,
                                 "toast",
                                 json!({
-                                    "kind": "success",
+                                    "kind": if res.timed_out_steps > 0 { "info" } else { "success" },
                                     "title": format!("Vertaald naar {}", meta.native_name),
                                     "message": msg,
                                     "clear_progress": true
@@ -1402,14 +1409,17 @@ fn handle_ipc(
             if recorder.is_some() || *stopping_recording {
                 return;
             }
-            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
+            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst)
+                || AI_TASK_RUNNING.load(Ordering::SeqCst)
+                || EXPORT_TASK_RUNNING.load(Ordering::SeqCst)
+            {
                 push_js(
                     webview,
                     "toast",
                     json!({
                         "kind": "info",
                         "title": "Even geduld",
-                        "message": "Er wordt een update gedownload. Wacht even tot deze klaar is."
+                        "message": "Er loopt nog een achtergrondtaak (AI, export of update). Wacht even tot deze klaar is of klik op Annuleren."
                     }),
                 );
                 return;
@@ -1427,59 +1437,72 @@ fn handle_ipc(
                 );
                 return;
             }
-            let cfg_res: Result<(RecorderConfig, bool), String> = {
-                let Ok(mut st) = shared.lock() else { return };
+            // Prepare any new project on disk WITHOUT mutating live AppState yet so a failed
+            // ActiveRecorder::start never destroys Undo history or leaves UI/backend desynced!
+            let staged: Result<(RecorderConfig, Option<(Project, PathBuf)>), String> = {
+                let Ok(st) = shared.lock() else { return };
                 let is_demo = st
                     .project_dir
                     .file_name()
                     .and_then(|s| s.to_str())
                     == Some("demo-factuurportaal");
                 let eff_lang = i18n::resolve_effective_language(&st.settings.language).to_string();
-                let (created_new, rec_lang) = if force_new || is_demo {
+                if force_new || is_demo {
                     let branding = st.settings.branding.clone();
                     let default_title = Step::default_new_recording_title(&eff_lang);
                     match library::create_new_guide_localized(default_title, branding, &eff_lang) {
-                        Ok((proj, dir)) => {
-                            st.project = proj;
-                            st.project_dir = dir;
-                            st.clear_caches_and_history();
-                            (true, eff_lang)
-                        }
-                        Err(e) => return push_js(
-                            webview,
-                            "error",
-                            json!({ "message": format!("Kon geen nieuwe handleiding aanmaken: {e}") }),
-                        ),
+                        Ok((proj, dir)) => Ok((
+                            RecorderConfig {
+                                project_dir: dir.clone(),
+                                default_crop_mode: st.settings.default_crop_mode,
+                                capture_shortcuts: st.settings.capture_shortcuts,
+                                capture_typing: st.settings.capture_typing,
+                                language: eff_lang,
+                            },
+                            Some((proj, dir)),
+                        )),
+                        Err(e) => Err(format!("Kon geen nieuwe handleiding aanmaken: {e}")),
                     }
                 } else {
-                    if st.project.language.trim().is_empty() && st.project.steps.is_empty() {
-                        st.project.language = eff_lang.clone();
-                    }
                     let guide_lang = if !st.project.language.trim().is_empty() {
                         st.project.effective_language().to_string()
                     } else {
                         eff_lang
                     };
-                    (false, guide_lang)
-                };
-                Ok((
-                    RecorderConfig {
-                        project_dir: st.project_dir.clone(),
-                        default_crop_mode: st.settings.default_crop_mode,
-                        capture_shortcuts: st.settings.capture_shortcuts,
-                        capture_typing: st.settings.capture_typing,
-                        language: rec_lang,
-                    },
-                    created_new,
-                ))
+                    Ok((
+                        RecorderConfig {
+                            project_dir: st.project_dir.clone(),
+                            default_crop_mode: st.settings.default_crop_mode,
+                            capture_shortcuts: st.settings.capture_shortcuts,
+                            capture_typing: st.settings.capture_typing,
+                            language: guide_lang,
+                        },
+                        None,
+                    ))
+                }
             };
-            let Ok((cfg, created_new)) = cfg_res else { return };
+            let (cfg, staged_new) = match staged {
+                Ok(v) => v,
+                Err(e) => {
+                    push_js(webview, "error", json!({ "message": e }));
+                    return;
+                }
+            };
 
+            let rec_lang = cfg.language.clone();
             match ActiveRecorder::start(cfg, proxy) {
                 Ok(active) => {
+                    let created_new = staged_new.is_some();
                     if let Ok(mut st) = shared.lock() {
                         st.encountered_elevated_app = None;
-                        if !created_new {
+                        if let Some((proj, dir)) = staged_new {
+                            st.project = proj;
+                            st.project_dir = dir;
+                            st.clear_caches_and_history();
+                        } else {
+                            if st.project.language.trim().is_empty() && st.project.steps.is_empty() {
+                                st.project.language = rec_lang;
+                            }
                             st.record_undo();
                         }
                     }
@@ -1491,6 +1514,9 @@ fn handle_ipc(
                     push_snapshot_with_sync(shared, webview, recorder.as_ref(), created_new);
                 }
                 Err(e) => {
+                    if let Some((_, orphan_dir)) = staged_new {
+                        let _ = std::fs::remove_dir_all(&orphan_dir);
+                    }
                     push_js(webview, "error", json!({ "message": format!("Opname mislukt: {e}") }));
                 }
             }
@@ -1528,9 +1554,8 @@ fn handle_ipc(
                     });
                 }
             } else {
-                let _ = proxy.send_event(UserEvent::RecordingStopped {
-                    drained: Vec::new(),
-                });
+                // Already stopped — ignore duplicate stop_recording IPC so we don't fire a spurious toast!
+                return;
             }
         }
         "undo" => {
@@ -2447,6 +2472,10 @@ fn handle_ipc(
         }
         // --- AI Actions ---
         "smart_offline_polish" => {
+            if EXPORT_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt nog een export. Wacht even tot deze klaar is." }));
+                return;
+            }
             if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(
                     webview,
@@ -2542,6 +2571,10 @@ fn handle_ipc(
             }
         }
         "install_builtin_ai" => {
+            if EXPORT_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt nog een export. Wacht even tot deze klaar is." }));
+                return;
+            }
             if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(
                     webview,
@@ -2605,6 +2638,10 @@ fn handle_ipc(
         "polish_ai" => {
             if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
+            if EXPORT_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt nog een export. Wacht even tot deze klaar is." }));
                 return;
             }
             if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
@@ -2696,6 +2733,10 @@ fn handle_ipc(
             let Some(step_id) = msg.payload["step_id"].as_str().map(str::to_string) else {
                 return;
             };
+            if EXPORT_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt nog een export. Wacht even tot deze klaar is." }));
+                return;
+            }
             if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(
                     webview,
@@ -2868,6 +2909,10 @@ fn handle_ipc(
             }
             if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
+            if EXPORT_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt nog een export. Wacht even tot deze klaar is." }));
                 return;
             }
             if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
@@ -3217,6 +3262,10 @@ fn handle_ipc(
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
                 return;
             }
+            if AI_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
+                return;
+            }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
@@ -3283,6 +3332,10 @@ fn handle_ipc(
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
                 return;
             }
+            if AI_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
+                return;
+            }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
@@ -3344,6 +3397,10 @@ fn handle_ipc(
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
                 return;
             }
+            if AI_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
+                return;
+            }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
@@ -3403,6 +3460,10 @@ fn handle_ipc(
         "export_mp4" => {
             if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
+            if AI_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
                 return;
             }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
@@ -3491,6 +3552,10 @@ fn handle_ipc(
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
                 return;
             }
+            if AI_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
+                return;
+            }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
@@ -3550,6 +3615,10 @@ fn handle_ipc(
         "export_guideslide" => {
             if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
+                return;
+            }
+            if AI_TASK_RUNNING.load(Ordering::SeqCst) {
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
                 return;
             }
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
@@ -3889,15 +3958,6 @@ fn handle_external_files(
                             "filename": filename,
                             "summary": summary.summary_nl(),
                             "ai_preset_installed": preset_ready,
-                        }),
-                    );
-                    push_js(
-                        webview,
-                        "toast",
-                        json!({
-                            "kind": "success",
-                            "title": "Instellingen overgenomen",
-                            "message": format!("Geïmporteerd: {}.", summary.summary_nl())
                         }),
                     );
                 }
@@ -4344,9 +4404,12 @@ fn format_polish_toast(res: &AiPolishResult, stats: &PolishApplyStats) -> (&'sta
     }
 
     let mut parts: Vec<String> = Vec::new();
+    let is_single_step_rewrite = res.steps.len() == 1 && stats.total_steps > 1;
     let total_noun = if stats.total_steps == 1 { "dia" } else { "dia's" };
     if res.used_llm {
-        let verb = if stats.steps_changed == 1 {
+        let verb = if is_single_step_rewrite && stats.steps_changed == 1 {
+            "Dia herschreven".to_string()
+        } else if stats.steps_changed == 1 {
             format!("1 van {} {} herschreven", stats.total_steps, total_noun)
         } else if stats.steps_changed > 0 {
             format!(

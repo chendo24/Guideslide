@@ -202,13 +202,15 @@ fn copy_screenshots_dir(orig_dir: &Path, new_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(new_dir.join("screenshots")).map_err(|e| e.to_string())?;
     let src_shots = orig_dir.join("screenshots");
     if src_shots.exists() {
-        if let Ok(read) = fs::read_dir(&src_shots) {
-            for ent in read.flatten() {
-                let p = ent.path();
-                if p.is_file() {
-                    if let Some(fname) = p.file_name() {
-                        let _ = fs::copy(&p, new_dir.join("screenshots").join(fname));
-                    }
+        let read = fs::read_dir(&src_shots)
+            .map_err(|e| format!("Kon screenshots niet lezen: {e}"))?;
+        for ent in read {
+            let ent = ent.map_err(|e| format!("Kon screenshot-item niet lezen: {e}"))?;
+            let p = ent.path();
+            if p.is_file() {
+                if let Some(fname) = p.file_name() {
+                    fs::copy(&p, new_dir.join("screenshots").join(fname))
+                        .map_err(|e| format!("Kon screenshot niet kopiëren: {e}"))?;
                 }
             }
         }
@@ -399,10 +401,12 @@ pub fn encode_and_cache_thumbnail_from_rgba(
     enc.encode_image(&rgb).ok()?;
 
     if let Some(cache_path) = thumbnail_cache_path(shot_path, suffix) {
+        static THUMB_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         if let Some(dir) = cache_path.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        let tmp_path = cache_path.with_extension(format!("tmp.{}", std::process::id()));
+        let seq = THUMB_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
         if fs::write(&tmp_path, &out).is_ok() {
             let _ = fs::rename(&tmp_path, &cache_path).or_else(|_| {
                 let _ = fs::remove_file(&cache_path);

@@ -96,6 +96,11 @@ pub fn export_docx(
         prepared.push(r?);
     }
 
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
     let tmp_path = crate::export::sibling_temp_path(output_path);
     let res = if let Some(ref tpl_str) = project.branding.docx_template_path {
         let tpl_path = Path::new(tpl_str);
@@ -647,11 +652,11 @@ fn build_guide_body_xml(
     let mut body = String::new();
     let mut docpr_id = 10_001u32;
 
-    // Optional imported company logo at top
+    // Optional imported company logo at top (never draw a gray screenshot border around transparent logos!)
     if let Some((rid, lw, lh)) = logo_info {
         body.push_str(&format!(
             r#"<w:p><w:pPr><w:spacing w:after="160"/></w:pPr>{}</w:p>"#,
-            inline_image_run(rid, docpr_id, "CompanyLogo.png", *lw, *lh)
+            inline_image_run(rid, docpr_id, "CompanyLogo.png", *lw, *lh, false)
         ));
         docpr_id += 1;
     }
@@ -781,7 +786,7 @@ fn build_guide_body_xml(
                 body.push_str(&format!(
                     r#"<w:p><w:pPr><w:spacing w:before="40" w:after="140"/><w:jc w:val="center"/></w:pPr>{}</w:p>
 "#,
-                    inline_image_run(rid, docpr_id, &format!("Stap{}", s.step_num), final_w, h_emu)
+                    inline_image_run(rid, docpr_id, &format!("Stap{}", s.step_num), final_w, h_emu, true)
                 ));
                 docpr_id += 1;
             }
@@ -826,15 +831,20 @@ fn build_guide_body_xml(
     body
 }
 
-fn inline_image_run(rid: &str, id: u32, name: &str, cx: i64, cy: i64) -> String {
+fn inline_image_run(rid: &str, id: u32, name: &str, cx: i64, cy: i64, with_border: bool) -> String {
     let safe_name = xml_escape(name);
     let file_name = if safe_name.ends_with(".png") || safe_name.ends_with(".jpg") {
         safe_name.clone()
     } else {
         format!("{safe_name}.jpg")
     };
+    let border_xml = if with_border {
+        r#"<a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln>"#
+    } else {
+        ""
+    };
     format!(
-        r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="{safe_name}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{id}" name="{file_name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{id}" name="{safe_name}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{id}" name="{file_name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{border_xml}</pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
     )
 }
 

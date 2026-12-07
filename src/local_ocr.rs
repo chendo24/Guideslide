@@ -73,11 +73,40 @@ impl OcrGroup {
 /// Checks if a Windows UI Automation label is empty, generic, a container name, or noisy
 /// so that real OCR text read directly from the screenshot should take priority.
 pub fn is_weak_or_noisy_ui_label(label: &str) -> bool {
+    is_weak_or_noisy_ui_label_in_context(label, "", "")
+}
+
+/// Context-aware weak-label filter: never erases real taskbar app buttons ("Microsoft Edge",
+/// "Google Chrome") or real Explorer files ("Factuur.pdf", "Rapport.docx") when they are actual
+/// interactive items (`Button`, `ListItem`, `DataItem`, `TreeItem`, `Hyperlink`, `MenuItem`, `TabItem`),
+/// while still filtering generic container names (`Window`, `Pane`, `Document`, `Webgebied`).
+pub fn is_weak_or_noisy_ui_label_in_context(
+    label: &str,
+    control_type: &str,
+    app_name: &str,
+) -> bool {
     let t = label.trim();
-    if t.len() < 2 {
+    if t.chars().count() < 2 {
+        return true;
+    }
+    if is_gibberish_or_icon_ocr(t) {
         return true;
     }
     let low = t.to_lowercase();
+    let is_container_ctrl = matches!(
+        control_type.trim(),
+        "" | "Window" | "Pane" | "Document" | "Group" | "Custom" | "TitleBar"
+    );
+    let is_shell_or_explorer = matches!(
+        app_name.trim().to_ascii_lowercase().as_str(),
+        "taakbalk"
+            | "taskbar"
+            | "bureaublad"
+            | "desktop"
+            | "windows verkenner"
+            | "file explorer"
+            | "explorer"
+    );
     if low == "pane"
         || low == "document"
         || low == "window"
@@ -86,22 +115,34 @@ pub fn is_weak_or_noisy_ui_label(label: &str) -> bool {
         || low == "group"
         || low == "webgebied"
         || low == "chrome legacy window"
-        || low == "microsoft edge"
-        || low == "google chrome"
-        || low == "mozilla firefox"
         || low == "het gemarkeerde punt"
         || low == "het invoerveld"
-        || low == "google"
-        || low.starts_with("page ") && low.ends_with(" content")
-        || low.starts_with("pagina ") && low.ends_with(" inhoud")
+        || (low.starts_with("page ") && low.ends_with(" content"))
+        || (low.starts_with("pagina ") && low.ends_with(" inhoud"))
         || low.starts_with("http://")
         || low.starts_with("https://")
         || low.starts_with("www.")
-        || low.ends_with(".docx")
+        || low.starts_with("edge://")
+        || low.starts_with("chrome://")
+        || low.starts_with("about:")
+    {
+        return true;
+    }
+    // Browser / app window names are container noise ONLY when clicked as a container inside that app
+    // — NEVER when clicking the app's own Taskbar/Desktop icon button!
+    let is_browser_name = matches!(
+        low.as_str(),
+        "microsoft edge" | "google chrome" | "mozilla firefox" | "brave browser" | "google"
+    );
+    if is_browser_name && !is_shell_or_explorer && (is_container_ctrl || low == app_name.trim().to_lowercase()) {
+        return true;
+    }
+    // Document filenames as Window titles are noise in Word/PDF viewers, NEVER when clicking files in Explorer!
+    let is_doc_ext = low.ends_with(".docx")
         || low.ends_with(".pptx")
         || low.ends_with(".pdf")
-        || low.ends_with(".xlsx")
-    {
+        || low.ends_with(".xlsx");
+    if is_doc_ext && is_container_ctrl && !is_shell_or_explorer {
         return true;
     }
     // Check for ugly duplicated browser accessibility names like "Hyves Hyves hyves..."
@@ -109,7 +150,7 @@ pub fn is_weak_or_noisy_ui_label(label: &str) -> bool {
     if words.len() >= 2 && words[0].eq_ignore_ascii_case(words[1]) {
         return true;
     }
-    if t.chars().count() > 55 {
+    if t.chars().count() > 64 {
         return true;
     }
     false
@@ -650,8 +691,10 @@ pub fn analyze_project_screenshots(
         let dpi_scale = (img_w as f32 / 1920.0).clamp(1.0, 2.5);
         if let Some((ref p_thumb, pw, ph)) = prev_thumb {
             let prev_step = i.checked_sub(1).and_then(|pi| project.steps.get(pi));
-            let prev_was_typing = prev_step.is_some_and(|ps| ps.kind == StepKind::TypeText);
-            if pw == img_w && ph == img_h && !prev_was_typing {
+            let prev_was_non_nav = prev_step.is_some_and(|ps| {
+                matches!(ps.kind, StepKind::TypeText | StepKind::Shortcut)
+            });
+            if pw == img_w && ph == img_h && !prev_was_non_nav {
                 let (mean_diff, changed_ratio) = compare_thumbnails(p_thumb, &thumb);
                 let prev_click_changed = prev_img
                     .as_ref()
@@ -831,6 +874,7 @@ fn analyze_with_windows_ocr(
                         && !low.starts_with("https://")
                         && !low.starts_with("www.")
                         && !is_chrome_noise(t)
+                        && !looks_like_truncated_prose_label(t)
                 })
                 .cloned()
                 .collect();
@@ -840,7 +884,7 @@ fn analyze_with_windows_ocr(
                 pt_x,
                 pt_y,
                 eff_scale,
-                135.0 * eff_scale,
+                60.0 * eff_scale,
                 None,
             ) {
                 analysis.clicked_label = Some(best.text);
@@ -850,7 +894,7 @@ fn analyze_with_windows_ocr(
                 pt_x,
                 pt_y,
                 eff_scale,
-                110.0 * eff_scale,
+                68.0 * eff_scale,
                 None,
             ) {
                 if let Some(domain) = extract_readable_domain(&best_url.text) {
@@ -912,20 +956,29 @@ fn analyze_with_windows_ocr(
             full_text_all.push(' ');
         }
 
-        // Screen headings: prominent text in the top 34% of the screen or large font headings
+        // Screen headings: prominent content headings BELOW the window titlebar & browser toolbar
+        // (excludes ny < 0.085 / top browser icon chrome so toolbar glyphs like "C QI" NEVER win!)
+        let chrome_top_floor = step
+            .ui_info
+            .window_rect
+            .map(|wr| (wr.y + (wr.h * 0.085).clamp(0.055, 0.11)).min(0.32))
+            .unwrap_or(0.085);
         let mut heading_cands: Vec<(f32, &OcrGroup)> = full_groups
             .iter()
             .filter(|g| {
                 let ny = g.center_y() / full_h;
                 let char_len = g.text.chars().count();
-                ny <= 0.42
-                    && char_len >= 3
+                let min_len = if g.text.chars().any(is_cjk_char) { 2 } else { 5 };
+                ny >= chrome_top_floor
+                    && ny <= 0.44
+                    && char_len >= min_len
                     && char_len <= 64
                     && !is_chrome_noise(&g.text)
+                    && !looks_like_truncated_prose_label(&g.text)
             })
             .map(|g| {
                 let ny = g.center_y() / full_h;
-                let score = g.height() * 1.8 - ny * 45.0;
+                let score = g.height() * 1.8 - (ny - chrome_top_floor).max(0.0) * 45.0;
                 (score, g)
             })
             .collect();
@@ -1659,6 +1712,88 @@ fn is_cjk_char(c: char) -> bool {
     )
 }
 
+/// Detects Windows OCR icon-glyph gibberish such as `"C QI"`, `"X Q"`, `"| O"`, `"[] >"`
+/// produced when OCR misreads browser toolbar icons, window buttons, or small UI symbols.
+pub fn is_gibberish_or_icon_ocr(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    // Non-Latin scripts (CJK, Cyrillic, Arabic, Devanagari, Greek, Hebrew) with >=2 letters are valid
+    let non_latin_letters = t
+        .chars()
+        .filter(|c| c.is_alphabetic() && !c.is_ascii_alphabetic() && !('\u{00C0}'..='\u{024F}').contains(c))
+        .count();
+    if non_latin_letters >= 2 {
+        return false;
+    }
+    let non_ws: Vec<char> = t.chars().filter(|c| !c.is_whitespace()).collect();
+    if non_ws.is_empty() {
+        return true;
+    }
+    let sym_count = non_ws
+        .iter()
+        .filter(|c| !c.is_alphanumeric() && !matches!(c, '\'' | '’' | '-' | '.' | '&' | '+' | '/'))
+        .count();
+    if non_ws.len() <= 8 && sym_count * 5 >= non_ws.len() * 2 {
+        return true;
+    }
+
+    let words: Vec<String> = t
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+
+    const VALID_SHORT_UI: &[&str] = &[
+        "ok", "go", "ja", "no", "ai", "id", "tv", "ui", "ux", "hr", "cv", "it", "nl", "en", "de",
+        "fr", "es", "pt", "pl", "ip", "os", "pc", "cc", "to", "in", "on", "up",
+    ];
+    let has_valid_short = words.len() == 1 && VALID_SHORT_UI.contains(&words[0].as_str());
+    if has_valid_short {
+        return false;
+    }
+
+    // Reject strings where EVERY alphabetic token is 1-2 chars (e.g., "C QI", "X Q", "I O", "Q R")!
+    let longest_word = words.iter().map(|w| w.chars().count()).max().unwrap_or(0);
+    if longest_word < 3 {
+        return true;
+    }
+
+    const VALID_ACRONYMS: &[&str] = &[
+        "pdf", "csv", "xml", "svg", "png", "jpg", "jpeg", "mp4", "zip", "url", "app", "txt",
+        "log", "src", "sql", "ssh", "dns", "vpn", "rgb", "hdr", "dpi", "fps", "cpu", "gpu",
+        "ram", "ssd", "usb", "cmd", "exe", "dll", "msix", "html", "http", "https", "pptx",
+        "docx", "xlsx", "ctrl", "shift", "alt", "tab", "esc", "del", "ins", "end", "f1", "f2",
+        "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "btw", "iban", "kvk",
+        "crm", "erp", "hr", "faq", "www",
+    ];
+    let has_real_word = words.iter().any(|w| {
+        if w.chars().count() < 3 {
+            return false;
+        }
+        if VALID_ACRONYMS.contains(&w.as_str()) {
+            return true;
+        }
+        w.chars().any(|c| {
+            matches!(
+                c,
+                'a' | 'e' | 'i' | 'o' | 'u' | 'y'
+                    | 'á' | 'à' | 'ä' | 'â' | 'ã' | 'å'
+                    | 'é' | 'è' | 'ë' | 'ê'
+                    | 'í' | 'ì' | 'ï' | 'î'
+                    | 'ó' | 'ò' | 'ö' | 'ô' | 'õ' | 'ø'
+                    | 'ú' | 'ù' | 'ü' | 'û'
+                    | 'æ' | 'œ'
+            )
+        })
+    });
+    !has_real_word
+}
+
 fn is_chrome_noise(s: &str) -> bool {
     let t = s.trim();
     if t.chars().any(is_cjk_char) {
@@ -1672,9 +1807,17 @@ fn is_chrome_noise(s: &str) -> bool {
     if alpha_count < 2 {
         return true;
     }
+    if is_gibberish_or_icon_ocr(t) {
+        return true;
+    }
     let low = t.to_lowercase();
     low.starts_with("http://")
         || low.starts_with("https://")
+        || low.starts_with("www.")
+        || low.starts_with("edge://")
+        || low.starts_with("chrome://")
+        || low.starts_with("about:")
+        || low.starts_with("file://")
         || low == "new tab"
         || low == "nieuw tabblad"
         || low == "x"
@@ -1929,5 +2072,24 @@ mod tests {
         assert!(looks_like_truncated_prose_label("Rust (Word, PDF, PowerPoint, MP4,"));
         assert!(!looks_like_truncated_prose_label("chendo24/goy-android"));
         assert!(!looks_like_truncated_prose_label("Extract All"));
+    }
+
+    #[test]
+    fn gibberish_ocr_and_context_aware_label_filters_preserve_edge_and_reject_c_qi() {
+        assert!(is_gibberish_or_icon_ocr("C QI"));
+        assert!(is_gibberish_or_icon_ocr("X Q"));
+        assert!(is_gibberish_or_icon_ocr("<>"));
+        assert!(!is_gibberish_or_icon_ocr("Microsoft Edge"));
+        assert!(!is_gibberish_or_icon_ocr("Opslaan"));
+        assert!(!is_gibberish_or_icon_ocr("OK"));
+        assert!(!is_gibberish_or_icon_ocr("Extract All..."));
+
+        // Taskbar/Desktop icon clicks MUST keep app names like "Microsoft Edge"
+        assert!(!is_weak_or_noisy_ui_label_in_context("Microsoft Edge", "Button", "Taakbalk"));
+        assert!(!is_weak_or_noisy_ui_label_in_context("Microsoft Edge", "Button", "Taskbar"));
+        assert!(!is_weak_or_noisy_ui_label_in_context("Google Chrome", "ListItem", "Bureaublad"));
+        assert!(!is_weak_or_noisy_ui_label_in_context("Factuur.pdf", "ListItem", "Windows Verkenner"));
+        // Container panes inside the browser still get filtered as weak
+        assert!(is_weak_or_noisy_ui_label_in_context("Microsoft Edge", "Pane", "Microsoft Edge"));
     }
 }

@@ -2566,6 +2566,12 @@ dialog::backdrop {
   .media-dock { justify-content: center; }
 }
 
+.guide-card:focus-visible,
+.lib-search-pill:focus-within {
+  outline: 2px solid var(--accent-ui);
+  outline-offset: 2px;
+}
+
 @media (max-width: 1020px) {
   .crumb-when-collapsed { display: inline-flex; }
   .craft-rail {

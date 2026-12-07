@@ -18,7 +18,7 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.7.9',
+  appVersion: '0.8.0',
   installModeLabel: '',
   isMsix: false,
   isElevated: false,
@@ -35,7 +35,9 @@ const state = {
   view: 'editor',        // 'library' | 'editor'
   editorMode: 'step',    // 'step' | 'document'
   selectedStepId: null,
+  lastRenderedStepId: null,
   lastSelectedStepIdx: 0,
+  cancellingProgress: false,
   editingOverview: false,
   railCollapsed: false,
   railOverlayOpen: false,
@@ -155,6 +157,8 @@ function setStageLoading(loading, step) {
     mask.classList.toggle('is-loading', Boolean(loading));
     mask.setAttribute('aria-busy', loading ? 'true' : 'false');
     if (loading && step && step.image_width > 0 && step.image_height > 0) {
+      mask.style.width = '';
+      mask.style.height = '';
       const crop = computeNormalizedCrop(step);
       const natAspect = step.image_width / step.image_height;
       const cropAspect = Math.max(0.45, Math.min(2.6, (crop.w / Math.max(0.01, crop.h)) * natAspect));
@@ -351,15 +355,18 @@ function isNarrowViewport() {
 function syncRailClasses() {
   const app = document.getElementById('studioShell');
   const backdrop = document.getElementById('railBackdrop');
+  const rail = document.getElementById('leftRail');
   if (isNarrowViewport()) {
     app.classList.remove('rail-collapsed');
     app.classList.toggle('rail-open-overlay', state.railOverlayOpen);
     backdrop.hidden = !state.railOverlayOpen;
+    if (rail) rail.inert = !state.railOverlayOpen;
   } else {
     state.railOverlayOpen = false;
     app.classList.remove('rail-open-overlay');
     app.classList.toggle('rail-collapsed', state.railCollapsed);
     backdrop.hidden = true;
+    if (rail) rail.inert = Boolean(state.railCollapsed);
   }
 }
 
@@ -490,6 +497,9 @@ window.__gs_receive = function (msg) {
       document.getElementById('libCountChip').textContent = state.library.length;
       break;
     case 'select_step':
+      if (document.activeElement && ['inspTitle', 'inspDesc', 'inspTip'].includes(document.activeElement.id)) {
+        document.activeElement.blur();
+      }
       state.selectedStepId = data.id;
       state.editingOverview = false;
       state.view = 'editor';
@@ -503,6 +513,9 @@ window.__gs_receive = function (msg) {
       }
       break;
     case 'switch_view':
+      if (document.activeElement && ['inspTitle', 'inspDesc', 'inspTip'].includes(document.activeElement.id)) {
+        document.activeElement.blur();
+      }
       state.view = data.view || 'editor';
       if (data.mode === 'document' || data.mode === 'step') {
         state.editorMode = data.mode;
@@ -717,7 +730,9 @@ function mergeExternalSettingsIntoDraft(draft, fresh, prevSaved) {
     draft.active_profile_id = fresh.active_profile_id;
   }
   syncActiveProfileBranding(draft);
-  if (fresh.ai?.builtin_preset && state.aiInstalledPresets.includes(fresh.ai.builtin_preset)) {
+  const diskAiPresetChanged =
+    prevDisk && fresh.ai?.builtin_preset && prevDisk.ai?.builtin_preset !== fresh.ai.builtin_preset;
+  if (diskAiPresetChanged && state.aiInstalledPresets.includes(fresh.ai.builtin_preset)) {
     draft.ai.builtin_preset = fresh.ai.builtin_preset;
   }
 }
@@ -882,7 +897,7 @@ function syncAiMenuState() {
     if (primaryBadge) primaryBadge.textContent = t('ai_all_badge', 'Lokaal taalmodel');
     primarySub.textContent = t(
       'ai_all_desc',
-      'Herschrijft elke titel, uitleg, tip en inleiding in jouw schrijfstijl (inclusief foto-controle).'
+      'Herschrijft elke titel, uitleg en inleiding in jouw schrijfstijl (inclusief foto-controle).'
     );
   } else {
     primaryTitle.textContent = t('ai_download_title', 'AI-schrijfhulp downloaden');
@@ -1126,6 +1141,7 @@ function renderLibrary() {
       openFn();
     });
     card.addEventListener('keydown', (e) => {
+      if (e.target.closest('button')) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         openFn();
@@ -1479,7 +1495,20 @@ function renderFocusStage(steps) {
   document.getElementById('inspKind').value = step.kind;
   const appName = step.ui_info?.app_name || '';
   const appCrumb = document.getElementById('sheetAppCrumb');
-  appCrumb.textContent = appName ? `in ${appName}` : '';
+  if (appName) {
+    const lowApp = appName.toLowerCase();
+    if (lowApp === 'taakbalk') {
+      appCrumb.textContent = 'op de Taakbalk';
+    } else if (lowApp === 'bureaublad') {
+      appCrumb.textContent = 'op het Bureaublad';
+    } else if (lowApp === 'taskbar' || lowApp === 'desktop') {
+      appCrumb.textContent = `on ${appName}`;
+    } else {
+      appCrumb.textContent = `in ${appName}`;
+    }
+  } else {
+    appCrumb.textContent = '';
+  }
   appCrumb.hidden = !appName;
 
   document.getElementById('btnStepUp').disabled = idx === 0;
@@ -1495,10 +1524,15 @@ function renderFocusStage(steps) {
       checkNote || 'Dit lijkt op een dubbele klik op dezelfde plek.';
   }
 
-  // Inline Editorial Title, Description & Tip Callout
+  // Inline Editorial Title, Description & Tip Callout (always sync when switching to another slide!)
+  const switchedStep = state.lastRenderedStepId !== step.id;
+  state.lastRenderedStepId = step.id;
+  const prevForce = state.forceSyncInputs;
+  if (switchedStep) state.forceSyncInputs = true;
   setValSafe('inspTitle', step.title || '');
   setValSafe('inspDesc', step.description || '');
   setValSafe('inspTip', step.tip || '');
+  state.forceSyncInputs = prevForce;
   document.getElementById('tipCallout').classList.toggle('has-tip', Boolean((step.tip || '').trim()));
 
   // Stepper Pill
@@ -1727,8 +1761,8 @@ function applyStageOverlays(step, stepNum) {
   const viewport = document.getElementById('shotViewport');
 
   const nonUniformCrop = Math.abs(crop.w - crop.h) > 0.005;
-  const natW = img.naturalWidth || step.image_width || 1600;
-  const natH = img.naturalHeight || step.image_height || 900;
+  const natW = step.image_width || img.naturalWidth || 1600;
+  const natH = step.image_height || img.naturalHeight || 900;
 
   if (nonUniformCrop && natW > 0 && natH > 0) {
     // True aspect-preserving ActiveWindow preview (zero horizontal/vertical stretching!)
@@ -2142,8 +2176,8 @@ function renderDocumentView(steps) {
       targetEl.focus({ preventScroll: true });
       try { targetEl.setSelectionRange(restoreFocus.start, restoreFocus.end); } catch (_) {}
     }
-    if (editorView) editorView.scrollTop = prevScrollTop;
   }
+  if (editorView) editorView.scrollTop = prevScrollTop;
 }
 
 function setValSafe(id, value) {
@@ -2623,7 +2657,12 @@ function showProgress(frac, text, cancellable = false) {
   if (state.recording) return;
   const pill = document.getElementById('progressPill');
   const wasOpen = pill.matches(':popover-open');
-  document.getElementById('progressText').textContent = text || 'Bezig…';
+  if (!wasOpen) {
+    state.cancellingProgress = false;
+  }
+  if (!state.cancellingProgress) {
+    document.getElementById('progressText').textContent = text || 'Bezig…';
+  }
   const pct = Math.round(Math.min(1, Math.max(0.03, frac || 0.1)) * 100);
   document.getElementById('progressBarFill').style.width = `${pct}%`;
   document.getElementById('progressPct').textContent = `${pct}%`;
@@ -2631,7 +2670,7 @@ function showProgress(frac, text, cancellable = false) {
   const cancelBtn = document.getElementById('btnCancelProgress');
   if (cancelBtn) {
     cancelBtn.hidden = !cancellable;
-    if (!wasOpen) {
+    if (!state.cancellingProgress) {
       cancelBtn.disabled = false;
       cancelBtn.textContent = 'Annuleren';
     }
@@ -2642,6 +2681,7 @@ function showProgress(frac, text, cancellable = false) {
 }
 
 function hideProgress() {
+  state.cancellingProgress = false;
   const pill = document.getElementById('progressPill');
   hidePopoverSafe('progressPill');
   const cancelBtn = document.getElementById('btnCancelProgress');
@@ -2667,8 +2707,8 @@ function showToast(kind, title, message, actions = [], options = {}) {
     state.queuedToasts.push({ kind, title, message, actions, options });
     return;
   }
-  // Suppress background toasts while a modal dialog is open; show once dismissed (WCAG/top-layer)
-  if (options.suppressWhenModalOpen && document.querySelector('dialog[open]')) {
+  // Queue toasts while any modal dialog is open (browser top-layer inertness makes external toasts unclickable!)
+  if (options.suppressWhenModalOpen !== false && document.querySelector('dialog[open]')) {
     state.queuedToasts.push({ kind, title, message, actions, options });
     return;
   }
@@ -2925,7 +2965,6 @@ function wireEvents() {
     } else if (!state.canUndo) {
       return;
     }
-    state.forceSyncInputs = true;
     sendIpc('undo');
   }
 
@@ -2933,7 +2972,6 @@ function wireEvents() {
     if (!state.canRedo) return;
     // Discard stale debounce timers so redo_stack is NEVER wiped right before redo!
     cancelAllPendingSaves();
-    state.forceSyncInputs = true;
     sendIpc('redo');
   }
 
@@ -2941,6 +2979,7 @@ function wireEvents() {
   document.getElementById('btnUndo').addEventListener('click', performUndo);
   document.getElementById('btnRedo').addEventListener('click', performRedo);
   document.getElementById('btnCancelProgress').addEventListener('click', (e) => {
+    state.cancellingProgress = true;
     const btn = e.currentTarget;
     btn.disabled = true;
     btn.textContent = 'Stoppen…';
@@ -3079,6 +3118,16 @@ function wireEvents() {
     const targetLang = document.getElementById('translateTargetLang')?.value || 'en';
     const mode = document.querySelector('input[name="translateMode"]:checked')?.value || 'quick';
     const createCopy = Boolean(document.getElementById('translateCreateCopy')?.checked);
+    const currentCode = resolveGuideLanguage();
+    if (mode === 'ai' && !createCopy && targetLang === currentCode) {
+      closeDialogAnimated(dlg);
+      showToast(
+        'info',
+        t('translate_title', 'Taal van deze handleiding'),
+        'Deze handleiding staat al in deze taal. Kies een andere doeltaal of vink kopie aan.'
+      );
+      return;
+    }
     flushAllPendingSaves();
     closeDialogAnimated(dlg);
     if (mode === 'ai') {
@@ -3118,7 +3167,7 @@ function wireEvents() {
   document.getElementById('btnLibNewEmpty').addEventListener('click', () => {
     flushAllPendingSaves();
     state.view = 'editor';
-    sendIpc('create_new_guide', { title: 'Nieuwe handleiding' });
+    sendIpc('create_new_guide', {});
   });
   document.getElementById('btnLibOpenFile').addEventListener('click', () => {
     flushAllPendingSaves();
@@ -3228,18 +3277,32 @@ function wireEvents() {
   document.getElementById('inspKind').addEventListener('change', (e) => {
     const sel = getSelectedStep();
     if (!sel) return;
+    const prevKind = sel.step.kind;
     sel.step.kind = e.target.value;
     const payload = { id: sel.step.id, kind: sel.step.kind };
+    if (prevKind === 'DragDrop' && sel.step.kind !== 'DragDrop') {
+      sel.step.drag_to_pos = null;
+      payload.drag_to_pos = null;
+    }
     if (sel.step.kind === 'TypeText') {
       sel.step.show_click_indicator = false;
       sel.step.show_field_highlight = true;
       payload.show_click_indicator = false;
       payload.show_field_highlight = true;
-    } else if (sel.step.kind === 'LeftClick' || sel.step.kind === 'RightClick' || sel.step.kind === 'DoubleClick') {
+    } else if (
+      sel.step.kind === 'LeftClick' ||
+      sel.step.kind === 'RightClick' ||
+      sel.step.kind === 'DoubleClick' ||
+      sel.step.kind === 'DragDrop'
+    ) {
       sel.step.show_click_indicator = true;
       sel.step.show_field_highlight = false;
       payload.show_click_indicator = true;
       payload.show_field_highlight = false;
+      if (!sel.step.click_pos) {
+        sel.step.click_pos = [0.5, 0.5];
+        payload.click_pos = [0.5, 0.5];
+      }
     }
     sendIpc('update_step', payload);
     renderEditor();
@@ -3928,6 +3991,8 @@ function wireEvents() {
 
   document.getElementById('btnSettingsInstallAi').addEventListener('click', () => {
     const preset = state.settingsDraft?.ai?.builtin_preset || state.settings?.ai?.builtin_preset || 'Qwen15B';
+    // Close modal so the floating progress pill + Cancel button are interactive outside the modal top-layer!
+    closeDialogAnimated(document.getElementById('settingsDialog'));
     sendIpc('install_builtin_ai', { preset });
   });
 

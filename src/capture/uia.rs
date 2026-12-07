@@ -51,9 +51,15 @@ impl UiaInspector {
                 return info;
             };
 
-            // Read initial element properties
+            // Read initial element properties (check HelpText too for WinUI 3 / Windows 11 Taskbar & toolbar icons!)
             let mut best_elem: IUIAutomationElement = elem.clone();
             let mut best_name = read_name(&elem);
+            if best_name.is_empty() {
+                best_name = elem
+                    .CurrentHelpText()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+            }
             let mut best_ctrl_id = elem
                 .CurrentControlType()
                 .unwrap_or(UIA_CONTROLTYPE_ID(0));
@@ -260,6 +266,9 @@ impl UiaInspector {
                     }
                 }
 
+                if matches!(best_ctrl.0, 50030 | 50032 | 50033) {
+                    best_name.clear();
+                }
                 info.name = sanitize_uia_name(&best_name);
                 info.control_type = control_type_name(best_ctrl.0).to_string();
                 info.is_password = is_pw || looks_like_password_field(&info.name);
@@ -481,36 +490,64 @@ pub(crate) fn sanitize_uia_name(raw: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
 
-    // Strip Chromium/Edge/Brave & Windows 11 Taskbar/Explorer noisy suffixes
-    for noisy in [
-        " - Geheugengebruik",
-        " - Memory usage",
-        " - Audio wordt afgespeeld",
-        " - Audio playing",
-        " - Gedempt",
-        " - Muted",
-        " - 1 running window",
-        " - 2 running windows",
-        " - 3 running windows",
-        " - 1 actief venster",
-        " - 2 actieve vensters",
+    // Strip Chromium/Edge/Brave & Windows 11 Taskbar/Explorer noisy status suffixes (case-insensitive)
+    let low = cleaned.to_lowercase();
+    for marker in [
+        " - geheugengebruik",
+        " - memory usage",
+        " - audio wordt afgespeeld",
+        " - audio playing",
+        " - gedempt",
+        " - muted",
+        " - vastgemaakt",
+        " - pinned",
+        " - angeheftet",
+        " - épinglé",
+        " - anclado",
+        ", vastgemaakt",
+        ", pinned",
+        ", angeheftet",
+        ", épinglé",
+        ", anclado",
         " (pinned)",
-        " (Pinned)",
         " (vastgemaakt)",
-        " (Vastgemaakt)",
         " (angeheftet)",
         " (épinglé)",
         " (anclado)",
     ] {
-        if let Some(idx) = cleaned.find(noisy) {
-            cleaned.truncate(idx);
+        if let Some(idx) = low.find(marker) {
+            if idx < cleaned.len() && cleaned.is_char_boundary(idx) {
+                cleaned.truncate(idx);
+                break;
+            }
         }
     }
-    let mut trimmed = cleaned.trim().to_string();
-    // Strip trailing Windows 11 taskbar " pinned" / " vastgemaakt" suffix (e.g. "Microsoft Edge pinned" -> "Microsoft Edge")
+
+    // Generically strip Windows Taskbar window-count suffixes (" - 1 running window",
+    // " - 4 running windows", " - 3 actieve vensters", " - 2 aktive Fenster", etc.)
+    if let Some(dash_idx) = cleaned.rfind(" - ") {
+        let tail = cleaned[dash_idx + 3..].trim().to_lowercase();
+        let starts_digit = tail.chars().next().is_some_and(|c| c.is_ascii_digit());
+        let is_win_count = starts_digit
+            && (tail.contains("running window")
+                || tail.contains("actief venster")
+                || tail.contains("actieve venster")
+                || tail.contains("geopend venster")
+                || tail.contains("geopende venster")
+                || tail.contains("aktive fenster")
+                || tail.contains("aktives fenster")
+                || tail.contains("fenêtre")
+                || tail.contains("ventana"));
+        if is_win_count {
+            cleaned.truncate(dash_idx);
+        }
+    }
+
+    let mut trimmed = cleaned.trim().trim_end_matches(['-', '–', '—', ',']).trim().to_string();
+    // Strip bare trailing Windows 11 taskbar " pinned" / " vastgemaakt" suffix (e.g. "Microsoft Edge pinned")
     for trail in [" pinned", " Pinned", " vastgemaakt", " Vastgemaakt"] {
         if let Some(base) = trimmed.strip_suffix(trail) {
-            let b = base.trim();
+            let b = base.trim().trim_end_matches(['-', '–', '—', ',']).trim();
             if !b.is_empty() {
                 trimmed = b.to_string();
                 break;
@@ -663,6 +700,22 @@ mod tests {
         assert_eq!(
             sanitize_uia_name("Microsoft Edge - 2 running windows"),
             "Microsoft Edge"
+        );
+        assert_eq!(
+            sanitize_uia_name("Microsoft Edge - 4 running windows"),
+            "Microsoft Edge"
+        );
+        assert_eq!(
+            sanitize_uia_name("Microsoft Edge - 3 actieve vensters"),
+            "Microsoft Edge"
+        );
+        assert_eq!(
+            sanitize_uia_name("Microsoft Edge - Vastgemaakt"),
+            "Microsoft Edge"
+        );
+        assert_eq!(
+            sanitize_uia_name("Google Chrome, pinned"),
+            "Google Chrome"
         );
         assert_eq!(
             sanitize_uia_name("GitHub - Memory usage"),
