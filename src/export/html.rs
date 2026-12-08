@@ -17,6 +17,8 @@ struct HtmlStepPayload {
     action: String,
     app_name: String,
     image_data_uri: Option<String>,
+    img_w: Option<u32>,
+    img_h: Option<u32>,
     click_x: Option<f32>,
     click_y: Option<f32>,
     show_click: bool,
@@ -34,6 +36,8 @@ fn prepare_html_step(
     lang: &str,
 ) -> Result<HtmlStepPayload, String> {
     let mut image_data_uri = None;
+    let mut img_w = None;
+    let mut img_h = None;
     let mut click_x = None;
     let mut click_y = None;
     let mut field_box = None;
@@ -44,6 +48,8 @@ fn prepare_html_step(
         if let Ok(dyn_img) = image::open(&shot_path) {
             let rgba = dyn_img.to_rgba8();
             let rendered = render_step_image(&rgba, step, idx + 1, branding, fonts, bake_drag);
+            img_w = Some(rendered.image.width().max(1));
+            img_h = Some(rendered.image.height().max(1));
             let rgb = image::DynamicImage::ImageRgba8(rendered.image).to_rgb8();
             let mut jpg = Vec::new();
             let mut enc = JpegEncoder::new_with_quality(&mut jpg, jq);
@@ -83,6 +89,8 @@ fn prepare_html_step(
         action: step.kind.label_localized(lang).to_string(),
         app_name: step.ui_info.app_name.clone(),
         image_data_uri,
+        img_w,
+        img_h,
         click_x,
         click_y,
         show_click: step.show_click_indicator && !bake_drag,
@@ -206,8 +214,8 @@ pub fn export_interactive_html(
     let html_dir_attr = if html_lang == "ar" { r#" dir="rtl""# } else { "" };
     let all_steps_btn = html_escape(es.all_steps_btn);
     let theme_btn = html_escape(es.theme_btn);
-    let prev_btn = html_escape(es.prev_btn);
-    let next_btn = html_escape(es.next_btn);
+    let prev_btn = html_escape(strip_nav_arrows(es.prev_btn));
+    let next_btn = html_escape(strip_nav_arrows(es.next_btn));
     let step_title_esc = html_escape(es.step_title);
     let step_upper_esc = html_escape(es.step_upper);
     let step_word_plural = if step_count == 1 {
@@ -346,6 +354,7 @@ pub fn export_interactive_html(
 
     --shadow-card: 0 1px 2px rgba(25, 23, 21, 0.04), 0 6px 18px -6px rgba(25, 23, 21, 0.08);
     --shadow-sheet: 0 1px 2px rgba(25, 23, 21, 0.04), 0 20px 44px -20px rgba(25, 23, 21, 0.16), 0 0 0 1px rgba(25, 23, 21, 0.06);
+    --shadow-dock: 0 12px 32px -12px rgba(25, 23, 21, 0.22), 0 1px 3px rgba(25, 23, 21, 0.07);
     --shadow-float: 0 24px 60px -16px rgba(25, 23, 21, 0.26), 0 0 0 1px rgba(25, 23, 21, 0.08);
 
     --ink-primary: #191715;
@@ -380,6 +389,7 @@ pub fn export_interactive_html(
 
     --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.30);
     --shadow-sheet: 0 1px 2px rgba(0, 0, 0, 0.35), 0 26px 56px -20px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.07);
+    --shadow-dock: 0 16px 40px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.08);
     --shadow-float: 0 28px 68px -16px rgba(0, 0, 0, 0.80), 0 0 0 1px rgba(255, 255, 255, 0.10);
 
     --ink-primary: #f4f1ec;
@@ -390,7 +400,7 @@ pub fn export_interactive_html(
   }}
 
   * {{ box-sizing: border-box; }}
-  html {{ scroll-behavior: smooth; }}
+  html {{ scroll-behavior: smooth; scrollbar-gutter: stable; }}
   html:has(dialog:modal) {{ overflow: hidden; }}
   body {{
     margin: 0;
@@ -399,7 +409,7 @@ pub fn export_interactive_html(
     line-height: 1.55;
     background: var(--bg-desk);
     color: var(--ink-primary);
-    min-height: 100dvh;
+    min-block-size: 100dvh;
     display: flex;
     flex-direction: column;
     -webkit-font-smoothing: antialiased;
@@ -441,8 +451,9 @@ pub fn export_interactive_html(
 
   /* STICKY FROSTED GLASS TOPBAR */
   .topbar {{
+    flex-shrink: 0;
     position: sticky;
-    top: 0;
+    inset-block-start: 0;
     z-index: 30;
     background: color-mix(in srgb, var(--bg-desk) 82%, transparent);
     backdrop-filter: blur(14px) saturate(1.2);
@@ -582,40 +593,65 @@ pub fn export_interactive_html(
 
   /* MAIN DESK */
   main {{
-    flex: 1;
-    max-width: 1220px;
-    width: 100%;
-    margin: 0 auto;
-    padding: 24px 24px 56px;
+    flex: 1 0 auto;
+    display: flex;
+    flex-direction: column;
+    max-inline-size: 1220px;
+    inline-size: 100%;
+    margin-inline: auto;
+    padding: 18px 24px 16px;
+  }}
+  body[data-view="list"] main {{
+    padding-block-end: 48px;
+  }}
+  body[data-view="slides"] .guide-footer {{
+    display: none;
+  }}
+
+  #slideView {{
+    flex: 1 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
   }}
 
   .intro-callout {{
-    max-width: 880px;
-    margin: 0 auto 20px;
+    inline-size: 100%;
+    margin: 0;
     background: var(--bg-sheet);
     border: 1px solid var(--border-hairline);
-    border-left: 3.5px solid var(--accent);
+    border-inline-start: 3.5px solid var(--accent);
     border-radius: 13px;
-    padding: 13px 18px;
+    padding: 11px 16px;
     color: var(--ink-secondary);
-    font-size: 0.93rem;
-    line-height: 1.6;
+    font-size: 0.9rem;
+    line-height: 1.55;
     white-space: pre-line;
     box-shadow: var(--shadow-card);
   }}
 
-  /* SLIDE WORKSPACE (Craft 2-Pane: Sticky Outline Rail + Hero Paper Sheet) */
+  /* SLIDE WORKSPACE (Craft 2-Pane: Sticky Outline Rail + Rock-Steady Paper Stage & Bottom Dock) */
   .slide-layout {{
+    flex: 1 0 auto;
     display: grid;
     grid-template-columns: 268px minmax(0, 1fr);
-    gap: 24px;
-    align-items: start;
+    gap: 22px;
+    align-items: stretch;
+  }}
+  .slide-col {{
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-inline-size: 0;
   }}
   .step-rail {{
     position: sticky;
-    top: 78px;
-    max-height: calc(100dvh - 104px);
+    inset-block-start: 76px;
+    align-self: start;
+    max-block-size: calc(100dvh - 94px);
     overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
     scrollbar-width: thin;
     background: var(--bg-rail);
     border: 1px solid var(--border-hairline);
@@ -688,11 +724,19 @@ pub fn export_interactive_html(
     background: var(--bg-sheet);
     border-radius: 20px;
     box-shadow: var(--shadow-sheet);
-    padding: 26px 32px 28px;
+    padding: 24px 30px 26px;
     display: flex;
     flex-direction: column;
-    gap: 15px;
+    gap: 14px;
     position: relative;
+  }}
+  .slide-sheet {{
+    flex: 1 0 auto;
+  }}
+  .step-prose {{
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }}
   .sheet-head {{
     display: flex;
@@ -743,19 +787,39 @@ pub fn export_interactive_html(
   }}
 
   /* HERO SCREENSHOT CANVAS WITH CLICK-TO-ZOOM */
+  .shot-stage {{
+    flex: 1 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding-block: 2px;
+  }}
   .shot-wrap {{
     position: relative;
+    display: block;
+    max-inline-size: 100%;
     border-radius: 12px;
-    overflow: hidden;
+    overflow: clip;
     background: var(--bg-inset);
     border: 1px solid var(--border-subtle);
     line-height: 0;
     cursor: zoom-in;
     box-shadow: 0 4px 18px -6px rgba(25, 23, 21, 0.14);
   }}
-  .shot-wrap img {{
-    width: 100%;
-    height: auto;
+  .slide-sheet .shot-wrap {{
+    inline-size: min(100%, calc(min(50dvh, 490px) * var(--img-ar, 1.7778)));
+  }}
+  .slide-sheet .shot-wrap img {{
+    display: block;
+    inline-size: 100%;
+    block-size: auto;
+  }}
+  .doc-view .shot-wrap {{
+    inline-size: 100%;
+  }}
+  .doc-view .shot-wrap img {{
+    inline-size: 100%;
+    block-size: auto;
     display: block;
   }}
   .shot-zoom-hint {{
@@ -854,7 +918,7 @@ pub fn export_interactive_html(
     border-radius: 11px;
     background: var(--bg-tip);
     border: 1px solid rgba(217, 119, 6, 0.22);
-    border-left: 3.5px solid var(--bg-tip-border);
+    border-inline-start: 3.5px solid var(--bg-tip-border);
     color: var(--ink-secondary);
     font-size: 0.9rem;
     line-height: 1.55;
@@ -862,18 +926,41 @@ pub fn export_interactive_html(
   }}
   .tip-ico {{ color: var(--amber); flex-shrink: 0; margin-top: 2px; }}
 
-  /* BOTTOM STEPPER BAR */
+  /* LOCKED FLOATING BOTTOM STEPPER DOCK (never jumps when text height changes) */
   .stepper-bar {{
+    margin-block-start: auto;
+    position: sticky;
+    inset-block-end: 16px;
+    z-index: 20;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    margin-top: 14px;
+    padding: 7px 9px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+    backdrop-filter: blur(14px) saturate(1.25);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-dock);
+  }}
+  .stepper-bar .nav-btn {{
+    border-radius: 99px;
+    min-inline-size: 112px;
+    padding-inline: 15px;
+    height: 36px;
+  }}
+  .nav-chevron {{
+    flex-shrink: 0;
+  }}
+  :root[dir="rtl"] .nav-chevron {{
+    transform: scaleX(-1);
   }}
   .stepper-count {{
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
-    font-size: 0.82rem;
+    min-inline-size: 7ch;
+    text-align: center;
+    font-size: 0.83rem;
     font-weight: 600;
     color: var(--ink-muted);
   }}
@@ -984,8 +1071,8 @@ pub fn export_interactive_html(
     padding: 0;
     border: none;
     background: transparent;
-    max-width: 95vw;
-    max-height: 94dvh;
+    max-inline-size: 95dvw;
+    max-block-size: 94dvh;
     overflow: visible;
     opacity: 0;
     transform: scale(0.97);
@@ -1032,17 +1119,16 @@ pub fn export_interactive_html(
   }}
   .lightbox-stage {{
     position: relative;
+    align-self: center;
+    inline-size: min(90dvw, calc(82dvh * var(--img-ar, 1.7778)));
     line-height: 0;
     border-radius: 10px;
-    overflow: hidden;
-    max-height: 82dvh;
+    overflow: clip;
   }}
   .lightbox-stage img {{
     display: block;
-    max-width: 90vw;
-    max-height: 82dvh;
-    width: auto;
-    height: auto;
+    inline-size: 100%;
+    block-size: auto;
   }}
 
   /* FOOTER */
@@ -1064,10 +1150,14 @@ pub fn export_interactive_html(
 
   /* RESPONSIVE */
   @media (max-width: 920px) {{
-    .slide-layout {{ grid-template-columns: 1fr; gap: 14px; }}
+    .slide-layout {{
+      grid-template-columns: 1fr;
+      grid-template-rows: auto 1fr;
+      gap: 14px;
+    }}
     .step-rail {{
       position: static;
-      max-height: none;
+      max-block-size: none;
       flex-direction: row;
       overflow-x: auto;
       padding: 8px;
@@ -1077,8 +1167,9 @@ pub fn export_interactive_html(
     .rail-item-title {{ max-width: 150px; -webkit-line-clamp: 1; }}
     .paper-sheet {{ padding: 20px 20px 22px; border-radius: 16px; }}
     .cover-sheet {{ padding: 28px 26px; }}
-    main {{ padding: 16px 16px 40px; }}
+    main {{ padding: 14px 14px 16px; }}
     .topbar-inner {{ padding: 10px 16px; }}
+    .stepper-bar .nav-btn {{ min-inline-size: 96px; padding-inline: 12px; }}
   }}
   @media (prefers-reduced-motion: reduce) {{
     .click-marker::before {{ animation: none; opacity: 0; }}
@@ -1112,7 +1203,7 @@ pub fn export_interactive_html(
   }}
 </style>
 </head>
-<body>
+<body data-view="slides">
 <header class="topbar">
   <div class="topbar-inner">
     <div class="brand-head">
@@ -1144,8 +1235,8 @@ pub fn export_interactive_html(
       <nav class="step-rail" id="stepRail" aria-label="{all_steps_btn}">
         <span class="rail-kicker">{step_count_label_esc}</span>
       </nav>
-      <div>
-        <article class="paper-sheet" id="slideSheet">
+      <div class="slide-col">
+        <article class="paper-sheet slide-sheet" id="slideSheet">
           <div class="sheet-head">
             <div class="sheet-badges">
               <span class="step-pill" id="stepPill">{step_upper_esc} 1</span>
@@ -1153,28 +1244,38 @@ pub fn export_interactive_html(
               <span class="app-crumb" id="stepApp"></span>
             </div>
           </div>
-          <h2 class="step-title" id="stepTitle"></h2>
-          <p class="step-desc" id="stepDesc"></p>
-          <div class="shot-wrap" id="slideShotWrap" hidden>
-            <img id="stepImg" alt="Screenshot">
-            <div class="field-highlight" id="fieldHighlight" hidden>
-              <span class="field-highlight-badge" id="fieldBadge">1</span>
+          <div class="step-prose">
+            <h2 class="step-title" id="stepTitle"></h2>
+            <p class="step-desc" id="stepDesc"></p>
+          </div>
+          <div class="shot-stage" id="slideShotStage" hidden>
+            <div class="shot-wrap" id="slideShotWrap">
+              <img id="stepImg" alt="Screenshot">
+              <div class="field-highlight" id="fieldHighlight" hidden>
+                <span class="field-highlight-badge" id="fieldBadge">1</span>
+              </div>
+              <div class="click-marker" id="clickMarker" hidden>
+                <span class="click-badge" id="clickBadge">1</span>
+              </div>
+              <span class="shot-zoom-hint">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6M8 11h6"/></svg>
+                Zoom
+              </span>
             </div>
-            <div class="click-marker" id="clickMarker" hidden>
-              <span class="click-badge" id="clickBadge">1</span>
-            </div>
-            <span class="shot-zoom-hint">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6M8 11h6"/></svg>
-              Zoom
-            </span>
           </div>
           {tip_box_html}
         </article>
-        <div class="stepper-bar">
-          <button type="button" class="btn" id="prevBtn" onclick="prevStep()">← {prev_btn}</button>
+        <nav class="stepper-bar" aria-label="Navigation">
+          <button type="button" class="btn nav-btn" id="prevBtn" onclick="prevStep()">
+            <svg class="nav-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+            <span>{prev_btn}</span>
+          </button>
           <span class="stepper-count" id="stepperCount">1 / {step_count}</span>
-          <button type="button" class="btn accent-pill" id="nextBtn" onclick="nextStep()">{next_btn} →</button>
-        </div>
+          <button type="button" class="btn accent-pill nav-btn" id="nextBtn" onclick="nextStep()">
+            <span>{next_btn}</span>
+            <svg class="nav-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+        </nav>
       </div>
     </div>
   </div>
@@ -1235,6 +1336,7 @@ let idx = 0;
 
 function setView(v) {{
   const isSlides = v === 'slides';
+  document.body.dataset.view = isSlides ? 'slides' : 'list';
   document.getElementById('btnSlides').setAttribute('aria-selected', isSlides ? 'true' : 'false');
   document.getElementById('btnList').setAttribute('aria-selected', isSlides ? 'false' : 'true');
   document.getElementById('slideView').hidden = !isSlides;
@@ -1298,6 +1400,11 @@ function applyMarker(markerEl, badgeEl, fieldEl, fieldBadgeEl, s) {{
 function openLightbox(s) {{
   if (!s || !s.image_data_uri) return;
   const dlg = document.getElementById('lightbox');
+  const stage = dlg.querySelector('.lightbox-stage');
+  if (stage && s.img_w && s.img_h) {{
+    stage.style.setProperty('--img-ar', String(s.img_w / s.img_h));
+    stage.style.aspectRatio = s.img_w + ' / ' + s.img_h;
+  }}
   document.getElementById('lbCaption').textContent = STEP_TITLE + ' ' + s.num + ' — ' + s.title;
   document.getElementById('lbImg').src = s.image_data_uri;
   applyMarker(
@@ -1362,11 +1469,19 @@ function renderSlide() {{
     }}
   }}
 
+  const shotStage = document.getElementById('slideShotStage');
   const shotWrap = document.getElementById('slideShotWrap');
   const img = document.getElementById('stepImg');
   if (s.image_data_uri) {{
+    if (s.img_w && s.img_h) {{
+      shotWrap.style.setProperty('--img-ar', String(s.img_w / s.img_h));
+      shotWrap.style.aspectRatio = s.img_w + ' / ' + s.img_h;
+    }} else {{
+      shotWrap.style.removeProperty('--img-ar');
+      shotWrap.style.removeProperty('aspect-ratio');
+    }}
     img.src = s.image_data_uri;
-    shotWrap.hidden = false;
+    shotStage.hidden = false;
     shotWrap.onclick = () => openLightbox(s);
     applyMarker(
       document.getElementById('clickMarker'),
@@ -1376,7 +1491,12 @@ function renderSlide() {{
       s
     );
   }} else {{
-    shotWrap.hidden = true;
+    shotStage.hidden = true;
+  }}
+
+  const sheetTop = document.getElementById('slideSheet')?.getBoundingClientRect().top ?? 80;
+  if (sheetTop < 72) {{
+    window.scrollTo({{ top: Math.max(0, window.scrollY + sheetTop - 76), behavior: 'instant' }});
   }}
 
   document.getElementById('prevBtn').disabled = idx === 0;
@@ -1435,6 +1555,9 @@ function renderList(filterQuery = '') {{
     if (tb) tb.textContent = s.tip.trim();
     if (s.image_data_uri) {{
       const wrap = card.querySelector('.shot-wrap');
+      if (s.img_w && s.img_h) {{
+        wrap.style.aspectRatio = s.img_w + ' / ' + s.img_h;
+      }}
       wrap.querySelector('img').src = s.image_data_uri;
       wrap.addEventListener('click', () => openLightbox(s));
       applyMarker(
@@ -1500,6 +1623,12 @@ renderList();
     Ok(())
 }
 
+fn strip_nav_arrows(label: &str) -> &str {
+    label.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '←' | '→' | '‹' | '›' | '«' | '»')
+    })
+}
+
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1537,6 +1666,11 @@ mod tests {
         assert!(html.contains("cover-logo"));
         assert!(html.contains("Acme Studio"));
         assert!(!html.contains("id=\"tipBox\""));
+        assert!(!html.contains("← ←"), "HTML nav buttons must never duplicate left arrows");
+        assert!(!html.contains("→ →"), "HTML nav buttons must never duplicate right arrows");
+        assert!(html.contains("<span>Vorige</span>"));
+        assert!(html.contains("<span>Volgende</span>"));
+        assert!(html.contains("inset-block-end: 16px;"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

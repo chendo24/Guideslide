@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to publish (e.g. v0.9.0)"
+        description: "Release tag to publish (e.g. v0.9.1)"
         required: true
-        default: "v0.9.0"
+        default: "v0.9.1"
 
 permissions:
   contents: write
@@ -370,7 +370,7 @@ jobs:
             "version": "${VER}",
             "tag": "${TAG}",
             "published_at": "${PUBLISHED_AT}",
-            "notes": "GuideSlide ${TAG} voor Windows 10/11: volledig gestroomlijnd op het snelle Windows klikmodel + ingebouwde Windows OCR (0 MB AI-downloads, direct opnemen zonder extra toestemmingspopup), flitsloos opstarten & direct afsluiten, grote UI/UX- & vloeiendheidsupgrade (incl. 1-klik Knop herkennen, directe logo-feedback in Instellingen en schone lege bibliotheek), professionele bedrijfslogo-weergave op alle exports (MP4, PDF, PPTX, Word & 2027-ready Craft HTML-export) en tientallen bugfixes.",
+            "notes": "GuideSlide ${TAG} voor Windows 10/11: strakke, rotsvaste navigatiebalk in zowel de HTML-export als de desktop-editor (Vorige/Volgende verspringen niet meer bij wisselende teksthoogte, dubbele pijltjes verholpen, exacte aspect-ratio uitlijning voor klikcirkels & kaders), plus alle v0.9.0 vernieuwingen (Windows klikmodel + OCR zonder AI-downloads, professioneel logo op alle exports en flitsloos opstarten).",
             "release_url": "https://github.com/${REPO}/releases/tag/${TAG}",
             "msix": {
               "name": "${MSIX_FILE}",
@@ -416,17 +416,14 @@ jobs:
           - **Windows Portable:** \`Guideslide.exe\` — losse single-file executable zonder installatie
 
           ### Nieuw in ${TAG}
-          - **Volop op het snelle Windows klikmodel + ingebouwde Windows OCR (geen AI-downloads meer)**:
-            - Lokale LLM-modellen (`candle`/Qwen) zijn volledig verwijderd: GuideSlide is aanzienlijk lichter, sneller en vraagt nul extra downloads (oude gedownloade modellen worden bij opstarten automatisch opgeruimd).
-            - **Direct opnemen**: de extra toestemmingspopup vóór opname is verwijderd — klik op *Nieuwe opname* en leg direct je stappen vast.
-            - **1-klik Foto-controle & Knop herkennen per dia**: gebruikt de ingebouwde Windows OCR-engine om gemiste knopteksten te herkennen, dubbele klikken op te sporen en zichtbare privacygegevens te signaleren (met volledige `Ctrl+Z` ondersteuning).
-          - **2027-ready Craft HTML-export & professioneel bedrijfslogo in ALLE exports**:
-            - Volledig vernieuwde **HTML-export** die aansluit bij het warme Craft-papierontwerp van GuideSlide zelf: interactieve zijbalk met dia-overzicht, klik-om-te-zoomen lightbox, zoekfilter, donkere/lichte modus, adaptieve logo-badge en printstijl met behoud van logo.
-            - **Professioneel logo in MP4, PDF, PowerPoint & Word**: automatische uitsnede van lege randen + slim contrast-badge (lichte of donkere glasplaat op basis van logo-helderheid), zichtbaar op MP4 intro, elke stap-balk & outro, op PPTX voorblad, dia-voettekst & outro, op de PDF-omslag én in eigen Word-sjablonen.
-            - **Directe feedback in Instellingen**: logo's en sjablonen tonen direct een live voorbeeld en bevestigingsmelding binnen Instellingen zonder eerst het venster te hoeven sluiten.
-          - **Snelheid, vloeiendheid & grote UI/bugfix-audit**:
-            - Flitsloos opstarten met directe donkere/lichte Windows-titelbalk, ~0 ms voelbaar afsluiten, begrensde geheugencaches, achtergrond-autosave, luie CJK-fontloading en parallelle MP4 lookahead-decoding.
-            - Schone lege Bibliotheek zonder spook-kaart wanneer alle handleidingen zijn verwijderd, rAF-vloeiend canvas met WAI-ARIA toolbar/tabs, plus fixes voor HDR-monitoren, DragDrop-zoom, TypeText-pannen, Ctrl+Z in tekstvelden en race-vrije PNG-opschoning.
+          - **Rotsvaste navigatie & scherpere HTML-export / desktop-editor**:
+            - **Geen dubbele pijltjes meer**: de `Vorige`- en `Volgende`-knoppen in de HTML-export tonen nu één strak SVG-pijltje per knop in alle 20 talen (inclusief automatische spiegeling in RTL).
+            - **Knoppen blijven exact op één plek staan**: zowel de HTML-export als de stap-editor in de app hebben nu een zwevende, vast verankerde navigatiebalk onderin (`margin-block-start: auto` + `position: sticky`) en `scrollbar-gutter: stable`. De tekst en afbeelding boven blijven volledig dynamisch, terwijl de navigatieknoppen geen pixel meer op en neer springen.
+            - **Exacte `aspect-ratio` beeld- en markeruitlijning**: afbeeldingen in de HTML-export en zoom-lightbox schalen nu dynamisch binnen het scherm met exacte beeldverhouding zodat klikcirkels en invoerkaders op elk schermformaat pixel-nauwkeurig blijven staan.
+          - **Inclusief alle v0.9.0 verbeteringen**:
+            - Volledig op het snelle Windows klikmodel + ingebouwde Windows OCR (geen AI-downloads, direct opnemen zonder toestemmingspopup).
+            - Professioneel bijgesneden bedrijfslogo met slim contrast-badge op alle exports (MP4, HTML, PDF, PPTX en Word) en directe feedback in Instellingen.
+            - Schone lege Bibliotheek, flitsloos opstarten, direct afsluiten en tientallen stabiliteits- en UI-fixes.
           EOF
           )
 

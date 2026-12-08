@@ -1168,7 +1168,10 @@ body.recording-mode :is(.toast-stack, .progress-pill, .drop-overlay, dialog) {
 .doc-desk {
   flex: 1;
   min-height: 0;
-  padding: 6px 28px 24px;
+  padding: 6px 28px 0;
+  display: flex;
+  flex-direction: column;
+  scrollbar-gutter: stable;
   container-type: inline-size;
   container-name: desk;
 }
@@ -1176,11 +1179,21 @@ body.recording-mode :is(.toast-stack, .progress-pill, .drop-overlay, dialog) {
 .empty-sheet-wrap,
 .focus-stage,
 .document-stage {
+  inline-size: 100%;
   max-width: 860px;
   margin: 0 auto;
+  padding-block-end: 16px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.focus-stage {
+  flex: 1 0 auto;
+}
+
+.document-stage {
+  padding-block-end: 28px;
 }
 
 .craft-sheet {
@@ -1804,25 +1817,37 @@ body.recording-mode :is(.toast-stack, .progress-pill, .drop-overlay, dialog) {
 }
 .tip-callout-field:hover, .tip-callout-field:focus { background: transparent; border-color: transparent; }
 
-/* STICKY BOTTOM STEPPER BAR */
+/* LOCKED FLOATING BOTTOM STEPPER BAR (never jumps when text height changes) */
 .focus-nav-bar {
+  margin-block-start: auto;
   position: sticky;
-  bottom: 0;
+  inset-block-end: 16px;
   z-index: 4;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 4px 2px;
-  background: linear-gradient(to top, var(--bg-desk) 70%, transparent);
+  gap: 12px;
+  padding: 6px 8px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+  backdrop-filter: blur(14px) saturate(1.2);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 12px 30px -12px rgba(25, 23, 21, 0.22), 0 1px 2px rgba(25, 23, 21, 0.06);
+}
+:root[data-theme="dark"] .focus-nav-bar {
+  box-shadow: 0 16px 38px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 .focus-nav-btn {
-  display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 13px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 32px; min-inline-size: 102px; padding: 0 14px;
   border-radius: 99px; border: 1px solid var(--border-hairline); background: var(--bg-surface);
   color: var(--ink-primary); font-family: inherit; font-size: 12.5px; font-weight: 500;
-  cursor: pointer; box-shadow: var(--shadow-card);
+  cursor: pointer; box-shadow: 0 1px 2px rgba(25, 23, 21, 0.05);
+  transition: background 110ms ease, border-color 110ms ease;
 }
-.focus-nav-btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--bg-surface); }
+.focus-nav-btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--bg-hover); }
 .focus-nav-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+:root[dir="rtl"] .focus-nav-btn svg { transform: scaleX(-1); }
 .focus-nav-count {
   font-family: var(--font-mono); font-variant-numeric: tabular-nums;
   min-width: 6ch; text-align: center;
@@ -2685,7 +2710,7 @@ dialog::backdrop {
   }
   .icon-btn.rail-close-btn { display: grid; }
   .library-stage { padding: 18px 20px 44px; }
-  .doc-desk { padding: 10px 16px 36px; }
+  .doc-desk { padding: 10px 16px 0; }
 }
 
 @media (max-width: 1180px) {
