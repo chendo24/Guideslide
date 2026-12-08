@@ -1,6 +1,6 @@
 # Privacy Policy — GuideSlide
 
-*Last updated: 2026*
+*Last updated: December 2026*
 
 ## Nederlands (Dutch)
 

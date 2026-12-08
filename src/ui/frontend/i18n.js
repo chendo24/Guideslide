@@ -719,6 +719,15 @@
         ? `${t('language_auto')} (${sysMeta.native})`
         : t('language_auto');
     }
+
+    // Force customizable <select><selectedcontent> controls to re-clone updated <option> labels
+    document.querySelectorAll('select.craft-select').forEach((sel) => {
+      const idx = sel.selectedIndex;
+      if (idx >= 0) {
+        sel.selectedIndex = -1;
+        sel.selectedIndex = idx;
+      }
+    });
   }
 
   function populateLanguageSelect(selectEl, detectedSysLang) {

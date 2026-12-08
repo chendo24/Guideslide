@@ -8,44 +8,60 @@
 
 # GuideSlide (v0.9.1)
 
-**Open-source, 100% lokale Windows 10/11 desktop-app (Microsoft Store MSIX & Standalone) om razendsnel duidelijke stap-voor-stap handleidingen te maken.**
+**Open-source, 100% lokale Windows 10/11 desktop-app (Microsoft Store MSIX & Standalone) om razendsnel verzorgde stap-voor-stap handleidingen te maken.**
 
-Klik op **Nieuwe opname**, doorloop direct je stappen en exporteer naar **Word (`.docx`)**, **PDF (`.pdf`)**, **bewerkbare PowerPoint (`.pptx`)**, **Video (`.mp4`)**, een moderne **Webpagina (`.html`)** of een deelbaar **GuideSlide-bestand (`.guideslide`)**. Volledig zonder zware AI-downloads, zonder account, zonder cloud en zonder abonnement.
+Klik op **Nieuwe opname**, doorloop direct je stappen en exporteer naar **Word (`.docx`)**, **PDF (`.pdf`)**, **bewerkbare PowerPoint (`.pptx`)**, **Video (`.mp4`)**, een moderne **Webpagina (`.html`)** of een deelbaar **GuideSlide-bestand (`.guideslide`)**. Volledig lokaal op je pc — direct klaar na installatie, zonder account, zonder cloud en zonder abonnement.
+
+<p align="center">
+  <img src="docs/screenshots/01-editor-licht.png" alt="GuideSlide Dia-editor (lichte modus)" width="100%">
+</p>
+
+<details>
+<summary><strong>Meer schermafbeeldingen bekijken (donkere modus & interactieve HTML-export)</strong></summary>
+<br>
+<p align="center">
+  <img src="docs/screenshots/03-editor-donker.png" alt="GuideSlide Dia-editor (donkere modus)" width="100%">
+</p>
+<p align="center">
+  <img src="docs/screenshots/05-html-export-licht.png" alt="GuideSlide interactieve HTML-export met bedrijfslogo" width="100%">
+</p>
+</details>
 
 ---
 
 ## Downloads (Windows 10/11 x64)
 
-Download de nieuwste release direct vanaf [GitHub Releases](https://github.com/chendo24/Guideslide/releases/latest):
+Installeer via de [Microsoft Store](https://apps.microsoft.com/detail/9PMJ09Q3B839) of download de nieuwste release direct vanaf [GitHub Releases](https://github.com/chendo24/Guideslide/releases/latest):
 
 | Variant | Bestand | Omschrijving |
 |---|---|---|
-| **Microsoft Store (MSIX)** | `GuideSlide-0.9.1-x64.msix` | Officieel Windows MSIX-pakket (voor Microsoft Store / Partner Center & Intune — Microsoft ondertekent het pakket automatisch, geen SmartScreen-melding). |
-| **Windows Installer** | `GuideSlide-Setup-0.9.1.exe` | Installatieprogramma zonder adminrechten, `.guideslide`/`.gsconfig` dubbelklik, schone de-installatie & automatische OTA-updates. |
+| **Microsoft Store (MSIX)** | `GuideSlide-0.9.1-x64.msix` | Officieel Windows MSIX-pakket (voor Microsoft Store / Partner Center & Intune — automatisch ondertekend door Microsoft, zonder SmartScreen-melding). |
+| **Windows Installer** | `GuideSlide-Setup-0.9.1.exe` | Installatieprogramma zonder adminrechten, `.guideslide`/`.gsconfig` dubbelklik, schone de-installatie & automatische updates. |
 | **Windows Portable** | `Guideslide.exe` | Losse single-file executable — geen installatie en geen losse `.dll`-bestanden. |
 
 ---
 
 ## Belangrijkste functies
 
-- **Directe Klik- & Windows-opname (100% lokaal, zonder downloads)**:
-  - Start direct met opnemen zonder extra toestemmingspopup; leest klikken, vensters, knopnamen en invoervelden rechtstreeks uit Windows UI Automation + DXGI/GDI `FrameRing`.
-  - Optionele **klik-only modus**: zet typen/sneltoetsen uit in Instellingen om alleen muisklikken vast te leggen.
+- **Snelle Klik- & Windows-opname (100% lokaal)**:
+  - Start met één klik een opname; GuideSlide leest kliklocaties, vensters, knopnamen en invoervelden rechtstreeks uit Windows UI Automation + DXGI/GDI `FrameRing`.
+  - Optionele **klik-only modus**: schakel typen/sneltoetsen uit in Instellingen om alleen muisklikken vast te leggen.
   - Wachtwoordvelden worden altijd automatisch overgeslagen en nooit opgeslagen; buiten een actieve opname kijkt GuideSlide nooit mee.
-- **Ingebouwde Windows OCR & Foto-controle (0 MB downloads)**:
+- **Ingebouwde Windows OCR & Foto-controle**:
   - **1-klik Foto-controle**: herkent gemiste knopteksten via de ingebouwde Windows OCR-engine, detecteert dubbele klikken en waarschuwt bij zichtbare IBAN's of e-mailadressen.
   - **Knop herkennen per dia**: lees met 1 klik de knoptekst rond het klikpunt op de huidige screenshot (met volledige `Ctrl+Z` ondersteuning).
-- **Microsoft Store (MSIX) Ready**:
-  - Detecteert automatisch of de app via MSIX / Microsoft Store draait (`GetCurrentPackageFullName`), gebruikt veilige `%LOCALAPPDATA%`-opslag voor WebView2 & instellingen, en laat updates volledig over aan de Microsoft Store (Store Policy 10.2.5 compliant).
-  - Bevat alle officiële Windows 11-schaal- en taakbalkiconen (`resources.pri`) én `.guideslide`/`.gsconfig`-bestandskoppelingen.
-- **Automatische Systeemtaal & 20 Talen**: Detecteert automatisch de Windows-taal en zet opgenomen handleidingen direct om tussen 20 talen (`Nederlands`, `English`, `Deutsch`, `Français`, `Español`, `Português`, `Italiano`, `Polski`, `Türkçe`, `Русский`, `Українська`, `العربية` met RTL, `हिन्दी`, `简体中文`, `日本語`, `한국어`, `Bahasa Indonesia`, `Tiếng Việt`, `Svenska`, `Dansk`).
 - **6 Lokale Exports met volledig sjabloon & bedrijfslogo (geen Office of FFmpeg nodig)**:
-  1. **Word (`.docx`)** — Met eigen huisstijl-sjabloon (`.dotx`/`.docx`) en logo, of strakke standaardopmaak.
+  1. **Word (`.docx`)** — Met eigen huisstijl-sjabloon (`.dotx`/`.docx`) en slim bijgesneden logo, of strakke standaardopmaak.
   2. **PDF (`.pdf`)** — Print- en mailklaar A4-document met voorblad, contrast-veilig bedrijfslogo, tip-blokken en paginanummers.
   3. **PowerPoint (`.pptx`)** — 16:9 presentatie met bewerkbare klik-cirkels, knop-kaders (`Kader`), tekstvakken en logo op voorblad, dia's en afsluiting.
   4. **Video (`.mp4`)** — Hardware-versnelde H.264 walkthrough (**Windows Media Foundation**) in 720p, 1080p of 1440p met professioneel logo-badge op intro, dia-balk en outro.
-  5. **Webpagina (`.html`)** — Zelfstandig modern Craft-ontwerp met Slide- & Documentweergave, klik-om-te-zoomen lightbox, zoekfilter, donkere/lichte modus, adaptief logo en printstijl.
+  5. **Webpagina (`.html`)** — Zelfstandig modern Craft-ontwerp met dia-overzicht, klik-om-te-zoomen lightbox, zoekfilter, donkere/lichte modus, adaptief logo, printstijl en een rotsvaste zwevende navigatiebalk die niet verspringt.
   6. **GuideSlide (`.guideslide`)** — Bewerkbaar bronpakket om met collega's verder te werken (en `.gsconfig` om sjablonen & huisstijl te delen).
+- **Automatische Systeemtaal & 20 Talen**:
+  - Detecteert automatisch de Windows-taal en zet opgenomen handleidingen direct om tussen 20 talen (`Nederlands`, `English`, `Deutsch`, `Français`, `Español`, `Português`, `Italiano`, `Polski`, `Türkçe`, `Русский`, `Українська`, `العربية` met RTL, `हिन्दी`, `简体中文`, `日本語`, `한국어`, `Bahasa Indonesia`, `Tiếng Việt`, `Svenska`, `Dansk`).
+- **Microsoft Store (MSIX) Ready**:
+  - Detecteert automatisch of de app via MSIX / Microsoft Store draait (`GetCurrentPackageFullName`), gebruikt veilige `%LOCALAPPDATA%`-opslag voor WebView2 & instellingen, en laat updates volledig over aan de Microsoft Store (Store Policy 10.2.5 compliant).
+  - Bevat alle officiële Windows 11-schaal- en taakbalkiconen (`resources.pri`) én `.guideslide`/`.gsconfig`-bestandskoppelingen.
 
 ---
 
@@ -73,6 +89,7 @@ Guideslide/
 │   ├── settings_bundle.rs  # Deelbaar `.gsconfig` sjabloonpakket
 │   ├── i18n.rs             # Automatische Windows-taaldetectie + 20-talen woordenlijst
 │   └── updater.rs          # MSIX Store-detectie + OTA-updater voor standalone versies
+├── docs/screenshots/       # Actuele v0.9.1 UI- & exportvoorbeelden voor README
 ├── msix/                   # Microsoft Store MSIX manifest, visual assets & build-script
 │   ├── AppxManifest.xml    # Win32 `runFullTrust` manifest + `.guideslide`/`.gsconfig` FTA
 │   ├── Assets/             # 49 officiële Windows 11 Store/taakbalk-iconen
