@@ -247,22 +247,25 @@ pub fn atomic_replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
 
     #[cfg(windows)]
     {
+        use std::io::Write;
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
         use windows::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING,
+            MOVEFILE_WRITE_THROUGH,
         };
         let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
         let dst_w: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
 
-        // Short retry loop handles transient Defender/Explorer read locks cleanly
+        // Short retry loop handles transient Defender/Explorer read locks cleanly;
+        // MOVEFILE_COPY_ALLOWED also handles MSIX cross-volume junctions (e.g. apps installed on D:\).
         let mut last_err = None;
         for attempt in 0..4u64 {
             let res = unsafe {
                 MoveFileExW(
                     PCWSTR(src_w.as_ptr()),
                     PCWSTR(dst_w.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED,
                 )
             };
             if res.is_ok() {
@@ -271,6 +274,26 @@ pub fn atomic_replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
             last_err = res.err();
             std::thread::sleep(std::time::Duration::from_millis(45 * (attempt + 1)));
         }
+
+        // Fallback for strict MSIX VFS overlay locks where MoveFileExW rejects replacing a merged file:
+        // write the staged bytes directly in place and verify flush/sync before cleaning up tmp.
+        if let Ok(bytes) = std::fs::read(tmp) {
+            let direct_ok = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dest)
+                .and_then(|mut f| {
+                    f.write_all(&bytes)?;
+                    f.sync_all()
+                })
+                .is_ok();
+            if direct_ok {
+                let _ = std::fs::remove_file(tmp);
+                return Ok(());
+            }
+        }
+
         let _ = std::fs::remove_file(tmp);
         return Err(format!(
             "Kon bestand '{}' niet opslaan (mogelijk geopend in een ander programma): {}",

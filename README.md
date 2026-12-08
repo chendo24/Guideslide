@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# GuideSlide (v0.9.1)
+# GuideSlide (v0.9.2)
 
 **Open-source, 100% lokale Windows 10/11 desktop-app (Microsoft Store MSIX & Standalone) om razendsnel verzorgde stap-voor-stap handleidingen te maken.**
 
@@ -35,8 +35,8 @@ Installeer via de [Microsoft Store](https://apps.microsoft.com/detail/9PMJ09Q3B8
 
 | Variant | Bestand | Omschrijving |
 |---|---|---|
-| **Microsoft Store (MSIX)** | `GuideSlide-0.9.1-x64.msix` | Officieel Windows MSIX-pakket (voor Microsoft Store / Partner Center & Intune — automatisch ondertekend door Microsoft, zonder SmartScreen-melding). |
-| **Windows Installer** | `GuideSlide-Setup-0.9.1.exe` | Installatieprogramma zonder adminrechten, `.guideslide`/`.gsconfig` dubbelklik, schone de-installatie & automatische updates. |
+| **Microsoft Store (MSIX)** | `GuideSlide-0.9.2-x64.msix` | Officieel Windows MSIX-pakket (voor Microsoft Store / Partner Center & Intune — automatisch ondertekend door Microsoft, zonder SmartScreen-melding). |
+| **Windows Installer** | `GuideSlide-Setup-0.9.2.exe` | Installatieprogramma zonder adminrechten, `.guideslide`/`.gsconfig` dubbelklik, schone de-installatie & automatische updates. |
 | **Windows Portable** | `Guideslide.exe` | Losse single-file executable — geen installatie en geen losse `.dll`-bestanden. |
 
 ---
@@ -89,7 +89,7 @@ Guideslide/
 │   ├── settings_bundle.rs  # Deelbaar `.gsconfig` sjabloonpakket
 │   ├── i18n.rs             # Automatische Windows-taaldetectie + 20-talen woordenlijst
 │   └── updater.rs          # MSIX Store-detectie + OTA-updater voor standalone versies
-├── docs/screenshots/       # Actuele v0.9.1 UI- & exportvoorbeelden voor README
+├── docs/screenshots/       # Actuele v0.9.2 UI- & exportvoorbeelden voor README
 ├── msix/                   # Microsoft Store MSIX manifest, visual assets & build-script
 │   ├── AppxManifest.xml    # Win32 `runFullTrust` manifest + `.guideslide`/`.gsconfig` FTA
 │   ├── Assets/             # 49 officiële Windows 11 Store/taakbalk-iconen

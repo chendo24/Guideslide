@@ -38,6 +38,8 @@ pub struct ScreenshotAnalysis {
     pub typed_text_visible: Option<bool>,
     /// Unblurred sensitive info categories spotted on the photo (e.g. "e-mailadres", "IBAN")
     pub sensitive_hits: Vec<String>,
+    /// Normalized blur rectangles automatically detected for visible plaintext passwords
+    pub auto_blur_rects: Vec<NormRect>,
     /// Human-readable Dutch check warning/notice (empty when everything looks clean)
     pub check_warning: String,
     /// Whether the step should be actively flagged (`flagged_misclick = true`) for review
@@ -453,6 +455,102 @@ impl QuickOcrSession {
         let engine = self.engine.as_ref()?;
         recognize_quick_ocr_tile_with_engine(engine, tile)
     }
+
+    /// Scans a captured window/frame (downscaled <= 1920px for speed) for any visibly displayed
+    /// plaintext password (e.g. after toggling "Show password" / "Wachtwoord tonen") and returns
+    /// padded normalized blur boxes in full-screenshot coordinates.
+    pub fn detect_visible_password_rects_in_bgra(
+        &self,
+        bgra: &[u8],
+        img_w: u32,
+        img_h: u32,
+        window_rect: Option<NormRect>,
+        existing_blurs: &[NormRect],
+    ) -> Vec<NormRect> {
+        let Some(engine) = self.engine.as_ref() else {
+            return Vec::new();
+        };
+        if img_w < 32 || img_h < 32 {
+            return Vec::new();
+        }
+        let expected = match (img_w as usize)
+            .checked_mul(img_h as usize)
+            .and_then(|n| n.checked_mul(4))
+        {
+            Some(n) if bgra.len() >= n => n,
+            _ => return Vec::new(),
+        };
+        let _ = expected;
+
+        let (wx0, wy0, cw, ch) = if let Some(wr) = window_rect {
+            let x0 = (wr.x * img_w as f32).floor().clamp(0.0, (img_w - 1) as f32) as u32;
+            let y0 = (wr.y * img_h as f32).floor().clamp(0.0, (img_h - 1) as f32) as u32;
+            let x1 = ((wr.x + wr.w) * img_w as f32)
+                .ceil()
+                .clamp((x0 + 1) as f32, img_w as f32) as u32;
+            let y1 = ((wr.y + wr.h) * img_h as f32)
+                .ceil()
+                .clamp((y0 + 1) as f32, img_h as f32) as u32;
+            (x0, y0, x1 - x0, y1 - y0)
+        } else {
+            (0, 0, img_w, img_h)
+        };
+        if cw < 32 || ch < 32 {
+            return Vec::new();
+        }
+
+        let stride = img_w as usize * 4;
+        let mut rgba_raw = vec![0u8; cw as usize * ch as usize * 4];
+        for row in 0..ch as usize {
+            let src_off = (wy0 as usize + row) * stride + wx0 as usize * 4;
+            let dst_off = row * cw as usize * 4;
+            let s_row = &bgra[src_off..src_off + cw as usize * 4];
+            let d_row = &mut rgba_raw[dst_off..dst_off + cw as usize * 4];
+            for (s, d) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        }
+        let Some(crop_img) = RgbaImage::from_raw(cw, ch, rgba_raw) else {
+            return Vec::new();
+        };
+
+        let max_dim = 1920u32;
+        let resized_opt;
+        let (scan_img, scan_w, scan_h) = if cw > max_dim || ch > max_dim {
+            let ratio = max_dim as f32 / cw.max(ch) as f32;
+            let nw = ((cw as f32 * ratio).round() as u32).max(16);
+            let nh = ((ch as f32 * ratio).round() as u32).max(16);
+            resized_opt = Some(imageops::resize(
+                &crop_img,
+                nw,
+                nh,
+                imageops::FilterType::Triangle,
+            ));
+            (resized_opt.as_ref().unwrap(), nw as f32, nh as f32)
+        } else {
+            (&crop_img, cw as f32, ch as f32)
+        };
+
+        let Ok(groups) = run_ocr_groups(engine, scan_img) else {
+            return Vec::new();
+        };
+        let local_rects = detect_visible_password_rects_from_groups(&groups, scan_w, scan_h, &[]);
+        let mut out = Vec::new();
+        for lr in local_rects {
+            let full_x = (wx0 as f32 + lr.x * cw as f32) / img_w as f32;
+            let full_y = (wy0 as f32 + lr.y * ch as f32) / img_h as f32;
+            let full_w = (lr.w * cw as f32) / img_w as f32;
+            let full_h = (lr.h * ch as f32) / img_h as f32;
+            let mapped = NormRect::new(full_x, full_y, full_w, full_h);
+            if !is_covered_by_blur(&mapped, existing_blurs) {
+                merge_blur_rects(&mut out, &[mapped]);
+            }
+        }
+        out
+    }
 }
 
 #[cfg(not(windows))]
@@ -466,6 +564,17 @@ impl QuickOcrSession {
 
     pub fn recognize_tile(&self, _tile: &QuickOcrTile) -> Option<(String, Option<NormRect>)> {
         None
+    }
+
+    pub fn detect_visible_password_rects_in_bgra(
+        &self,
+        _bgra: &[u8],
+        _img_w: u32,
+        _img_h: u32,
+        _window_rect: Option<NormRect>,
+        _existing_blurs: &[NormRect],
+    ) -> Vec<NormRect> {
+        Vec::new()
     }
 }
 
@@ -1296,6 +1405,14 @@ fn analyze_with_windows_ocr(
                 analysis.sensitive_hits.push("e-mailadres".to_string());
             }
         }
+
+        // Auto-detect unblurred visible plaintext passwords (e.g. when "Show password" was checked
+        // on a login screen) so Foto-controle can automatically mask them on the screenshot!
+        let detected_pw_rects =
+            detect_visible_password_rects_from_groups(&full_groups, full_w, full_h, &step.blur_rects);
+        if !detected_pw_rects.is_empty() {
+            merge_blur_rects(&mut analysis.auto_blur_rects, &detected_pw_rects);
+        }
     }
 
     // --- Typed text visibility check ---
@@ -2059,6 +2176,458 @@ fn clean_ocr_label(raw: &str) -> String {
     collapsed
 }
 
+/// Pads a detected password rectangle slightly so the entire text, descenders, and cursor
+/// are cleanly obscured when privacy blur is applied.
+pub fn pad_password_blur_rect(r: NormRect) -> NormRect {
+    let pad_x = (r.w * 0.08).clamp(0.005, 0.018);
+    let pad_y = (r.h * 0.22).clamp(0.005, 0.016);
+    let x0 = (r.x - pad_x).clamp(0.0, 0.99);
+    let y0 = (r.y - pad_y).clamp(0.0, 0.99);
+    let x1 = (r.x + r.w + pad_x).clamp(x0 + 0.008, 1.0);
+    let y1 = (r.y + r.h + pad_y).clamp(y0 + 0.008, 1.0);
+    NormRect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Appends any non-duplicate blur rectangles into `existing` and returns how many were added.
+pub fn merge_blur_rects(existing: &mut Vec<NormRect>, incoming: &[NormRect]) -> usize {
+    let mut added = 0usize;
+    for &cand in incoming {
+        if cand.w < 0.006 || cand.h < 0.006 {
+            continue;
+        }
+        let duplicate = existing.iter().any(|ex| {
+            let ix0 = cand.x.max(ex.x);
+            let iy0 = cand.y.max(ex.y);
+            let ix1 = (cand.x + cand.w).min(ex.x + ex.w);
+            let iy1 = (cand.y + cand.h).min(ex.y + ex.h);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                return false;
+            }
+            let inter = (ix1 - ix0) * (iy1 - iy0);
+            let ca = (cand.w * cand.h).max(1e-6);
+            let ea = (ex.w * ex.h).max(1e-6);
+            let union = (ca + ea - inter).max(1e-6);
+            (inter / ca) >= 0.72 || (inter / union) >= 0.55
+        });
+        if !duplicate {
+            existing.push(cand);
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Returns true for Show/Hide password visibility toggle checkboxes & buttons.
+pub fn looks_like_show_password_toggle(name: &str) -> bool {
+    let l = name.trim().to_lowercase();
+    const TOGGLES: &[&str] = &[
+        "show password",
+        "hide password",
+        "reveal password",
+        "display password",
+        "toggle password",
+        "wachtwoord tonen",
+        "wachtwoord weergeven",
+        "wachtwoord laten zien",
+        "wachtwoord verbergen",
+        "toon wachtwoord",
+        "verberg wachtwoord",
+        "passwort anzeigen",
+        "passwort einblenden",
+        "passwort ausblenden",
+        "afficher le mot de passe",
+        "masquer le mot de passe",
+        "mostrar contraseña",
+        "ocultar contraseña",
+        "mostrar contrasena",
+        "ocultar contrasena",
+    ];
+    TOGGLES.iter().any(|p| l.contains(p))
+}
+
+/// Returns true for non-input UI actions/links/toggles mentioning "password" (e.g. "Show password",
+/// "Forgot password?", "Change password") so we don't mistakenly blur the link/checkbox instead of
+/// the actual password input field.
+pub fn looks_like_password_action_or_toggle(name: &str) -> bool {
+    if looks_like_show_password_toggle(name) {
+        return true;
+    }
+    let l = name.trim().to_lowercase();
+    const ACTIONS: &[&str] = &[
+        "forgot password",
+        "forgot your password",
+        "reset password",
+        "change password",
+        "create password",
+        "wachtwoord vergeten",
+        "wachtwoord opnieuw instellen",
+        "wachtwoord resetten",
+        "wachtwoord wijzigen",
+        "wachtwoord aanpassen",
+        "wachtwoord aanmaken",
+        "passwort vergessen",
+        "passwort zurücksetzen",
+        "mot de passe oublié",
+        "olvidaste tu contraseña",
+    ];
+    ACTIONS.iter().any(|p| l.contains(p))
+}
+
+fn is_show_password_ocr_label(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 36 {
+        return false;
+    }
+    looks_like_show_password_toggle(t)
+}
+
+fn is_password_field_ocr_label(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 42 || t.split_whitespace().count() > 5 {
+        return false;
+    }
+    if looks_like_password_action_or_toggle(t) {
+        return false;
+    }
+    let l = t.to_lowercase();
+    const REJECT_HINTS: &[&str] = &[
+        "forgot",
+        "vergeten",
+        "reset",
+        "change",
+        "wijzigen",
+        "help",
+        "must contain",
+        "moet bevatten",
+        "characters",
+        "tekens",
+        "incorrect",
+        "wrong",
+        "onjuist",
+        "invalid",
+        "ongeldig",
+        "strong",
+        "sterk",
+        "create a",
+        "maak een",
+        "choose a",
+        "kies een",
+        "remember",
+        "onthouden",
+        "manager",
+        "beheerder",
+        "saved",
+        "opgeslagen",
+        "save your",
+        "opslaan",
+        "update password",
+        "try another",
+        "andere manier",
+    ];
+    if REJECT_HINTS.iter().any(|h| l.contains(h)) {
+        return false;
+    }
+    const FIELD_LABELS: &[&str] = &[
+        "enter your password",
+        "enter password",
+        "your password",
+        "current password",
+        "new password",
+        "confirm password",
+        "retype password",
+        "repeat password",
+        "password",
+        "wachtwoord",
+        "passwort",
+        "kennwort",
+        "mot de passe",
+        "contraseña",
+        "contrasena",
+        "pincode",
+        "pin-code",
+        "pin code",
+        "passcode",
+        "verificatiecode",
+        "verification code",
+        "beveiligingscode",
+        "security code",
+        "toegangscode",
+    ];
+    FIELD_LABELS.iter().any(|p| l.contains(p))
+}
+
+fn is_non_password_ui_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.chars().count() < 2 || t.chars().count() > 48 {
+        return true;
+    }
+    if !t.chars().any(|c| c.is_alphanumeric()) {
+        return true;
+    }
+    if t.split_whitespace().count() > 4 {
+        return true;
+    }
+    if is_password_field_ocr_label(t) || is_show_password_ocr_label(t) {
+        return true;
+    }
+    if contains_personal_email(t) {
+        return true;
+    }
+    let l = t
+        .trim_matches(|c: char| matches!(c, '?' | '!' | '.' | ':' | ',' | '›' | '»' | '→'))
+        .trim()
+        .to_lowercase();
+    const UI_EXACT: &[&str] = &[
+        "next",
+        "volgende",
+        "sign in",
+        "signin",
+        "log in",
+        "login",
+        "inloggen",
+        "aanmelden",
+        "continue",
+        "doorgaan",
+        "verder",
+        "submit",
+        "verzenden",
+        "cancel",
+        "annuleren",
+        "back",
+        "terug",
+        "previous",
+        "vorige",
+        "skip",
+        "overslaan",
+        "ok",
+        "done",
+        "gereed",
+        "confirm",
+        "bevestigen",
+        "save",
+        "opslaan",
+        "unlock",
+        "ontgrendelen",
+        "verify",
+        "verifiëren",
+        "verifieer",
+        "show",
+        "hide",
+        "tonen",
+        "verbergen",
+        "help",
+        "privacy",
+        "terms",
+        "voorwaarden",
+        "cookies",
+        "english",
+        "nederlands",
+        "deutsch",
+        "français",
+        "español",
+        "email",
+        "e-mail",
+        "e-mailadres",
+        "username",
+        "gebruikersnaam",
+        "phone",
+        "telefoonnummer",
+        "required",
+        "vereist",
+        "verplicht",
+        "optional",
+        "optioneel",
+        "more options",
+        "meer opties",
+    ];
+    if UI_EXACT.contains(&l.as_str()) {
+        return true;
+    }
+    const UI_SUBSTR: &[&str] = &[
+        "forgot",
+        "vergeten",
+        "try another",
+        "andere manier",
+        "keep me signed",
+        "stay signed",
+        "ingelogd blijven",
+        "remember me",
+        "onthoud mij",
+        "create account",
+        "account maken",
+        "use another account",
+        "ander account",
+        "sign in with",
+        "inloggen met",
+        "wrong password",
+        "onjuist wachtwoord",
+        "incorrect",
+        "characters",
+        "tekens",
+        "reset password",
+        "wachtwoord opnieuw",
+        "privacy",
+        "voorwaarden",
+    ];
+    if UI_SUBSTR.iter().any(|s| l.contains(s)) {
+        return true;
+    }
+    // Reject obvious email addresses like "name@gmail.com" (account chip above password box)
+    if let Some(at) = l.find('@') {
+        if l[at + 1..].contains('.') && !l.contains(' ') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects visibly printed plaintext passwords inside OCR line groups using three spatial patterns:
+/// 1. Directly below a password field label (e.g. Google/Microsoft `Enter your password` -> `Testen123`)
+/// 2. Directly above a `Show password` / `Wachtwoord tonen` visibility toggle
+/// 3. Inline to the right of a `Password:` / `Wachtwoord:` label on the same row
+fn detect_visible_password_rects_from_groups(
+    groups: &[OcrGroup],
+    img_w: f32,
+    img_h: f32,
+    existing_blurs: &[NormRect],
+) -> Vec<NormRect> {
+    if img_w < 16.0 || img_h < 16.0 || groups.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matched_indices: Vec<usize> = Vec::new();
+    let mut push_idx = |idx: usize| {
+        if !matched_indices.contains(&idx) {
+            matched_indices.push(idx);
+        }
+    };
+
+    // Pattern A & C: Relative to each password field label
+    for (li, lbl) in groups.iter().enumerate() {
+        if !is_password_field_ocr_label(&lbl.text) {
+            continue;
+        }
+        let lh = lbl.height().max(8.0);
+
+        // Pattern A: Stacked below label (e.g. Material/Google/Microsoft floating or top-aligned label)
+        let mut best_below: Option<(f32, usize)> = None;
+        for (ci, cand) in groups.iter().enumerate() {
+            if ci == li || is_non_password_ui_text(&cand.text) {
+                continue;
+            }
+            let dy_top = cand.min_y - lbl.min_y;
+            let dy_gap = cand.min_y - lbl.max_y;
+            if dy_top < lh * 0.45 || dy_top > lh * 4.5 || dy_gap < -lh * 0.35 || dy_gap > lh * 3.5 {
+                continue;
+            }
+            if cand.min_x < lbl.min_x - lh * 3.5 || cand.min_x > lbl.max_x + lh * 4.0 {
+                continue;
+            }
+            let score = dy_top + (cand.min_x - lbl.min_x).abs() * 0.25;
+            if best_below.is_none_or(|(bs, _)| score < bs) {
+                best_below = Some((score, ci));
+            }
+        }
+        if let Some((_, ci)) = best_below {
+            push_idx(ci);
+            continue;
+        }
+
+        // Pattern C: Inline to the right of the password label (`Password:  Secret123`)
+        let mut best_right: Option<(f32, usize)> = None;
+        for (ci, cand) in groups.iter().enumerate() {
+            if ci == li || is_non_password_ui_text(&cand.text) {
+                continue;
+            }
+            let row_tol = lh.max(cand.height()) * 0.9;
+            if (cand.center_y() - lbl.center_y()).abs() > row_tol {
+                continue;
+            }
+            let dx = cand.min_x - lbl.max_x;
+            if dx < -lh * 0.4 || dx > lh * 14.0 {
+                continue;
+            }
+            if best_right.is_none_or(|(bd, _)| dx < bd) {
+                best_right = Some((dx, ci));
+            }
+        }
+        if let Some((_, ci)) = best_right {
+            push_idx(ci);
+        }
+    }
+
+    // Pattern B: Directly above a "Show password" / "Wachtwoord tonen" toggle
+    for (ti, tog) in groups.iter().enumerate() {
+        if !is_show_password_ocr_label(&tog.text) {
+            continue;
+        }
+        let th = tog.height().max(8.0);
+        let mut best_above: Option<(f32, usize)> = None;
+        for (ci, cand) in groups.iter().enumerate() {
+            if ci == ti || is_non_password_ui_text(&cand.text) {
+                continue;
+            }
+            let gap = tog.min_y - cand.max_y;
+            if cand.center_y() >= tog.min_y || gap < -th * 0.25 || gap > th * 3.8 {
+                continue;
+            }
+            if cand.min_x < tog.min_x - th * 5.0 || cand.min_x > tog.max_x + th * 3.0 {
+                continue;
+            }
+            let score = gap.max(0.0) + (cand.min_x - tog.min_x).abs() * 0.15;
+            if best_above.is_none_or(|(bs, _)| score < bs) {
+                best_above = Some((score, ci));
+            }
+        }
+        if let Some((_, ci)) = best_above {
+            push_idx(ci);
+        }
+    }
+
+    // Expand each matched password group to include closely-adjacent same-line siblings
+    // (in case a password with spaces/symbols got split into 2 adjacent OCR groups) and pad cleanly!
+    let mut out = Vec::new();
+    for idx in matched_indices {
+        let base = &groups[idx];
+        let bh = base.height().max(8.0);
+        let mut min_x = base.min_x;
+        let mut min_y = base.min_y;
+        let mut max_x = base.max_x;
+        let mut max_y = base.max_y;
+        for (oi, other) in groups.iter().enumerate() {
+            if oi == idx || is_non_password_ui_text(&other.text) {
+                continue;
+            }
+            if (other.center_y() - base.center_y()).abs() <= bh * 0.55
+                && other.min_x >= max_x - bh * 0.5
+                && other.min_x <= max_x + bh * 2.5
+            {
+                min_x = min_x.min(other.min_x);
+                min_y = min_y.min(other.min_y);
+                max_x = max_x.max(other.max_x);
+                max_y = max_y.max(other.max_y);
+            }
+        }
+        let w_px = (max_x - min_x).max(8.0);
+        let h_px = (max_y - min_y).max(8.0);
+        let pad_x = (w_px * 0.18).max(h_px * 0.9).max(14.0);
+        let pad_y = (h_px * 0.45).max(8.0);
+        if let Some(nr) = NormRect::from_pixels(
+            (min_x - pad_x).floor() as i32,
+            (min_y - pad_y).floor() as i32,
+            (w_px + pad_x * 2.0).ceil() as i32,
+            (h_px + pad_y * 2.0).ceil() as i32,
+            img_w.round() as u32,
+            img_h.round() as u32,
+        ) {
+            if !is_covered_by_blur(&nr, existing_blurs) {
+                merge_blur_rects(&mut out, &[nr]);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -2312,5 +2881,91 @@ mod tests {
         assert!(!is_weak_or_noisy_ui_label_in_context("Factuur.pdf", "ListItem", "Windows Verkenner"));
         // Container panes inside the browser still get filtered as weak
         assert!(is_weak_or_noisy_ui_label_in_context("Microsoft Edge", "Pane", "Microsoft Edge"));
+    }
+
+    #[test]
+    fn ocr_visible_password_detector_blurs_revealed_google_signin_password_and_spares_ui() {
+        // Exact geometric replica of the user's Dia 10 ("Klik op 'Next'") Google Sign-In screen
+        // where "[x] Show password" revealed "Testen123" in plain text!
+        let groups = vec![
+            OcrGroup {
+                text: "Enter your password".to_string(),
+                min_x: 420.0,
+                min_y: 260.0,
+                max_x: 560.0,
+                max_y: 276.0,
+                words: vec![],
+            },
+            OcrGroup {
+                text: "Testen123".to_string(),
+                min_x: 424.0,
+                min_y: 294.0,
+                max_x: 520.0,
+                max_y: 314.0,
+                words: vec![],
+            },
+            OcrGroup {
+                text: "Show password".to_string(),
+                min_x: 446.0,
+                min_y: 344.0,
+                max_x: 556.0,
+                max_y: 362.0,
+                words: vec![],
+            },
+            OcrGroup {
+                text: "Try another way".to_string(),
+                min_x: 680.0,
+                min_y: 420.0,
+                max_x: 790.0,
+                max_y: 438.0,
+                words: vec![],
+            },
+            OcrGroup {
+                text: "Next".to_string(),
+                min_x: 840.0,
+                min_y: 420.0,
+                max_x: 880.0,
+                max_y: 438.0,
+                words: vec![],
+            },
+        ];
+
+        let rects = detect_visible_password_rects_from_groups(&groups, 1280.0, 720.0, &[]);
+        assert_eq!(
+            rects.len(),
+            1,
+            "Should detect exactly 1 visible password blur box, got {rects:?}"
+        );
+        let r = rects[0];
+        // Must cover "Testen123" (424..520, 294..314 on 1280x720)
+        assert!(r.x <= 424.0 / 1280.0 && r.x + r.w >= 520.0 / 1280.0);
+        assert!(r.y <= 294.0 / 720.0 && r.y + r.h >= 314.0 / 720.0);
+        // Must NOT blur the "Next" button (840..880, 420..438)
+        assert!(r.x + r.w < 800.0 / 1280.0 && r.y + r.h < 400.0 / 720.0);
+
+        // If already covered by an existing blur box, do not duplicate!
+        let again = detect_visible_password_rects_from_groups(&groups, 1280.0, 720.0, &rects);
+        assert!(again.is_empty());
+
+        // Real rendered Windows OCR end-to-end verification on a synthetic Google Sign-In screenshot!
+        let fonts = FontSet::load();
+        if fonts.pick(false).is_some() {
+            let mut img = RgbaImage::from_pixel(1280, 720, Rgba([255, 255, 255, 255]));
+            draw_text_rgba(&mut img, &fonts, false, 18.0, 420, 252, "Enter your password", Rgba([26, 115, 232, 255]));
+            draw_text_rgba(&mut img, &fonts, false, 24.0, 424, 286, "Testen123", Rgba([32, 33, 36, 255]));
+            draw_text_rgba(&mut img, &fonts, false, 20.0, 446, 336, "Show password", Rgba([32, 33, 36, 255]));
+            draw_filled_rect(&mut img, 820, 412, 96, 40, Rgba([26, 115, 232, 255]));
+            draw_text_rgba(&mut img, &fonts, true, 20.0, 848, 422, "Next", Rgba([255, 255, 255, 255]));
+            if let Ok(eng) = create_ocr_engine() {
+                if let Ok(ocr_groups) = run_ocr_groups(&eng, &img) {
+                    let live_rects =
+                        detect_visible_password_rects_from_groups(&ocr_groups, 1280.0, 720.0, &[]);
+                    assert!(
+                        !live_rects.is_empty(),
+                        "Live Windows OCR should auto-detect 'Testen123' in Google Sign-In layout; groups={ocr_groups:?}"
+                    );
+                }
+            }
+        }
     }
 }

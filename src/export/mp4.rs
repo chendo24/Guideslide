@@ -61,11 +61,7 @@ pub fn render_mp4_frames(
 ) -> Result<(), String> {
     let (video_w, video_h) = quality.resolution();
     let fps = quality.fps();
-    let filter = if quality.high_quality_filter() {
-        imageops::FilterType::CatmullRom
-    } else {
-        imageops::FilterType::Triangle
-    };
+    let high_quality = quality.high_quality_filter();
 
     let fonts = FontSet::global();
     let [ar, ag, ab] = project.branding.accent_color;
@@ -107,6 +103,7 @@ pub fn render_mp4_frames(
     // Reusable full-frame buffers (eliminates hundreds of 8–15 MB allocations!)
     let mut canvas = RgbaImage::from_pixel(video_w, video_h, Rgba([9, 11, 18, 255]));
     let mut fade_buf = RgbaImage::new(video_w, video_h);
+    let mut zoom_scratch = SubpixelZoomScratch::default();
     let mut frame_index = 0usize;
 
     // 1. Intro Card
@@ -147,14 +144,8 @@ pub fn render_mp4_frames(
     for (s_idx, step) in project.steps.iter().enumerate() {
         let n_frames = step_frame_counts[s_idx];
         let step_num = s_idx + 1;
-        let mut settled_bg: Option<(
-            RgbaImage,
-            Option<(f32, f32)>,
-            Option<(f32, f32)>,
-            Option<NormRect>,
-            u32,
-            u32,
-        )> = None;
+        let mut initial_bg: Option<ZoomedStageFrame> = None;
+        let mut settled_bg: Option<ZoomedStageFrame> = None;
         let mut stage_scratch = RgbaImage::new(1, 1);
 
         // Pre-render the static lower-third bar ONCE for this entire step!
@@ -190,7 +181,14 @@ pub fn render_mp4_frames(
             tc.x > 0 || tc.y > 0 || tc.w < src.width() || tc.h < src.height()
         });
 
-        let fade_frames = (fps as f32 * 0.25).round() as usize;
+        // Keep fade-in brief and finish it BEFORE zoom starts so H.264 never has to encode
+        // a full-screen luminance ramp AND peak zoom motion on the exact same frames!
+        let fade_frames = ((fps as f32 * 0.18).round() as usize).min(n_frames / 4);
+        let zoom_start_frame = fade_frames;
+        let zoom_span_frames = ((n_frames as f32 * 0.42).round() as usize)
+            .max(((fps as f32 * 0.75).round() as usize).min(n_frames.saturating_sub(zoom_start_frame + 1)))
+            .max(1);
+        let zoom_end_frame = (zoom_start_frame + zoom_span_frames).min(n_frames.saturating_sub(1));
 
         for f in 0..n_frames {
             let progress_in_step = f as f32 / (n_frames.max(1) as f32);
@@ -202,11 +200,20 @@ pub fn render_mp4_frames(
 
             if let Some(src) = src_ref {
                 let ripple_phase = (progress_in_step * 2.4).fract();
-                let zoom_settled = !has_zoom_anim || progress_in_step >= 0.45;
+                let zoom_settled = !has_zoom_anim || f >= zoom_end_frame;
+                let zoom_not_started = has_zoom_anim && f < zoom_start_frame;
 
                 let (mapped_click, mapped_drag_to, mapped_elem, ox, oy) = if zoom_settled {
                     if settled_bg.is_none() {
-                        settled_bg = Some(build_zoomed_stage(src, step, 1.0, video_w, stage_h, filter));
+                        settled_bg = Some(build_zoomed_stage(
+                            src,
+                            step,
+                            1.0,
+                            video_w,
+                            stage_h,
+                            high_quality,
+                            &mut zoom_scratch,
+                        ));
                     }
                     let (cached_img, mc, md, me, cox, coy) = settled_bg.as_ref().unwrap();
                     if stage_scratch.dimensions() != cached_img.dimensions() {
@@ -215,10 +222,39 @@ pub fn render_mp4_frames(
                         stage_scratch.as_mut().copy_from_slice(cached_img.as_raw());
                     }
                     (*mc, *md, *me, *cox, *coy)
+                } else if zoom_not_started {
+                    if initial_bg.is_none() {
+                        initial_bg = Some(build_zoomed_stage(
+                            src,
+                            step,
+                            0.0,
+                            video_w,
+                            stage_h,
+                            high_quality,
+                            &mut zoom_scratch,
+                        ));
+                    }
+                    let (cached_img, mc, md, me, cox, coy) = initial_bg.as_ref().unwrap();
+                    if stage_scratch.dimensions() != cached_img.dimensions() {
+                        stage_scratch = cached_img.clone();
+                    } else {
+                        stage_scratch.as_mut().copy_from_slice(cached_img.as_raw());
+                    }
+                    (*mc, *md, *me, *cox, *coy)
                 } else {
-                    let ease = ease_out_cubic((progress_in_step / 0.45).min(1.0));
-                    let (built_img, mc, md, me, cox, coy) =
-                        build_zoomed_stage(src, step, ease, video_w, stage_h, filter);
+                    let zoom_t = ((f - zoom_start_frame) as f32
+                        / (zoom_end_frame.saturating_sub(zoom_start_frame).max(1) as f32))
+                        .clamp(0.0, 1.0);
+                    let ease = ease_in_out_cubic(zoom_t);
+                    let (built_img, mc, md, me, cox, coy) = build_zoomed_stage(
+                        src,
+                        step,
+                        ease,
+                        video_w,
+                        stage_h,
+                        high_quality,
+                        &mut zoom_scratch,
+                    );
                     stage_scratch = built_img;
                     (mc, md, me, cox, coy)
                 };
@@ -363,17 +399,23 @@ fn export_mp4_windows(
 ) -> Result<(), String> {
     use windows::core::HSTRING;
     use windows::Win32::Media::MediaFoundation::{
+        eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_Quality,
+        eAVEncH264VProfile_High, eAVEncH264VProfile_Main, IMFAttributes, MFCreateAttributes,
         MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
         MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
-        MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MF_MT_AVG_BITRATE,
-        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_VERSION,
+        MFVideoInterlace_Progressive, CODECAPI_AVEncCommonBufferSize,
+        CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonQuality,
+        CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+        CODECAPI_AVEncMPVGOPSize, MFSTARTUP_NOSOCKET, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
+        MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+        MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_VERSION,
     };
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
     let (video_w, video_h) = quality.resolution();
     let fps = quality.fps();
     let bitrate = quality.bitrate();
+    let vbr_quality = quality.vbr_quality();
 
     on_progress(
         0.02,
@@ -411,32 +453,46 @@ fn export_mp4_windows(
             let writer = MFCreateSinkWriterFromURL(&out_hstr, None, None)
                 .map_err(|e| format!("Kan MP4 SinkWriter niet aanmaken: {e}"))?;
 
-            let out_type = MFCreateMediaType().map_err(|e| e.to_string())?;
-            out_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|e| e.to_string())?;
-            out_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-                .map_err(|e| e.to_string())?;
-            out_type
-                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
-                .map_err(|e| e.to_string())?;
-            out_type
-                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-                .map_err(|e| e.to_string())?;
-            out_type
-                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(video_w, video_h))
-                .map_err(|e| e.to_string())?;
-            out_type
-                .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))
-                .map_err(|e| e.to_string())?;
-            out_type
-                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
-                .map_err(|e| e.to_string())?;
+            // Prefer H.264 High Profile (CABAC + 8x8 adaptive DCT) for razor-sharp UI screenshots
+            // and clean motion prediction during zooms; fall back to Main / default if rejected.
+            let build_out_type = |profile: Option<u32>| -> Result<_, String> {
+                let ot = MFCreateMediaType().map_err(|e| e.to_string())?;
+                ot.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                    .map_err(|e| e.to_string())?;
+                ot.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                    .map_err(|e| e.to_string())?;
+                ot.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
+                    .map_err(|e| e.to_string())?;
+                ot.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                    .map_err(|e| e.to_string())?;
+                ot.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(video_w, video_h))
+                    .map_err(|e| e.to_string())?;
+                ot.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))
+                    .map_err(|e| e.to_string())?;
+                ot.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
+                    .map_err(|e| e.to_string())?;
+                if let Some(p) = profile {
+                    let _ = ot.SetUINT32(&MF_MT_MPEG2_PROFILE, p);
+                }
+                Ok(ot)
+            };
 
-            let stream_idx = writer
-                .AddStream(&out_type)
-                .map_err(|e| format!("H.264 stream toevoegen mislukt: {e}"))?;
+            let out_high = build_out_type(Some(eAVEncH264VProfile_High.0 as u32))?;
+            let stream_idx = match writer.AddStream(&out_high) {
+                Ok(idx) => idx,
+                Err(_) => {
+                    let out_main = build_out_type(Some(eAVEncH264VProfile_Main.0 as u32))?;
+                    match writer.AddStream(&out_main) {
+                        Ok(idx) => idx,
+                        Err(_) => {
+                            let out_default = build_out_type(None)?;
+                            writer
+                                .AddStream(&out_default)
+                                .map_err(|e| format!("H.264 stream toevoegen mislukt: {e}"))?
+                        }
+                    }
+                }
+            };
 
             let in_type = MFCreateMediaType().map_err(|e| e.to_string())?;
             in_type
@@ -461,9 +517,63 @@ fn export_mp4_windows(
                 .SetUINT32(&MF_MT_DEFAULT_STRIDE, video_w * 4)
                 .map_err(|e| e.to_string())?;
 
-            writer
-                .SetInputMediaType(stream_idx, &in_type, None)
-                .map_err(|e| format!("RGB32 input type instellen mislukt: {e}"))?;
+            // Configure H.264 rate control to Quality-based VBR (constant visual quality) instead of
+            // Media Foundation's default tight-VBV 1-pass CBR, which starves bitrate and macroblocks
+            // whenever a full-screen zoom animates every pixel simultaneously!
+            let make_attrs = |cap: u32| -> Option<IMFAttributes> {
+                let mut attrs: Option<IMFAttributes> = None;
+                MFCreateAttributes(&mut attrs, cap).ok()?;
+                attrs
+            };
+            let gop_frames = fps.saturating_mul(2).max(30);
+
+            let enc_quality_full = make_attrs(4).map(|a| {
+                let _ = a.SetUINT32(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_Quality.0 as u32,
+                );
+                let _ = a.SetUINT32(&CODECAPI_AVEncCommonQuality, vbr_quality);
+                let _ = a.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 75);
+                let _ = a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames);
+                a
+            });
+            let enc_quality_min = make_attrs(2).map(|a| {
+                let _ = a.SetUINT32(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_Quality.0 as u32,
+                );
+                let _ = a.SetUINT32(&CODECAPI_AVEncCommonQuality, vbr_quality);
+                a
+            });
+            let enc_peak_vbr = make_attrs(4).map(|a| {
+                let _ = a.SetUINT32(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+                );
+                let _ = a.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, bitrate.saturating_mul(3));
+                let _ = a.SetUINT32(
+                    &CODECAPI_AVEncCommonBufferSize,
+                    (bitrate / 2).max(2_000_000),
+                );
+                let _ = a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames);
+                a
+            });
+
+            let set_input_ok = enc_quality_full
+                .as_ref()
+                .is_some_and(|a| writer.SetInputMediaType(stream_idx, &in_type, a).is_ok())
+                || enc_quality_min
+                    .as_ref()
+                    .is_some_and(|a| writer.SetInputMediaType(stream_idx, &in_type, a).is_ok())
+                || enc_peak_vbr
+                    .as_ref()
+                    .is_some_and(|a| writer.SetInputMediaType(stream_idx, &in_type, a).is_ok());
+
+            if !set_input_ok {
+                writer
+                    .SetInputMediaType(stream_idx, &in_type, None)
+                    .map_err(|e| format!("RGB32 input type instellen mislukt: {e}"))?;
+            }
 
             writer
                 .BeginWriting()
@@ -1004,70 +1114,304 @@ fn render_outro_card(
     img
 }
 
+type ZoomedStageFrame = (
+    RgbaImage,
+    Option<(f32, f32)>,
+    Option<(f32, f32)>,
+    Option<NormRect>,
+    u32,
+    u32,
+);
+
+/// Reusable scratch storage for the continuous sub-pixel floating-point zoom resampler.
+#[derive(Default)]
+struct SubpixelZoomScratch {
+    horiz_rgb: Vec<[f32; 3]>,
+    x_spans: Vec<(usize, usize)>,
+    x_taps: Vec<(usize, f32)>,
+    y_spans: Vec<(usize, usize)>,
+    y_taps: Vec<(usize, f32)>,
+}
+
+#[inline]
+fn catmull_rom_weight(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1.0 {
+        (1.5 * ax - 2.5) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn triangle_weight(x: f32) -> f32 {
+    (1.0 - x.abs()).max(0.0)
+}
+
+/// Builds a normalized 1D separable filter table mapping `dst_len` output pixels continuously
+/// across the floating-point source interval `[src_start, src_start + src_span]`.
+fn build_filter_table(
+    src_len: u32,
+    src_start: f32,
+    src_span: f32,
+    dst_len: u32,
+    catmull_rom: bool,
+    spans_out: &mut Vec<(usize, usize)>,
+    taps_out: &mut Vec<(usize, f32)>,
+) -> (usize, usize) {
+    spans_out.clear();
+    taps_out.clear();
+    let max_idx = src_len.saturating_sub(1) as i32;
+    let ratio = (src_span / dst_len.max(1) as f32).max(1e-5);
+    let filter_scale = ratio.max(1.0);
+    let inv_scale = 1.0 / filter_scale;
+    let radius = if catmull_rom { 2.0 } else { 1.0 } * filter_scale;
+
+    let mut min_src = usize::MAX;
+    let mut max_src = 0usize;
+
+    for i in 0..dst_len {
+        let center = src_start + (i as f32 + 0.5) * ratio - 0.5;
+        let left = (center - radius).floor() as i32;
+        let right = (center + radius).ceil() as i32;
+        let tap_start = taps_out.len();
+        let mut weight_sum = 0.0_f32;
+
+        for s in left..=right {
+            let u = (s as f32 - center) * inv_scale;
+            let w = if catmull_rom {
+                catmull_rom_weight(u)
+            } else {
+                triangle_weight(u)
+            };
+            if w.abs() < 1e-6 {
+                continue;
+            }
+            let clamped = s.clamp(0, max_idx) as usize;
+            min_src = min_src.min(clamped);
+            max_src = max_src.max(clamped);
+            taps_out.push((clamped, w));
+            weight_sum += w;
+        }
+
+        if taps_out.len() == tap_start || weight_sum.abs() < 1e-6 {
+            taps_out.truncate(tap_start);
+            let nearest = center.round().clamp(0.0, max_idx as f32) as usize;
+            min_src = min_src.min(nearest);
+            max_src = max_src.max(nearest);
+            taps_out.push((nearest, 1.0));
+            weight_sum = 1.0;
+        }
+
+        let inv_sum = 1.0 / weight_sum;
+        for tap in &mut taps_out[tap_start..] {
+            tap.1 *= inv_sum;
+        }
+        spans_out.push((tap_start, taps_out.len()));
+    }
+
+    if min_src > max_src {
+        (0, 0)
+    } else {
+        (min_src, max_src)
+    }
+}
+
+/// Resamples a continuous floating-point viewport `[fx..fx+fw, fy..fy+fh]` directly into `(dw, dh)`
+/// using a 2-pass separable scaled Catmull-Rom / Triangle filter.
+/// Eliminates integer crop-box snapping and 1px frame-to-frame shimmer during zoom animations,
+/// producing dramatically cleaner motion vectors and steady bitrate in H.264!
+fn resample_subpixel_region(
+    src: &RgbaImage,
+    fx: f32,
+    fy: f32,
+    fw: f32,
+    fh: f32,
+    dw: u32,
+    dh: u32,
+    high_quality: bool,
+    scratch: &mut SubpixelZoomScratch,
+) -> RgbaImage {
+    let src_w = src.width().max(1);
+    let src_h = src.height().max(1);
+    let dw = dw.max(1);
+    let dh = dh.max(1);
+
+    let _ = build_filter_table(
+        src_w,
+        fx,
+        fw,
+        dw,
+        high_quality,
+        &mut scratch.x_spans,
+        &mut scratch.x_taps,
+    );
+    let (y_min, y_max) = build_filter_table(
+        src_h,
+        fy,
+        fh,
+        dh,
+        high_quality,
+        &mut scratch.y_spans,
+        &mut scratch.y_taps,
+    );
+
+    let needed_rows = (y_max - y_min + 1).max(1);
+    let dw_u = dw as usize;
+    let src_stride = src_w as usize * 4;
+    let src_raw = src.as_raw();
+
+    scratch.horiz_rgb.resize(needed_rows * dw_u, [0.0; 3]);
+
+    // Pass 1: Horizontal filter across ONLY the active source rows [y_min..=y_max]
+    for (row_idx, sy) in (y_min..=y_max).enumerate() {
+        let row_off = sy * src_stride;
+        let dst_row = &mut scratch.horiz_rgb[row_idx * dw_u..(row_idx + 1) * dw_u];
+        for (dx, &(t0, t1)) in scratch.x_spans.iter().enumerate() {
+            let mut r = 0.0_f32;
+            let mut g = 0.0_f32;
+            let mut b = 0.0_f32;
+            for &(sx, w) in &scratch.x_taps[t0..t1] {
+                let p = row_off + sx * 4;
+                r += src_raw[p] as f32 * w;
+                g += src_raw[p + 1] as f32 * w;
+                b += src_raw[p + 2] as f32 * w;
+            }
+            dst_row[dx] = [r, g, b];
+        }
+    }
+
+    // Pass 2: Vertical filter into final opaque RGBA output image
+    let mut out = vec![0u8; dw_u * dh as usize * 4];
+    for (dy, &(t0, t1)) in scratch.y_spans.iter().enumerate() {
+        let out_row = &mut out[dy * dw_u * 4..(dy + 1) * dw_u * 4];
+        for dx in 0..dw_u {
+            let mut r = 0.0_f32;
+            let mut g = 0.0_f32;
+            let mut b = 0.0_f32;
+            for &(sy, w) in &scratch.y_taps[t0..t1] {
+                let px = scratch.horiz_rgb[(sy - y_min) * dw_u + dx];
+                r += px[0] * w;
+                g += px[1] * w;
+                b += px[2] * w;
+            }
+            let o = dx * 4;
+            out_row[o] = r.clamp(0.0, 255.0).round() as u8;
+            out_row[o + 1] = g.clamp(0.0, 255.0).round() as u8;
+            out_row[o + 2] = b.clamp(0.0, 255.0).round() as u8;
+            out_row[o + 3] = 255;
+        }
+    }
+
+    RgbaImage::from_raw(dw, dh, out).unwrap_or_else(|| RgbaImage::new(dw, dh))
+}
+
+fn map_point_float(
+    nx: f32,
+    ny: f32,
+    orig_w: f32,
+    orig_h: f32,
+    fx: f32,
+    fy: f32,
+    fw: f32,
+    fh: f32,
+) -> (f32, f32) {
+    let px = nx * orig_w;
+    let py = ny * orig_h;
+    (
+        ((px - fx) / fw.max(1.0)).clamp(0.0, 1.0),
+        ((py - fy) / fh.max(1.0)).clamp(0.0, 1.0),
+    )
+}
+
+fn map_rect_float(
+    r: NormRect,
+    orig_w: f32,
+    orig_h: f32,
+    fx: f32,
+    fy: f32,
+    fw: f32,
+    fh: f32,
+) -> Option<NormRect> {
+    let x1 = ((r.x * orig_w - fx) / fw.max(1.0)).clamp(0.0, 1.0);
+    let y1 = ((r.y * orig_h - fy) / fh.max(1.0)).clamp(0.0, 1.0);
+    let x2 = (((r.x + r.w) * orig_w - fx) / fw.max(1.0)).clamp(0.0, 1.0);
+    let y2 = (((r.y + r.h) * orig_h - fy) / fh.max(1.0)).clamp(0.0, 1.0);
+    let rw = x2 - x1;
+    let rh = y2 - y1;
+    if rw < 0.005 || rh < 0.005 {
+        None
+    } else {
+        Some(NormRect::new(x1, y1, rw, rh))
+    }
+}
+
 fn build_zoomed_stage(
     src: &RgbaImage,
     step: &Step,
     ease: f32,
     video_w: u32,
     stage_h: u32,
-    filter: imageops::FilterType,
-) -> (RgbaImage, Option<(f32, f32)>, Option<(f32, f32)>, Option<NormRect>, u32, u32) {
+    high_quality: bool,
+    scratch: &mut SubpixelZoomScratch,
+) -> ZoomedStageFrame {
     let orig_w = src.width().max(1);
     let orig_h = src.height().max(1);
+    let orig_wf = orig_w as f32;
+    let orig_hf = orig_h as f32;
     let target_crop = compute_crop_box(step, orig_w, orig_h);
+    let t = ease.clamp(0.0, 1.0);
 
-    let cx = (target_crop.x as f32 * ease)
-        .round()
-        .clamp(0.0, orig_w.saturating_sub(1) as f32) as u32;
-    let cy = (target_crop.y as f32 * ease)
-        .round()
-        .clamp(0.0, orig_h.saturating_sub(1) as f32) as u32;
-    let max_cw = orig_w.saturating_sub(cx).max(1) as f32;
-    let max_ch = orig_h.saturating_sub(cy).max(1) as f32;
-    let min_cw = 120.0_f32.min(max_cw);
-    let min_ch = 90.0_f32.min(max_ch);
-    let cw = (orig_w as f32 + (target_crop.w as f32 - orig_w as f32) * ease)
-        .round()
-        .clamp(min_cw, max_cw) as u32;
-    let ch = (orig_h as f32 + (target_crop.h as f32 - orig_h as f32) * ease)
-        .round()
-        .clamp(min_ch, max_ch) as u32;
+    let fx = (target_crop.x as f32 * t).clamp(0.0, (orig_wf - 1.0).max(0.0));
+    let fy = (target_crop.y as f32 * t).clamp(0.0, (orig_hf - 1.0).max(0.0));
+    let max_fw = (orig_wf - fx).max(1.0);
+    let max_fh = (orig_hf - fy).max(1.0);
+    let min_fw = 120.0_f32.min(max_fw);
+    let min_fh = 90.0_f32.min(max_fh);
+    let fw = (orig_wf + (target_crop.w as f32 - orig_wf) * t).clamp(min_fw, max_fw);
+    let fh = (orig_hf + (target_crop.h as f32 - orig_hf) * t).clamp(min_fh, max_fh);
 
-    let cur_crop = crate::render::CropBox {
-        x: cx,
-        y: cy,
-        w: cw,
-        h: ch,
-    };
-
-    let cropped =
-        imageops::crop_imm(src, cur_crop.x, cur_crop.y, cur_crop.w, cur_crop.h).to_image();
-
-    let img_aspect = cropped.width() as f32 / cropped.height().max(1) as f32;
+    let img_aspect = fw / fh.max(1.0);
     let stage_aspect = video_w as f32 / stage_h.max(1) as f32;
     let (dw, dh) = if img_aspect > stage_aspect {
         (
-            video_w,
-            ((video_w as f32) / img_aspect).round().clamp(1.0, stage_h.max(1) as f32) as u32,
+            video_w.max(1),
+            ((video_w as f32) / img_aspect)
+                .round()
+                .clamp(1.0, stage_h.max(1) as f32) as u32,
         )
     } else {
         (
-            ((stage_h as f32) * img_aspect).round().clamp(1.0, video_w.max(1) as f32) as u32,
+            ((stage_h as f32) * img_aspect)
+                .round()
+                .clamp(1.0, video_w.max(1) as f32) as u32,
             stage_h.max(1),
         )
     };
 
-    let resized = imageops::resize(&cropped, dw.clamp(1, video_w.max(1)), dh.clamp(1, stage_h.max(1)), filter);
+    let resized = resample_subpixel_region(
+        src,
+        fx,
+        fy,
+        fw,
+        fh,
+        dw.clamp(1, video_w.max(1)),
+        dh.clamp(1, stage_h.max(1)),
+        high_quality,
+        scratch,
+    );
     let mapped_click = step
         .click_pos
-        .map(|(nx, ny)| cur_crop.map_point(nx, ny, orig_w, orig_h));
+        .map(|(nx, ny)| map_point_float(nx, ny, orig_wf, orig_hf, fx, fy, fw, fh));
     let mapped_drag_to = step
         .drag_to_pos
-        .map(|(nx, ny)| cur_crop.map_point(nx, ny, orig_w, orig_h));
+        .map(|(nx, ny)| map_point_float(nx, ny, orig_wf, orig_hf, fx, fy, fw, fh));
     let mapped_elem = step
         .ui_info
         .element_rect
-        .and_then(|r| cur_crop.map_rect(r, orig_w, orig_h));
+        .and_then(|r| map_rect_float(r, orig_wf, orig_hf, fx, fy, fw, fh));
     let ox = video_w.saturating_sub(resized.width()) / 2;
     let oy = stage_h.saturating_sub(resized.height()) / 2;
     (resized, mapped_click, mapped_drag_to, mapped_elem, ox, oy)
@@ -1097,9 +1441,13 @@ fn fit_text_width(fonts: &FontSet, bold: bool, size: f32, text: &str, max_w: f32
     out
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let inv = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - inv * inv * inv
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    if x < 0.5 {
+        4.0 * x * x * x
+    } else {
+        1.0 - (-2.0 * x + 2.0).powi(3) * 0.5
+    }
 }
 
 fn apply_fade_in_place(img: &mut RgbaImage, factor: f32) {
@@ -1138,9 +1486,39 @@ mod tests {
         step.click_pos = Some((0.95, 0.95));
         step.zoom_level = 2.0;
 
+        let mut scratch = SubpixelZoomScratch::default();
         let (img, _, _, _, _, _) =
-            build_zoomed_stage(&tiny, &step, 1.0, 1280, 588, imageops::FilterType::Triangle);
+            build_zoomed_stage(&tiny, &step, 1.0, 1280, 588, false, &mut scratch);
         assert!(img.width() >= 1 && img.height() >= 1);
+    }
+
+    #[test]
+    fn subpixel_zoom_maintains_constant_dimensions_and_smooth_coordinates() {
+        let src = RgbaImage::from_pixel(1920, 1080, Rgba([24, 34, 52, 255]));
+        let mut step = Step::new_manual("Zoom test", "Uitleg");
+        step.kind = StepKind::LeftClick;
+        step.crop_mode = CropMode::SmartZoom;
+        step.click_pos = Some((0.72, 0.64));
+        step.zoom_level = 2.0;
+
+        let mut scratch = SubpixelZoomScratch::default();
+        let mut expected_dims = None;
+        let mut expected_origin = None;
+        for i in 0..=20 {
+            let ease = ease_in_out_cubic(i as f32 / 20.0);
+            let (img, mapped_click, _, _, ox, oy) =
+                build_zoomed_stage(&src, &step, ease, 1920, 882, true, &mut scratch);
+            if let Some(dims) = expected_dims {
+                // Zero 1px frame-size or placement jitter across the entire zoom curve!
+                assert_eq!(img.dimensions(), dims);
+                assert_eq!((ox, oy), expected_origin.unwrap());
+            } else {
+                expected_dims = Some(img.dimensions());
+                expected_origin = Some((ox, oy));
+            }
+            let (cx, cy) = mapped_click.expect("mapped click");
+            assert!((0.0..=1.0).contains(&cx) && (0.0..=1.0).contains(&cy));
+        }
     }
 
     #[test]

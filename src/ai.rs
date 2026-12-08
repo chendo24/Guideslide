@@ -40,6 +40,8 @@ pub struct AiPolishedStep {
     pub flagged_misclick: bool,
     #[serde(default)]
     pub check_note: String,
+    #[serde(default)]
+    pub auto_blur_rects: Vec<NormRect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -908,6 +910,7 @@ pub fn build_offline_polish_from_analyses(
             tip: preserve_existing_tip(step),
             flagged_misclick: an.should_flag,
             check_note: an.check_warning,
+            auto_blur_rects: an.auto_blur_rects,
         });
     }
 

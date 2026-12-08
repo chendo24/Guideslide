@@ -180,7 +180,9 @@ impl UiaInspector {
 
             info.name = sanitize_uia_name(&best_name);
             info.control_type = control_type_name(best_ctrl_id.0).to_string();
-            info.is_password = is_password || looks_like_password_field(&info.name);
+            info.is_password = is_password
+                || (is_password_input_control(best_ctrl_id.0)
+                    && looks_like_password_field(&info.name));
 
             if info.app_name.is_empty() {
                 if let Ok(pid) = best_elem.CurrentProcessId() {
@@ -271,7 +273,9 @@ impl UiaInspector {
                 }
                 info.name = sanitize_uia_name(&best_name);
                 info.control_type = control_type_name(best_ctrl.0).to_string();
-                info.is_password = is_pw || looks_like_password_field(&info.name);
+                info.is_password = is_pw
+                    || (is_password_input_control(best_ctrl.0)
+                        && looks_like_password_field(&info.name));
 
                 if info.app_name.is_empty() {
                     if let Ok(pid) = best_elem.CurrentProcessId() {
@@ -379,6 +383,97 @@ impl UiaInspector {
             }
             Some(trimmed.to_string())
         }
+    }
+
+    /// Scans Edit controls inside `hwnd` (bounded to at most 32 inputs for speed) to locate any
+    /// password/secret input field currently visible on screen — INCLUDING password fields whose
+    /// "Show password" checkbox was toggled on (turning `IsPassword` false while keeping their
+    /// accessible label such as "Enter your password" / "Wachtwoord")!
+    pub fn find_password_rects_in_window(
+        &self,
+        hwnd: usize,
+        monitor: MonitorRect,
+    ) -> Vec<NormRect> {
+        use windows::core::VARIANT;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Accessibility::{
+            TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+        };
+
+        let mut rects = Vec::new();
+        if hwnd == 0 || monitor.width <= 0 || monitor.height <= 0 {
+            return rects;
+        }
+        let Some(ref uia) = self.automation else {
+            return rects;
+        };
+
+        unsafe {
+            let Ok(root) = uia.ElementFromHandle(HWND(hwnd as *mut core::ffi::c_void)) else {
+                return rects;
+            };
+            let Ok(cond) =
+                uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0))
+            else {
+                return rects;
+            };
+            let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else {
+                return rects;
+            };
+            let count = arr.Length().unwrap_or(0).clamp(0, 32);
+            for i in 0..count {
+                let Ok(elem) = arr.GetElement(i) else {
+                    continue;
+                };
+                if elem.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let is_pw_flag = elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+                let is_pw_label = if is_pw_flag {
+                    true
+                } else {
+                    let name = read_name(&elem);
+                    if looks_like_password_field(&name) {
+                        true
+                    } else {
+                        let help = elem
+                            .CurrentHelpText()
+                            .map(|b| b.to_string())
+                            .unwrap_or_default();
+                        looks_like_password_field(&help)
+                    }
+                };
+                if !is_pw_label {
+                    continue;
+                }
+                if let Ok(r) = elem.CurrentBoundingRectangle() {
+                    let bw = r.right - r.left;
+                    let bh = r.bottom - r.top;
+                    if !is_reasonable_input_rect(50004, bw, bh, monitor) {
+                        continue;
+                    }
+                    // Ensure element actually sits inside the captured monitor
+                    if r.right <= monitor.left
+                        || r.left >= monitor.left + monitor.width
+                        || r.bottom <= monitor.top
+                        || r.top >= monitor.top + monitor.height
+                    {
+                        continue;
+                    }
+                    if let Some(nr) = NormRect::from_pixels(
+                        r.left - monitor.left,
+                        r.top - monitor.top,
+                        bw,
+                        bh,
+                        monitor.width as u32,
+                        monitor.height as u32,
+                    ) {
+                        rects.push(nr);
+                    }
+                }
+            }
+        }
+        rects
     }
 }
 
@@ -584,11 +679,33 @@ pub(crate) fn sanitize_uia_name(raw: &str) -> String {
     }
 }
 
-fn looks_like_password_field(name: &str) -> bool {
+fn is_password_input_control(ctrl_id: i32) -> bool {
+    matches!(
+        ctrl_id,
+        0      // Unknown
+        | 50003 // ComboBox
+        | 50004 // Edit
+        | 50020 // Text (inner text node inside custom web input)
+        | 50025 // Custom
+        | 50026 // Group
+    )
+}
+
+/// Returns true for Show/Hide password visibility toggle checkboxes & buttons.
+pub(crate) fn looks_like_show_password_toggle(name: &str) -> bool {
+    crate::local_ocr::looks_like_show_password_toggle(name)
+}
+
+pub(crate) fn looks_like_password_field(name: &str) -> bool {
+    if crate::local_ocr::looks_like_password_action_or_toggle(name) {
+        return false;
+    }
     let l = name.to_lowercase();
     const PATTERNS: &[&str] = &[
         "wachtwoord",
+        "wachtzin",
         "password",
+        "passphrase",
         "passwort",
         "kennwort",
         "mot de passe",
@@ -607,6 +724,11 @@ fn looks_like_password_field(name: &str) -> bool {
         "pin-code",
         "pin code",
         "passcode",
+        "verificatiecode",
+        "verification code",
+        "beveiligingscode",
+        "security code",
+        "toegangscode",
         "secret",
         "otp",
         "2fa",

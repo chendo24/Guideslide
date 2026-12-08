@@ -164,6 +164,14 @@ pub fn list_library() -> Vec<LibraryEntry> {
         if !dir.is_dir() {
             continue;
         }
+        let dir_name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("project")
+            .to_string();
+        if dir_name.starts_with('.') {
+            continue;
+        }
         let proj_file = dir.join("project.json");
         if !proj_file.exists() {
             continue;
@@ -171,11 +179,6 @@ pub fn list_library() -> Vec<LibraryEntry> {
         let Ok((proj, _)) = Project::load_from_file(&proj_file) else {
             continue;
         };
-        let dir_name = dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("project")
-            .to_string();
         let has_cover = proj
             .steps
             .iter()

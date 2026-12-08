@@ -58,6 +58,10 @@ pub enum RecorderEvent {
         title: String,
         description: String,
     },
+    AddAutoBlurRects {
+        step_id: String,
+        blur_rects: Vec<NormRect>,
+    },
     StatusMessage(String),
     ElevatedWindowChanged(Option<String>),
 }
@@ -2296,48 +2300,85 @@ struct OcrEnrichJob {
     tile: crate::local_ocr::QuickOcrTile,
 }
 
-/// Dedicated single-thread background WinRT OCR label enricher (`guideslide-ocr-enricher`).
+enum OcrEnrichTask {
+    Label(OcrEnrichJob),
+    PasswordPrivacyScan {
+        step_id: String,
+        frame: Arc<RawBgraFrame>,
+        window_rect: Option<NormRect>,
+        existing_blurs: Vec<NormRect>,
+    },
+}
+
+/// Dedicated single-thread background WinRT OCR label & password-privacy enricher (`guideslide-ocr-enricher`).
 /// Moves slow Windows OCR (300–900ms on 2-vCPU VMs!) + `OcrEngine` init COMPLETELY OFF
 /// `run_capture_worker` so click/typing event processing NEVER builds up a multi-second backlog!
 struct OcrEnricherPool {
-    tx: Option<mpsc::SyncSender<OcrEnrichJob>>,
+    tx: Option<mpsc::SyncSender<OcrEnrichTask>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl OcrEnricherPool {
     fn start(event_tx: mpsc::Sender<RecorderEvent>) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<OcrEnrichJob>(16);
+        let (tx, rx) = mpsc::sync_channel::<OcrEnrichTask>(24);
         let handle = thread::Builder::new()
             .name("guideslide-ocr-enricher".to_string())
             .spawn(move || {
                 // Lazy-init a SINGLE WinRT OcrEngine for the whole recording session (0ms cost if unused!).
                 let mut session: Option<crate::local_ocr::QuickOcrSession> = None;
-                while let Ok(job) = rx.recv() {
+                while let Ok(task) = rx.recv() {
                     let ocr = session.get_or_insert_with(crate::local_ocr::QuickOcrSession::new);
-                    if let Some((ocr_lbl, ocr_rect)) = ocr.recognize_tile(&job.tile) {
-                        let mut ui = job.ui_info;
-                        ui.name = ocr_lbl.clone();
-                        if ui.element_rect.is_none() {
-                            ui.element_rect = ocr_rect;
+                    match task {
+                        OcrEnrichTask::Label(job) => {
+                            if let Some((ocr_lbl, ocr_rect)) = ocr.recognize_tile(&job.tile) {
+                                let mut ui = job.ui_info;
+                                ui.name = ocr_lbl.clone();
+                                if ui.element_rect.is_none() {
+                                    ui.element_rect = ocr_rect;
+                                }
+                                if matches!(
+                                    ui.control_type.as_str(),
+                                    "Document" | "Pane" | "Window" | ""
+                                ) {
+                                    ui.control_type.clear();
+                                }
+                                let (title, description) = Step::build_auto_text_localized(
+                                    &job.language,
+                                    job.kind,
+                                    &ui,
+                                    None,
+                                    false,
+                                );
+                                let _ = event_tx.send(RecorderEvent::EnrichStepLabel {
+                                    step_id: job.step_id,
+                                    name: ocr_lbl,
+                                    control_type: ui.control_type,
+                                    element_rect: ui.element_rect,
+                                    title,
+                                    description,
+                                });
+                            }
                         }
-                        if matches!(ui.control_type.as_str(), "Document" | "Pane" | "Window" | "") {
-                            ui.control_type.clear();
+                        OcrEnrichTask::PasswordPrivacyScan {
+                            step_id,
+                            frame,
+                            window_rect,
+                            existing_blurs,
+                        } => {
+                            let detected = ocr.detect_visible_password_rects_in_bgra(
+                                &frame.bgra,
+                                frame.width,
+                                frame.height,
+                                window_rect,
+                                &existing_blurs,
+                            );
+                            if !detected.is_empty() {
+                                let _ = event_tx.send(RecorderEvent::AddAutoBlurRects {
+                                    step_id,
+                                    blur_rects: detected,
+                                });
+                            }
                         }
-                        let (title, description) = Step::build_auto_text_localized(
-                            &job.language,
-                            job.kind,
-                            &ui,
-                            None,
-                            false,
-                        );
-                        let _ = event_tx.send(RecorderEvent::EnrichStepLabel {
-                            step_id: job.step_id,
-                            name: ocr_lbl,
-                            control_type: ui.control_type,
-                            element_rect: ui.element_rect,
-                            title,
-                            description,
-                        });
                     }
                 }
             })
@@ -2351,7 +2392,24 @@ impl OcrEnricherPool {
     fn enqueue(&self, job: OcrEnrichJob) {
         if let Some(ref tx) = self.tx {
             // Non-blocking try_send: NEVER stall `run_capture_worker` even under extreme burst!
-            let _ = tx.try_send(job);
+            let _ = tx.try_send(OcrEnrichTask::Label(job));
+        }
+    }
+
+    fn enqueue_password_scan(
+        &self,
+        step_id: String,
+        frame: Arc<RawBgraFrame>,
+        window_rect: Option<NormRect>,
+        existing_blurs: Vec<NormRect>,
+    ) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(OcrEnrichTask::PasswordPrivacyScan {
+                step_id,
+                frame,
+                window_rect,
+                existing_blurs,
+            });
         }
     }
 
@@ -2548,6 +2606,143 @@ struct CopiedFilesState {
     time: Instant,
 }
 
+#[derive(Clone, Debug)]
+struct ActivePasswordZones {
+    hwnd: usize,
+    window_title: String,
+    monitor: MonitorRect,
+    rects: Vec<NormRect>,
+    updated_at: Instant,
+}
+
+impl ActivePasswordZones {
+    fn same_page_title(stored: &str, current: &str, age: Duration) -> bool {
+        let s = stored.trim().to_lowercase();
+        let c = current.trim().to_lowercase();
+        if !s.is_empty() && !c.is_empty() {
+            s == c
+        } else {
+            age < Duration::from_secs(20)
+        }
+    }
+
+    fn record(
+        slot: &mut Option<Self>,
+        hwnd: usize,
+        window_title: &str,
+        monitor: MonitorRect,
+        rect: NormRect,
+        now: Instant,
+    ) {
+        let padded = crate::local_ocr::pad_password_blur_rect(rect);
+        if let Some(existing) = slot.as_mut() {
+            let same_win = hwnd != 0
+                && existing.hwnd == hwnd
+                && existing.monitor == monitor
+                && Self::same_page_title(
+                    &existing.window_title,
+                    window_title,
+                    now.saturating_duration_since(existing.updated_at),
+                );
+            if same_win {
+                crate::local_ocr::merge_blur_rects(&mut existing.rects, &[padded]);
+                if existing.window_title.trim().is_empty() && !window_title.trim().is_empty() {
+                    existing.window_title = window_title.to_string();
+                }
+                existing.updated_at = now;
+                return;
+            }
+        }
+        *slot = Some(Self {
+            hwnd,
+            window_title: window_title.to_string(),
+            monitor,
+            rects: vec![padded],
+            updated_at: now,
+        });
+    }
+
+    /// Returns tracked password blur boxes if the user is STILL on the exact same login window & page
+    /// (e.g. clicking "Show password" or "Next" after entering a password), or clears stale boxes as
+    /// soon as the user navigates to a different window or page title!
+    fn active_rects_for_window(
+        slot: &mut Option<Self>,
+        hwnd: usize,
+        window_title: &str,
+        monitor: MonitorRect,
+        now: Instant,
+    ) -> Vec<NormRect> {
+        let Some(existing) = slot.as_ref() else {
+            return Vec::new();
+        };
+        let age = now.saturating_duration_since(existing.updated_at);
+        let still_valid = age < Duration::from_secs(90)
+            && hwnd != 0
+            && existing.hwnd == hwnd
+            && existing.monitor == monitor
+            && Self::same_page_title(&existing.window_title, window_title, age);
+        if still_valid {
+            existing.rects.clone()
+        } else {
+            // Window switched or page navigated away -> stop carrying password blur boxes!
+            *slot = None;
+            Vec::new()
+        }
+    }
+}
+
+fn looks_like_login_window_or_submit(window_title: &str, clicked_label: &str) -> bool {
+    if crate::capture::uia::looks_like_show_password_toggle(clicked_label) {
+        return true;
+    }
+    let wt = window_title.trim().to_lowercase();
+    const LOGIN_TITLE_KEYS: &[&str] = &[
+        "sign in",
+        "signin",
+        "log in",
+        "login",
+        "inloggen",
+        "aanmelden",
+        "wachtwoord",
+        "password",
+        "passwort",
+        "mot de passe",
+        "contraseña",
+        "google accounts",
+        "microsoft account",
+        "authenticate",
+        "verificatie",
+        "credentials",
+        "aanmeldingsgegevens",
+        "beveiliging",
+        "unlock",
+        "ontgrendelen",
+    ];
+    if LOGIN_TITLE_KEYS.iter().any(|k| wt.contains(k)) {
+        return true;
+    }
+    let cl = clicked_label.trim().to_lowercase();
+    const SUBMIT_LABELS: &[&str] = &[
+        "next",
+        "volgende",
+        "sign in",
+        "log in",
+        "inloggen",
+        "aanmelden",
+        "continue",
+        "doorgaan",
+        "submit",
+        "verzenden",
+        "confirm",
+        "bevestigen",
+        "unlock",
+        "ontgrendelen",
+        "verify",
+        "verifiëren",
+    ];
+    SUBMIT_LABELS.iter().any(|k| cl == *k)
+}
+
 struct TypingState {
     buf: TypingBuffer,
     first_key: Option<Instant>,
@@ -2563,6 +2758,7 @@ struct TypingState {
     last_shot_submit: Option<Instant>,
     shot_dirty: bool,
     last_typed: Option<LastTypedState>,
+    pw_zones: Option<ActivePasswordZones>,
 }
 
 impl TypingState {
@@ -2582,6 +2778,7 @@ impl TypingState {
             last_shot_submit: None,
             shot_dirty: false,
             last_typed: None,
+            pw_zones: None,
         }
     }
 
@@ -3580,6 +3777,21 @@ fn run_capture_worker(
                     new_shot = Some((rel_path, w, h));
                 }
                 let mask = is_pw || ui_info.is_password;
+                if mask {
+                    if let (Some(er), Some(mon)) = (
+                        ui_info.element_rect,
+                        typing.focus.as_ref().map(|(_, m)| *m),
+                    ) {
+                        ActivePasswordZones::record(
+                            &mut typing.pw_zones,
+                            cur_fg_hwnd,
+                            &ui_info.window_title,
+                            mon,
+                            er,
+                            Instant::now(),
+                        );
+                    }
+                }
                 let merged_text = if mask {
                     String::new()
                 } else {
@@ -3722,6 +3934,18 @@ fn run_capture_worker(
                 }
 
                 let mask = is_pw || ui_info.is_password;
+                if mask {
+                    if let Some(er) = ui_info.element_rect {
+                        ActivePasswordZones::record(
+                            &mut typing.pw_zones,
+                            if cur_fg_hwnd != 0 { cur_fg_hwnd } else { lc.fg_hwnd },
+                            &ui_info.window_title,
+                            cur_mon.unwrap_or(lc.monitor),
+                            er,
+                            Instant::now(),
+                        );
+                    }
+                }
                 let stored = if mask { None } else { Some(entered.clone()) };
                 let (title, description) = Step::build_auto_text_localized(
                     &config.language,
@@ -3793,13 +4017,28 @@ fn run_capture_worker(
             let step_id = Uuid::new_v4().to_string();
             let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
             let full_path = config.project_dir.join(&rel_path);
-            let (w, h) = (cap.width, cap.height);
+            let (w, h, cap_mon) = (cap.width, cap.height, cap.monitor);
             image_saver.enqueue(cap, full_path.clone());
 
-            let mut blur_rects = Vec::new();
+            let mut blur_rects = ActivePasswordZones::active_rects_for_window(
+                &mut typing.pw_zones,
+                cur_fg_hwnd,
+                &ui_info.window_title,
+                cap_mon,
+                Instant::now(),
+            );
             if mask {
                 if let Some(er) = ui_info.element_rect {
-                    blur_rects.push(er);
+                    let padded = crate::local_ocr::pad_password_blur_rect(er);
+                    crate::local_ocr::merge_blur_rects(&mut blur_rects, &[padded]);
+                    ActivePasswordZones::record(
+                        &mut typing.pw_zones,
+                        cur_fg_hwnd,
+                        &ui_info.window_title,
+                        cap_mon,
+                        er,
+                        Instant::now(),
+                    );
                 }
             }
             let step = Step {
@@ -4430,14 +4669,30 @@ fn run_capture_worker(
 
                     let step_id = Uuid::new_v4().to_string();
                     let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
-                    let (w, h) = (cap.width, cap.height);
-                    image_saver.enqueue(cap, config.project_dir.join(&rel_path));
-                    let mut blur_rects = Vec::new();
+                    let (w, h, cap_mon) = (cap.width, cap.height, cap.monitor);
+                    let cur_shortcut_hwnd = current_fg_hwnd_usize();
+                    let mut blur_rects = ActivePasswordZones::active_rects_for_window(
+                        &mut typing.pw_zones,
+                        cur_shortcut_hwnd,
+                        &ui_info.window_title,
+                        cap_mon,
+                        Instant::now(),
+                    );
                     if mask_clip {
                         if let Some(er) = ui_info.element_rect {
-                            blur_rects.push(er);
+                            let padded = crate::local_ocr::pad_password_blur_rect(er);
+                            crate::local_ocr::merge_blur_rects(&mut blur_rects, &[padded]);
+                            ActivePasswordZones::record(
+                                &mut typing.pw_zones,
+                                cur_shortcut_hwnd,
+                                &ui_info.window_title,
+                                cap_mon,
+                                er,
+                                Instant::now(),
+                            );
                         }
                     }
+                    image_saver.enqueue(cap, config.project_dir.join(&rel_path));
                     let step = Step {
                         id: step_id,
                         kind: StepKind::Shortcut,
@@ -4502,16 +4757,59 @@ fn run_capture_worker(
                         let cap = Arc::new(raw);
                         let step_id = Uuid::new_v4().to_string();
                         let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
-                        let (w, h) = (cap.width, cap.height);
+                        let (w, h, cap_mon) = (cap.width, cap.height, cap.monitor);
+                        let cur_hwnd = current_fg_hwnd_usize();
+                        let cur_title = window_title_of_hwnd(cur_hwnd);
+                        let now_manual = Instant::now();
+                        let had_pw = typing.pw_zones.is_some();
+                        let mut blur_rects = ActivePasswordZones::active_rects_for_window(
+                            &mut typing.pw_zones,
+                            cur_hwnd,
+                            &cur_title,
+                            cap_mon,
+                            now_manual,
+                        );
+                        let should_scan_pw = !blur_rects.is_empty()
+                            || had_pw
+                            || looks_like_login_window_or_submit(&cur_title, "");
+                        if should_scan_pw && cur_hwnd != 0 {
+                            for pr in uia.find_password_rects_in_window(cur_hwnd, cap_mon) {
+                                let padded = crate::local_ocr::pad_password_blur_rect(pr);
+                                crate::local_ocr::merge_blur_rects(&mut blur_rects, &[padded]);
+                                ActivePasswordZones::record(
+                                    &mut typing.pw_zones,
+                                    cur_hwnd,
+                                    &cur_title,
+                                    cap_mon,
+                                    pr,
+                                    now_manual,
+                                );
+                            }
+                        }
+                        let raw_for_pw_ocr = if should_scan_pw {
+                            Some(Arc::clone(&cap))
+                        } else {
+                            None
+                        };
+                        let blur_rects_for_ocr = blur_rects.clone();
                         image_saver.enqueue(cap, config.project_dir.join(&rel_path));
                         let (m_title, m_desc) = Step::default_manual_screenshot_text(&config.language);
                         let mut step = Step::new_manual(m_title, m_desc);
-                        step.id = step_id;
+                        step.id = step_id.clone();
                         step.screenshot_file = Some(rel_path);
                         step.image_width = w;
                         step.image_height = h;
+                        step.blur_rects = blur_rects;
                         step.duration_secs = 4.0;
                         let _ = event_tx.send(RecorderEvent::NewStep(step));
+                        if let Some(frame_arc) = raw_for_pw_ocr {
+                            ocr_enricher.enqueue_password_scan(
+                                step_id,
+                                frame_arc,
+                                None,
+                                blur_rects_for_ocr,
+                            );
+                        }
                     }
                     Err(e) => {
                         let _ = event_tx.send(RecorderEvent::StatusMessage(format!(
@@ -5032,16 +5330,62 @@ fn run_capture_worker(
                 let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
                 let full_path = config.project_dir.join(&rel_path);
                 let (w, h, mon) = (raw.width, raw.height, raw.monitor);
-                // Hand off PNG compression + `.thumbs/` JPEG generation to background saver pool (~0.05ms!)
-                image_saver.enqueue(raw, full_path.clone());
+                let now_click = Instant::now();
 
-                let mut blur_rects = Vec::new();
+                let had_active_pw_zone = typing.pw_zones.is_some();
+                let mut blur_rects = ActivePasswordZones::active_rects_for_window(
+                    &mut typing.pw_zones,
+                    cur_click_hwnd,
+                    &ui_info.window_title,
+                    mon,
+                    now_click,
+                );
                 if ui_info.is_password {
                     if let Some(er) = ui_info.element_rect {
-                        blur_rects.push(er);
+                        let padded = crate::local_ocr::pad_password_blur_rect(er);
+                        crate::local_ocr::merge_blur_rects(&mut blur_rects, &[padded]);
+                        ActivePasswordZones::record(
+                            &mut typing.pw_zones,
+                            cur_click_hwnd,
+                            &ui_info.window_title,
+                            mon,
+                            er,
+                            now_click,
+                        );
                     }
                 }
 
+                // Proactively protect visible passwords on login screens (including after toggling
+                // "Show password" / "Wachtwoord tonen" or clicking "Next" / "Sign in" / "Inloggen")!
+                let should_check_passwords = !blur_rects.is_empty()
+                    || had_active_pw_zone
+                    || looks_like_login_window_or_submit(&ui_info.window_title, &ui_info.name);
+                if should_check_passwords && cur_click_hwnd != 0 {
+                    let uia_pw_rects = uia.find_password_rects_in_window(cur_click_hwnd, mon);
+                    for pr in uia_pw_rects {
+                        let padded = crate::local_ocr::pad_password_blur_rect(pr);
+                        crate::local_ocr::merge_blur_rects(&mut blur_rects, &[padded]);
+                        ActivePasswordZones::record(
+                            &mut typing.pw_zones,
+                            cur_click_hwnd,
+                            &ui_info.window_title,
+                            mon,
+                            pr,
+                            now_click,
+                        );
+                    }
+                }
+
+                let raw_for_pw_ocr = if should_check_passwords {
+                    Some(Arc::clone(&raw))
+                } else {
+                    None
+                };
+
+                // Hand off PNG compression + `.thumbs/` JPEG generation to background saver pool (~0.05ms!)
+                image_saver.enqueue(raw, full_path.clone());
+
+                let blur_rects_for_ocr = blur_rects.clone();
                 let step = Step {
                     id: step_id.clone(),
                     kind,
@@ -5082,6 +5426,14 @@ fn run_capture_worker(
                 });
 
                 let _ = event_tx.send(RecorderEvent::NewStep(step));
+                if let Some(frame_arc) = raw_for_pw_ocr {
+                    ocr_enricher.enqueue_password_scan(
+                        step_id.clone(),
+                        frame_arc,
+                        ui_info.window_rect,
+                        blur_rects_for_ocr,
+                    );
+                }
                 if let Some(tile) = ocr_tile_opt {
                     ocr_enricher.enqueue(OcrEnrichJob {
                         step_id,
@@ -8977,5 +9329,68 @@ mod tests {
             );
         }
         gate.shutdown();
+    }
+
+    #[test]
+    fn active_password_zones_carry_over_to_show_password_and_next_then_clear_on_navigation() {
+        let mon = MonitorRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let t0 = Instant::now();
+        let mut zones: Option<ActivePasswordZones> = None;
+        let pw_rect = NormRect::new(0.42, 0.38, 0.24, 0.05);
+
+        // 1. User types password into "Enter your password" on Google Sign-In
+        ActivePasswordZones::record(
+            &mut zones,
+            1001,
+            "Sign in - Google Accounts - Microsoft Edge",
+            mon,
+            pw_rect,
+            t0,
+        );
+
+        // 2. User clicks "[x] Show password" on the same login page -> password rect carries over!
+        let show_pw_blurs = ActivePasswordZones::active_rects_for_window(
+            &mut zones,
+            1001,
+            "Sign in - Google Accounts - Microsoft Edge",
+            mon,
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(show_pw_blurs.len(), 1);
+        assert!(show_pw_blurs[0].x <= pw_rect.x && show_pw_blurs[0].x + show_pw_blurs[0].w >= pw_rect.x + pw_rect.w);
+
+        // 3. User clicks "Next" on the same login page -> password rect STILL carries over!
+        let next_blurs = ActivePasswordZones::active_rects_for_window(
+            &mut zones,
+            1001,
+            "Sign in - Google Accounts - Microsoft Edge",
+            mon,
+            t0 + Duration::from_secs(4),
+        );
+        assert_eq!(next_blurs.len(), 1);
+
+        // 4. Login succeeds and tab navigates to Gmail Inbox -> password blur automatically clears!
+        let inbox_blurs = ActivePasswordZones::active_rects_for_window(
+            &mut zones,
+            1001,
+            "Inbox - Gmail - Microsoft Edge",
+            mon,
+            t0 + Duration::from_secs(6),
+        );
+        assert!(inbox_blurs.is_empty());
+        assert!(zones.is_none());
+
+        // 5. Verify Show password toggle vs password field classification
+        assert!(crate::capture::uia::looks_like_show_password_toggle("Show password"));
+        assert!(crate::capture::uia::looks_like_show_password_toggle("Wachtwoord tonen"));
+        assert!(!crate::capture::uia::looks_like_password_field("Show password"));
+        assert!(!crate::capture::uia::looks_like_password_field("Forgot password?"));
+        assert!(crate::capture::uia::looks_like_password_field("Enter your password"));
+        assert!(crate::capture::uia::looks_like_password_field("Wachtwoord"));
     }
 }

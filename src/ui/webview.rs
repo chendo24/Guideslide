@@ -1036,6 +1036,9 @@ pub fn run_app() -> Result<(), String> {
                                 }
                                 st.redo_stack.clear();
                                 st.cover_cache.clear();
+                                if stats.passwords_blurred > 0 {
+                                    st.encoded_shot_cache.clear();
+                                }
                                 st.sync_active_in_cached_library();
                                 let dir = st.project_dir.clone();
                                 if let Err(e) = st.project.save_to_dir(&dir) {
@@ -2717,10 +2720,13 @@ fn handle_ipc(
                 }
                 new_settings.ensure_profiles_consistent();
                 let new_dark = new_settings.dark_mode;
+                let mut save_err: Option<String> = None;
                 if let Ok(mut st) = shared.lock() {
                     st.project.branding = new_settings.branding.clone();
                     st.settings = new_settings;
-                    let _ = st.settings.save();
+                    if let Err(e) = st.settings.save() {
+                        save_err = Some(e);
+                    }
                     st.settings_dirty = false;
                     if st.project_dir.join("project.json").exists() {
                         st.project_dirty = true;
@@ -2729,6 +2735,17 @@ fn handle_ipc(
                 }
                 apply_window_dark_titlebar(window, new_dark);
                 push_snapshot(shared, webview, recorder.as_ref());
+                if let Some(err) = save_err {
+                    push_js(
+                        webview,
+                        "toast",
+                        json!({
+                            "kind": "error",
+                            "title": "Instellingen konden niet worden opgeslagen",
+                            "message": err
+                        }),
+                    );
+                }
             }
         }
         "create_profile" => {
@@ -4318,6 +4335,7 @@ fn apply_recorder_event_locked(
         } => {
             let pdir = st.project_dir.clone();
             let mut invalidated_old_shot = None;
+            let mut blur_added = false;
             if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
                 s.kind = StepKind::TypeText;
                 s.typed_text = typed_text;
@@ -4351,8 +4369,9 @@ fn apply_recorder_event_locked(
 
                 if mask_typed {
                     if let Some(er) = s.ui_info.element_rect {
-                        if !s.blur_rects.contains(&er) {
-                            s.blur_rects.push(er);
+                        let padded = crate::local_ocr::pad_password_blur_rect(er);
+                        if crate::local_ocr::merge_blur_rects(&mut s.blur_rects, &[padded]) > 0 {
+                            blur_added = true;
                         }
                     }
                 }
@@ -4361,6 +4380,8 @@ fn apply_recorder_event_locked(
             }
             if let Some(old_abs) = invalidated_old_shot {
                 st.raw_cache.remove(&old_abs);
+                st.encoded_shot_cache.clear();
+            } else if blur_added {
                 st.encoded_shot_cache.clear();
             }
         }
@@ -4440,6 +4461,21 @@ fn apply_recorder_event_locked(
                     last_label = Some(title);
                     mutated = true;
                 }
+            }
+        }
+        RecorderEvent::AddAutoBlurRects {
+            step_id,
+            blur_rects,
+        } => {
+            let mut added_any = false;
+            if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
+                if crate::local_ocr::merge_blur_rects(&mut s.blur_rects, &blur_rects) > 0 {
+                    added_any = true;
+                    mutated = true;
+                }
+            }
+            if added_any {
+                st.encoded_shot_cache.clear();
             }
         }
         RecorderEvent::StatusMessage(m) => {
@@ -4605,12 +4641,13 @@ fn push_js(webview: &wry::WebView, event_type: &str, data: Value) {
 struct PolishApplyStats {
     total_steps: usize,
     steps_changed: usize,
+    passwords_blurred: usize,
     cover_changed: bool,
 }
 
 impl PolishApplyStats {
     fn anything_changed(&self) -> bool {
-        self.steps_changed > 0 || self.cover_changed
+        self.steps_changed > 0 || self.passwords_blurred > 0 || self.cover_changed
     }
 }
 
@@ -4636,6 +4673,7 @@ fn apply_ai_polish(project: &mut Project, res: &AiPolishResult) -> PolishApplySt
     }
     let total_steps = project.steps.len();
     let mut steps_changed = 0usize;
+    let mut passwords_blurred = 0usize;
     for ps in &res.steps {
         let target = if !ps.step_id.is_empty() {
             project.steps.iter_mut().find(|s| s.id == ps.step_id)
@@ -4664,6 +4702,16 @@ fn apply_ai_polish(project: &mut Project, res: &AiPolishResult) -> PolishApplySt
                 step.check_note = ps.check_note.clone();
                 changed = true;
             }
+            if !ps.auto_blur_rects.is_empty() {
+                let added = crate::local_ocr::merge_blur_rects(
+                    &mut step.blur_rects,
+                    &ps.auto_blur_rects,
+                );
+                if added > 0 {
+                    passwords_blurred += added;
+                    changed = true;
+                }
+            }
             if changed {
                 steps_changed += 1;
             }
@@ -4672,6 +4720,7 @@ fn apply_ai_polish(project: &mut Project, res: &AiPolishResult) -> PolishApplySt
     PolishApplyStats {
         total_steps,
         steps_changed,
+        passwords_blurred,
         cover_changed,
     }
 }
@@ -4701,6 +4750,14 @@ fn format_polish_toast(res: &AiPolishResult, stats: &PolishApplyStats) -> (&'sta
         parts.push("Voorblad en inleiding bijgewerkt".to_string());
     }
 
+    if stats.passwords_blurred > 0 {
+        let lbl = if stats.passwords_blurred == 1 {
+            "1 zichtbaar wachtwoord automatisch vervaagd".to_string()
+        } else {
+            format!("{} zichtbare wachtwoorden automatisch vervaagd", stats.passwords_blurred)
+        };
+        parts.push(lbl);
+    }
     if res.labels_from_photos > 0 {
         let lbl = if res.labels_from_photos == 1 {
             "1 knopnaam uit foto gelezen".to_string()

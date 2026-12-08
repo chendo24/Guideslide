@@ -1,7 +1,7 @@
 use image::RgbaImage;
 use std::mem::size_of;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorRect {
     pub left: i32,
     pub top: i32,

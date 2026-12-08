@@ -18,7 +18,7 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.9.1',
+  appVersion: '0.9.2',
   installModeLabel: '',
   isMsix: false,
   isElevated: false,

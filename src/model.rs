@@ -1766,9 +1766,19 @@ impl Mp4Quality {
 
     pub fn bitrate(&self) -> u32 {
         match self {
-            Mp4Quality::Standard720p => 4_500_000,
-            Mp4Quality::FullHd1080p => 10_000_000,
-            Mp4Quality::Qhd1440p => 18_000_000,
+            Mp4Quality::Standard720p => 6_000_000,
+            Mp4Quality::FullHd1080p => 14_000_000,
+            Mp4Quality::Qhd1440p => 24_000_000,
+        }
+    }
+
+    /// Quality-based VBR level (0..=100) for Windows Media Foundation H.264 (`CODECAPI_AVEncCommonQuality`).
+    /// Prevents CBR rate-control pumping & macroblocking during full-frame zoom animations.
+    pub fn vbr_quality(&self) -> u32 {
+        match self {
+            Mp4Quality::Standard720p => 84,
+            Mp4Quality::FullHd1080p => 89,
+            Mp4Quality::Qhd1440p => 92,
         }
     }
 
@@ -1877,38 +1887,113 @@ impl AppSettings {
     }
 
     fn config_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
-            .map(|d| d.config_dir().join("settings.json"))
+        Some(crate::brand_import::persistent_state_dir().join("settings.json"))
     }
 
     pub fn settings_file_exists() -> bool {
-        Self::config_path().is_some_and(|p| p.is_file())
+        if Self::config_path().is_some_and(|p| p.is_file()) {
+            return true;
+        }
+        if crate::brand_import::legacy_config_path().is_some_and(|p| p.is_file()) {
+            return true;
+        }
+        if crate::brand_import::backup_mirror_dir()
+            .map(|d| d.join("settings.json"))
+            .is_some_and(|p| p.is_file())
+        {
+            return true;
+        }
+        false
+    }
+
+    fn try_parse_settings_file(path: &Path) -> Option<Self> {
+        if !path.is_file() {
+            return None;
+        }
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str::<Self>(&raw).ok()
     }
 
     pub fn load() -> Self {
-        let mut settings: Self = match Self::config_path() {
-            Some(p) if p.is_file() => match fs::read_to_string(&p) {
-                Ok(raw) => match serde_json::from_str::<Self>(&raw) {
-                    Ok(parsed) => parsed,
-                    Err(_) => {
-                        // Back up corrupt settings.json so user data/templates are never silently destroyed
-                        let _ = fs::copy(&p, p.with_extension("json.bak"));
-                        Self::default()
+        let primary = Self::config_path();
+        let mut migrated_from_external = false;
+
+        let mut settings: Self = if let Some(ref p) = primary {
+            if p.is_file() {
+                match fs::read_to_string(p) {
+                    Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                        Ok(parsed) => parsed,
+                        Err(_) => {
+                            // Back up corrupt settings.json so user data/templates are never silently destroyed
+                            let _ = fs::copy(p, p.with_extension("json.bak"));
+                            // Try recovering from backup mirror before falling back to defaults
+                            if let Some(mirror_s) = crate::brand_import::backup_mirror_dir()
+                                .and_then(|d| Self::try_parse_settings_file(&d.join("settings.json")))
+                            {
+                                migrated_from_external = true;
+                                mirror_s
+                            } else {
+                                Self::default()
+                            }
+                        }
+                    },
+                    Err(_) => Self::default(),
+                }
+            } else {
+                // First launch in a fresh MSIX LocalState container (e.g. upgrade from v0.9.1 VFS,
+                // reinstall, or switching between Installer and Microsoft Store):
+                // pick the newest valid settings file between legacy %APPDATA% and Documents mirror!
+                let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+                if let Some(leg) = crate::brand_import::legacy_config_path() {
+                    if leg.is_file() && Some(&leg) != primary.as_ref() {
+                        let mtime = fs::metadata(&leg)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        candidates.push((mtime, leg));
                     }
-                },
-                Err(_) => Self::default(),
-            },
-            _ => Self::default(),
+                }
+                if let Some(mir) = crate::brand_import::backup_mirror_dir().map(|d| d.join("settings.json")) {
+                    if mir.is_file() && Some(&mir) != primary.as_ref() {
+                        let mtime = fs::metadata(&mir)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        candidates.push((mtime, mir));
+                    }
+                }
+                candidates.sort_by(|a, b| b.0.cmp(&a.0));
+                if let Some(found) = candidates
+                    .into_iter()
+                    .find_map(|(_, path)| Self::try_parse_settings_file(&path))
+                {
+                    migrated_from_external = true;
+                    found
+                } else {
+                    Self::default()
+                }
+            }
+        } else {
+            Self::default()
         };
+
         let needed_profile_migration = settings.profiles.is_empty();
         settings.ensure_profiles_consistent();
+        let reconciled_assets = crate::brand_import::reconcile_branding_assets(&mut settings);
+
         // One-time migration from v0.1/v0.2 dark-first default into Craft warm light-mode first
         if !settings.ui_theme_v3 {
             settings.dark_mode = false;
             settings.ui_theme_v3 = true;
             let _ = settings.save();
-        } else if needed_profile_migration {
+        } else if needed_profile_migration || migrated_from_external || reconciled_assets {
             let _ = settings.save();
+        } else {
+            // Ensure existing users automatically get a mirror backup created on startup
+            let mirror_missing = crate::brand_import::backup_mirror_dir()
+                .map(|d| !d.join("settings.json").is_file())
+                .unwrap_or(false);
+            if mirror_missing && primary.as_ref().is_some_and(|p| p.is_file()) {
+                crate::brand_import::mirror_settings_and_brand_assets(&settings);
+            }
         }
         settings
     }
@@ -1918,7 +2003,9 @@ impl AppSettings {
             return Err("Kan configuratiemap niet bepalen.".to_string());
         };
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        crate::export::atomic_write_bytes(&path, json.as_bytes())
+        crate::export::atomic_write_bytes(&path, json.as_bytes())?;
+        crate::brand_import::mirror_settings_and_brand_assets(self);
+        Ok(())
     }
 }
 

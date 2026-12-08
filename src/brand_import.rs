@@ -1,9 +1,9 @@
-use crate::model::BrandingConfig;
+use crate::model::{AppSettings, BrandingConfig};
 use image::GenericImageView;
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BrandImportResult {
@@ -15,35 +15,136 @@ pub struct BrandImportResult {
     pub source_name: String,
 }
 
-pub fn brand_assets_dir() -> PathBuf {
+/// Official persistent app-state root directory:
+/// - Inside Microsoft Store / MSIX packages: WinRT `ApplicationData.Current.LocalFolder`
+///   (`%LOCALAPPDATA%\Packages\<PFN>\LocalState`), which Microsoft officially guarantees to persist
+///   across every Store update & Windows backup/restore without VFS redirection bugs.
+/// - Outside MSIX (Installer / Portable): `%APPDATA%\Guideslide\Guideslide\config` so `settings.json`
+///   and `brand\` always live together in one durable directory tree.
+pub fn persistent_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    if crate::updater::is_running_as_msix() {
+        if let Ok(app_data) = windows::Storage::ApplicationData::Current() {
+            if let Ok(folder) = app_data.LocalFolder() {
+                if let Ok(path_hstr) = folder.Path() {
+                    let p = PathBuf::from(path_hstr.to_string());
+                    if !p.as_os_str().is_empty() && fs::create_dir_all(&p).is_ok() {
+                        return p;
+                    }
+                }
+            }
+        }
+    }
+
     let dir = directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
-        .map(|d| d.data_local_dir().join("brand"))
-        .unwrap_or_else(|| std::env::temp_dir().join("Guideslide-Brand"));
+        .map(|d| d.config_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("Guideslide-Config"));
     let _ = fs::create_dir_all(&dir);
     dir
 }
 
-/// Strictly verifies a path resolves inside GuideSlide's own `brand_assets_dir()` before reading/deleting.
-/// Handles both direct canonical paths and MSIX VFS-merged legacy `%LOCALAPPDATA%` paths cleanly.
-pub fn is_inside_brand_assets_dir(candidate: &Path) -> bool {
-    // Reject any path containing parent traversal components (`..`)
-    if candidate
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+/// Legacy v0.1–v0.9.1 settings location (`%APPDATA%\Guideslide\Guideslide\config\settings.json`,
+/// virtualized to `LocalCache\Roaming` inside MSIX). Used strictly for seamless one-time migration.
+pub fn legacy_config_path() -> Option<PathBuf> {
+    directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
+        .map(|d| d.config_dir().join("settings.json"))
+}
+
+/// Legacy v0.1–v0.9.1 brand assets location (`%LOCALAPPDATA%\Guideslide\Guideslide\data\brand`,
+/// virtualized to `LocalCache\Local` inside MSIX). Used strictly for seamless migration.
+pub fn legacy_brand_assets_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
+        .map(|d| d.data_local_dir().join("brand"))
+}
+
+/// Companion profile mirror stored alongside user manuals (`Documents\Guideslide-Projecten\.guideslide-profile`)
+/// so templates, colors, and logos automatically survive even MSIX resets, reinstalls, or switching
+/// between Standalone and Microsoft Store builds.
+pub fn backup_mirror_dir() -> Option<PathBuf> {
+    Some(crate::library::library_root_dir().join(".guideslide-profile"))
+}
+
+pub fn brand_assets_dir() -> PathBuf {
+    let dir = persistent_state_dir().join("brand");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn safe_profile_subdir(profile_id: &str) -> Option<String> {
+    let safe: String = profile_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() || safe == "default" {
+        None
+    } else {
+        Some(safe)
+    }
+}
+
+fn brand_dir_under(base: &Path, profile_id: &str) -> PathBuf {
+    match safe_profile_subdir(profile_id) {
+        None => base.to_path_buf(),
+        Some(sub) => base.join(sub),
+    }
+}
+
+fn has_parent_traversal(p: &Path) -> bool {
+    p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn normalized_components_lower(p: &Path) -> Vec<String> {
+    p.components()
+        .filter_map(|c| match c {
+            Component::CurDir => None,
+            other => Some(other.as_os_str().to_string_lossy().to_ascii_lowercase()),
+        })
+        .collect()
+}
+
+fn path_starts_with_ci(candidate: &Path, root: &Path) -> bool {
+    let c = normalized_components_lower(candidate);
+    let r = normalized_components_lower(root);
+    !r.is_empty() && c.len() >= r.len() && c[..r.len()] == r[..]
+}
+
+fn is_inside_root(candidate: &Path, root: &Path) -> bool {
+    if has_parent_traversal(candidate) {
         return false;
     }
-    let root_raw = brand_assets_dir();
-    if let (Ok(root), Ok(canon)) = (fs::canonicalize(&root_raw), fs::canonicalize(candidate)) {
-        if canon.starts_with(&root) {
+    if let (Ok(canon_root), Ok(canon_cand)) = (fs::canonicalize(root), fs::canonicalize(candidate)) {
+        if path_starts_with_ci(&canon_cand, &canon_root) {
             return true;
         }
     }
-    // MSIX VFS fallback: when migrating from Inno/Portable to Microsoft Store MSIX, existing
-    // brand files in real `%LOCALAPPDATA%\Guideslide\...\brand\` remain readable through VFS
-    // while `canonicalize(brand_assets_dir())` resolves to `LocalCache\Local\...`.
-    if candidate.is_absolute() && candidate.starts_with(&root_raw) && candidate.exists() {
+    candidate.is_absolute() && path_starts_with_ci(candidate, root)
+}
+
+/// Strictly verifies a path resolves inside GuideSlide's own brand asset directories
+/// (active `LocalState\brand` / `config\brand`, legacy `%LOCALAPPDATA%\...\brand`, or `.guideslide-profile\brand`).
+pub fn is_inside_brand_assets_dir(candidate: &Path) -> bool {
+    if has_parent_traversal(candidate) {
+        return false;
+    }
+    let active = brand_assets_dir();
+    if is_inside_root(candidate, &active) {
         return true;
+    }
+    if let Some(legacy) = legacy_brand_assets_dir() {
+        if is_inside_root(candidate, &legacy) && candidate.exists() {
+            return true;
+        }
+    }
+    if let Some(mirror) = backup_mirror_dir().map(|d| d.join("brand")) {
+        if is_inside_root(candidate, &mirror) && candidate.exists() {
+            return true;
+        }
     }
     false
 }
@@ -56,17 +157,218 @@ fn safe_remove_brand_file(path_str: &str) {
 }
 
 pub fn brand_assets_dir_for_profile(profile_id: &str) -> PathBuf {
-    let safe: String = profile_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
-        .collect();
-    let dir = if safe.is_empty() || safe == "default" {
-        brand_assets_dir()
-    } else {
-        brand_assets_dir().join(safe)
-    };
+    let dir = brand_dir_under(&brand_assets_dir(), profile_id);
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+/// Migrates and heals all branding asset paths (`logo_path`, `docx_template_path`, `pptx_template_path`)
+/// across all profiles into the active persistent `brand_assets_dir()`.
+/// Automatically recovers assets from legacy `%LOCALAPPDATA%\...\brand` or the `.guideslide-profile` mirror.
+pub fn reconcile_branding_assets(settings: &mut AppSettings) -> bool {
+    let active_root = brand_assets_dir();
+    let legacy_root = legacy_brand_assets_dir();
+    let mirror_root = backup_mirror_dir().map(|d| d.join("brand"));
+    reconcile_branding_assets_with_roots(
+        settings,
+        &active_root,
+        legacy_root.as_deref(),
+        mirror_root.as_deref(),
+    )
+}
+
+pub fn reconcile_branding_assets_with_roots(
+    settings: &mut AppSettings,
+    active_brand_root: &Path,
+    legacy_brand_root: Option<&Path>,
+    mirror_brand_root: Option<&Path>,
+) -> bool {
+    let mut changed = false;
+    let _ = fs::create_dir_all(active_brand_root);
+
+    let allowed_roots: Vec<&Path> = [Some(active_brand_root), legacy_brand_root, mirror_brand_root]
+        .into_iter()
+        .flatten()
+        .collect();
+
+    for prof in &mut settings.profiles {
+        let target_dir = brand_dir_under(active_brand_root, &prof.id);
+        let legacy_dir = legacy_brand_root.map(|r| brand_dir_under(r, &prof.id));
+        let mirror_dir = mirror_brand_root.map(|r| brand_dir_under(r, &prof.id));
+
+        let slots: [(&mut Option<String>, &str); 3] = [
+            (&mut prof.branding.logo_path, "logo.png"),
+            (&mut prof.branding.docx_template_path, "template.docx"),
+            (&mut prof.branding.pptx_template_path, "template.potx"),
+        ];
+
+        for (slot, default_name) in slots {
+            let Some(raw) = slot.clone() else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                *slot = None;
+                changed = true;
+                continue;
+            }
+            let raw_path = Path::new(trimmed);
+            let file_name = raw_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && !s.contains("..") && !s.contains('/') && !s.contains('\\'))
+                .unwrap_or(default_name);
+            let dest = target_dir.join(file_name);
+
+            let mut candidates: Vec<PathBuf> = vec![dest.clone()];
+            if raw_path.is_relative() && !has_parent_traversal(raw_path) {
+                if let Some(parent) = active_brand_root.parent() {
+                    candidates.push(parent.join(raw_path));
+                }
+                if let Some(m_parent) = mirror_brand_root.and_then(|r| r.parent()) {
+                    candidates.push(m_parent.join(raw_path));
+                }
+                if let Some(l_parent) = legacy_brand_root.and_then(|r| r.parent()) {
+                    candidates.push(l_parent.join(raw_path));
+                }
+            } else if raw_path.is_absolute()
+                && !has_parent_traversal(raw_path)
+                && allowed_roots.iter().any(|r| is_inside_root(raw_path, r))
+            {
+                candidates.push(raw_path.to_path_buf());
+            }
+            if let Some(ref ldir) = legacy_dir {
+                candidates.push(ldir.join(file_name));
+            }
+            if let Some(ref mdir) = mirror_dir {
+                candidates.push(mdir.join(file_name));
+            }
+
+            if let Some(found) = candidates.into_iter().find(|c| c.is_file()) {
+                let same_file = path_starts_with_ci(&found, &dest) && path_starts_with_ci(&dest, &found);
+                if !same_file {
+                    if let Some(parent) = dest.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if let Ok(bytes) = fs::read(&found) {
+                        let _ = crate::export::atomic_write_bytes(&dest, &bytes);
+                    }
+                }
+                let final_path = if dest.is_file() { dest } else { found };
+                let final_str = final_path.to_string_lossy().to_string();
+                if *slot != Some(final_str.clone()) {
+                    *slot = Some(final_str);
+                    changed = true;
+                }
+            } else {
+                // Asset truly does not exist in active, legacy, or mirror locations
+                *slot = None;
+                changed = true;
+            }
+        }
+    }
+
+    settings.ensure_profiles_consistent();
+    changed
+}
+
+/// Mirrors `settings.json` (using portable relative `brand/...` paths) and all active profile brand
+/// files into `Documents\Guideslide-Projecten\.guideslide-profile` so settings & logos survive even
+/// MSIX resets, reinstalls, or switching between Installer and Microsoft Store.
+pub fn mirror_settings_and_brand_assets(settings: &AppSettings) {
+    let Some(mirror_root) = backup_mirror_dir() else {
+        return;
+    };
+    mirror_settings_to_dir(settings, &mirror_root);
+}
+
+pub fn mirror_settings_to_dir(settings: &AppSettings, mirror_root: &Path) {
+    if fs::create_dir_all(mirror_root).is_err() {
+        return;
+    }
+    let mirror_brand_root = mirror_root.join("brand");
+    let _ = fs::create_dir_all(&mirror_brand_root);
+
+    let mut portable = settings.clone();
+    portable.ensure_profiles_consistent();
+
+    let mut active_mirror_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for prof in &mut portable.profiles {
+        let sub = safe_profile_subdir(&prof.id);
+        let mirror_prof_dir = brand_dir_under(&mirror_brand_root, &prof.id);
+
+        let slots: [(&mut Option<String>, &str); 3] = [
+            (&mut prof.branding.logo_path, "logo.png"),
+            (&mut prof.branding.docx_template_path, "template.docx"),
+            (&mut prof.branding.pptx_template_path, "template.potx"),
+        ];
+
+        for (slot, default_name) in slots {
+            let Some(raw) = slot.clone() else {
+                continue;
+            };
+            let src = Path::new(&raw);
+            if !src.is_file() {
+                *slot = None;
+                continue;
+            }
+            let file_name = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && !s.contains("..") && !s.contains('/') && !s.contains('\\'))
+                .unwrap_or(default_name);
+            let dest = mirror_prof_dir.join(file_name);
+            let rel = match &sub {
+                None => format!("brand/{file_name}"),
+                Some(s) => format!("brand/{s}/{file_name}"),
+            };
+
+            let needs_copy = match (fs::read(src), fs::read(&dest)) {
+                (Ok(src_bytes), Ok(dst_bytes)) => {
+                    if src_bytes != dst_bytes {
+                        let _ = crate::export::atomic_write_bytes(&dest, &src_bytes);
+                    }
+                    false
+                }
+                (Ok(src_bytes), Err(_)) => {
+                    let _ = crate::export::atomic_write_bytes(&dest, &src_bytes);
+                    false
+                }
+                _ => true,
+            };
+            if !needs_copy && dest.is_file() {
+                *slot = Some(rel.clone());
+                active_mirror_files.insert(dest.to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
+
+    // Prune stale mirrored brand files that the user cleared or deleted
+    fn prune_stale_files(dir: &Path, keep: &std::collections::HashSet<String>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    prune_stale_files(&p, keep);
+                    if fs::read_dir(&p).map(|mut it| it.next().is_none()).unwrap_or(false) {
+                        let _ = fs::remove_dir(&p);
+                    }
+                } else if p.is_file() {
+                    let key = p.to_string_lossy().to_ascii_lowercase();
+                    if !keep.contains(&key) {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+    prune_stale_files(&mirror_brand_root, &active_mirror_files);
+
+    portable.ensure_profiles_consistent();
+    if let Ok(json) = serde_json::to_string_pretty(&portable) {
+        let _ = crate::export::atomic_write_bytes(&mirror_root.join("settings.json"), json.as_bytes());
+    }
 }
 
 pub fn delete_profile_assets(profile_id: &str, branding: &BrandingConfig) {
@@ -834,4 +1136,68 @@ fn is_vibrant_brand_color(r: u8, g: u8, b: u8) -> bool {
     let sat = max.saturating_sub(min);
     // Reject pure white, near-white, pure black, near-black, and neutral greys
     sat >= 36 && max >= 50 && min <= 220
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AppSettings, StyleProfile};
+
+    #[test]
+    fn mirror_and_reconcile_survives_msix_container_reset_with_logo_and_colors() {
+        let base = std::env::temp_dir().join(format!("gs_persist_{}", uuid::Uuid::new_v4().simple()));
+        let old_state = base.join("old_container");
+        let new_state = base.join("new_msix_localstate");
+        let mirror = base.join("documents_mirror");
+        let old_brand = old_state.join("brand");
+        fs::create_dir_all(old_brand.join("custom-corp")).unwrap();
+
+        let logo_bytes = b"\x89PNG\r\n\x1a\nFAKE_LOGO_BYTES_FOR_UPDATE_TEST";
+        let old_logo = old_brand.join("custom-corp").join("logo.png");
+        fs::write(&old_logo, logo_bytes).unwrap();
+
+        let mut settings = AppSettings::default();
+        let mut corp_branding = BrandingConfig::default();
+        corp_branding.accent_color = [220, 38, 38];
+        corp_branding.company_name = "Hollands Kroon".to_string();
+        corp_branding.logo_path = Some(old_logo.to_string_lossy().to_string());
+        corp_branding.logo_source_name = Some("hk-logo.png".to_string());
+        settings.profiles.push(StyleProfile {
+            id: "custom-corp".to_string(),
+            name: "Gemeente HK".to_string(),
+            branding: corp_branding,
+        });
+        settings.active_profile_id = "custom-corp".to_string();
+        settings.dark_mode = true;
+        settings.ensure_profiles_consistent();
+
+        // 1. Mirror settings + brand assets (as AppSettings::save() does)
+        mirror_settings_to_dir(&settings, &mirror);
+        assert!(mirror.join("settings.json").is_file());
+        assert!(mirror.join("brand").join("custom-corp").join("logo.png").is_file());
+
+        // 2. Simulate total MSIX container wipe/reset (old_state completely gone!)
+        fs::remove_dir_all(&old_state).unwrap();
+
+        // 3. Reload from mirror into brand-new MSIX LocalState container and reconcile
+        let raw = fs::read_to_string(mirror.join("settings.json")).unwrap();
+        let mut restored: AppSettings = serde_json::from_str(&raw).unwrap();
+        let new_brand = new_state.join("brand");
+        let changed = reconcile_branding_assets_with_roots(
+            &mut restored,
+            &new_brand,
+            None,
+            Some(&mirror.join("brand")),
+        );
+        assert!(changed);
+        assert!(restored.dark_mode);
+        assert_eq!(restored.active_profile_id, "custom-corp");
+        assert_eq!(restored.branding.accent_color, [220, 38, 38]);
+        assert_eq!(restored.branding.company_name, "Hollands Kroon");
+        let healed_logo = PathBuf::from(restored.branding.logo_path.as_ref().unwrap());
+        assert!(healed_logo.starts_with(&new_brand));
+        assert_eq!(fs::read(&healed_logo).unwrap(), logo_bytes);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
