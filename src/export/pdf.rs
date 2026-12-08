@@ -126,29 +126,58 @@ pub fn export_pdf(
     let font_regular_id = next_ref();
     let font_bold_id = next_ref();
 
-    // Optional imported company logo JPEG for PDF header banner
-    let logo_data: Option<(Ref, Vec<u8>, u32, u32)> = project
-        .branding
-        .logo_path
-        .as_ref()
-        .and_then(|p| image::open(p).ok())
-        .and_then(|dyn_img| {
-            // Composite transparent logo onto dark banner color (15, 23, 42) so JPEG looks seamless!
-            let rgba = dyn_img.to_rgba8();
-            let (lw, lh) = (rgba.width(), rgba.height());
-            let mut rgb = image::RgbImage::new(lw, lh);
-            for (x, y, px) in rgba.enumerate_pixels() {
-                let a = px[3] as u32;
-                let inv = 255 - a;
-                let r = ((px[0] as u32 * a + 15 * inv) / 255) as u8;
-                let g = ((px[1] as u32 * a + 23 * inv) / 255) as u8;
-                let b = ((px[2] as u32 * a + 42 * inv) / 255) as u8;
-                rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+    // Optional imported company logo JPEG for PDF header banner (auto-trimmed + contrast-safe plate!)
+    let logo_data: Option<(Ref, Vec<u8>, u32, u32)> =
+        crate::export::prepare_brand_logo(project.branding.logo_path.as_deref()).and_then(|logo| {
+            let trimmed = &logo.image;
+            let (tw, th) = trimmed.dimensions();
+            if tw == 0 || th == 0 {
+                return None;
             }
+            // Target high-DPI print resolution (~300 DPI for a ~132×46pt slot)
+            let target_h = 180u32;
+            let target_w = 500u32;
+            let aspect = tw as f32 / th.max(1) as f32;
+            let (dw, dh) = if target_h as f32 * aspect <= target_w as f32 {
+                ((target_h as f32 * aspect).round().max(1.0) as u32, target_h)
+            } else {
+                (target_w, (target_w as f32 / aspect).round().max(1.0) as u32)
+            };
+            let resized = image::imageops::resize(
+                trimmed,
+                dw,
+                dh,
+                image::imageops::FilterType::Lanczos3,
+            );
+
+            let (canvas_w, canvas_h, pad_x, pad_y) = if logo.needs_light_plate {
+                let px = 28u32;
+                let py = 18u32;
+                (dw + px * 2, dh + py * 2, px, py)
+            } else {
+                (dw, dh, 0u32, 0u32)
+            };
+
+            let mut banner_canvas =
+                image::RgbaImage::from_pixel(canvas_w, canvas_h, image::Rgba([15, 23, 42, 255]));
+            if logo.needs_light_plate {
+                crate::render::draw_rounded_rect_filled_aa(
+                    &mut banner_canvas,
+                    0.0,
+                    0.0,
+                    canvas_w as f32,
+                    canvas_h as f32,
+                    22.0,
+                    image::Rgba([255, 255, 255, 255]),
+                );
+            }
+            image::imageops::overlay(&mut banner_canvas, &resized, pad_x as i64, pad_y as i64);
+
+            let rgb = image::DynamicImage::ImageRgba8(banner_canvas).to_rgb8();
             let mut buf = Vec::new();
-            let mut enc = JpegEncoder::new_with_quality(&mut buf, 92);
+            let mut enc = JpegEncoder::new_with_quality(&mut buf, 94);
             enc.encode_image(&rgb).ok()?;
-            Some((next_ref(), buf, lw, lh))
+            Some((next_ref(), buf, canvas_w, canvas_h))
         });
 
     // Allocate image XObject refs for steps that have screenshots

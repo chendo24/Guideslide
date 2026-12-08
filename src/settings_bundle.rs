@@ -32,7 +32,6 @@ pub struct SettingsBundleSummary {
     pub logos_count: usize,
     pub word_templates_count: usize,
     pub pptx_templates_count: usize,
-    pub has_ai_instructions: bool,
 }
 
 impl SettingsBundleSummary {
@@ -63,9 +62,6 @@ impl SettingsBundleSummary {
             } else {
                 format!("{} PowerPoint-thema's", self.pptx_templates_count)
             });
-        }
-        if self.has_ai_instructions {
-            parts.push("vaste schrijfinstructies".to_string());
         }
         match parts.len() {
             0 => "alle voorkeuren".to_string(),
@@ -228,7 +224,7 @@ fn profile_dir_under(base_brand_root: &Path, profile_id: &str) -> PathBuf {
     }
 }
 
-/// Exports ALL GuideSlide settings (every profile, logo, Word/PowerPoint template, AI settings,
+/// Exports ALL GuideSlide settings (every profile, logo, Word/PowerPoint template,
 /// recording defaults, video defaults and theme) into one portable `.gsconfig` ZIP file.
 pub fn export_settings_bundle(
     settings: &AppSettings,
@@ -253,7 +249,6 @@ pub fn export_settings_bundle(
 
         let mut summary = SettingsBundleSummary {
             profiles_count: portable.profiles.len(),
-            has_ai_instructions: !portable.ai.custom_instructions.trim().is_empty(),
             ..Default::default()
         };
         let mut total_written = 0u64;
@@ -451,8 +446,6 @@ pub fn import_settings_bundle_into(
         "De instellingen in dit bestand zijn beschadigd of onvolledig.".to_string()
     })?;
     settings.ensure_profiles_consistent();
-    // Never import another user's personal recording consent from a shared .gsconfig bundle!
-    settings.recording_consent_given = false;
 
     // 3. Sanitize & deduplicate every profile ID case-insensitively (safe on Windows NTFS!)
     // Snapshot original active_profile_id so updating it once can never collide with a later profile.
@@ -481,7 +474,6 @@ pub fn import_settings_bundle_into(
     let mut staged_files: Vec<StagedFile> = Vec::new();
     let mut summary = SettingsBundleSummary {
         profiles_count: settings.profiles.len(),
-        has_ai_instructions: !settings.ai.custom_instructions.trim().is_empty(),
         ..Default::default()
     };
 
@@ -643,8 +635,6 @@ pub fn import_settings_bundle_into(
 
     settings.ui_theme_v3 = true;
     settings.ensure_profiles_consistent();
-    // Never import another user's personal recording consent from a shared .gsconfig bundle!
-    settings.recording_consent_given = false;
 
     Ok((settings, summary))
 }
@@ -653,7 +643,7 @@ pub fn import_settings_bundle_into(
 mod tests {
     use super::*;
     use crate::model::{
-        AiConfig, BrandingConfig, BuiltInModelPreset, CropMode, Mp4Quality, StyleProfile, VideoPace,
+        BrandingConfig, CropMode, Mp4Quality, StyleProfile, VideoPace,
     };
 
     #[test]
@@ -709,14 +699,8 @@ mod tests {
                 },
             ],
             active_profile_id: "default".to_string(),
-            ai: AiConfig {
-                builtin_preset: BuiltInModelPreset::Qwen3B,
-                tone: "Zakelijk (u)".to_string(),
-                custom_instructions: "Noem de applicatie altijd het 'klantportaal'.".to_string(),
-            },
             default_crop_mode: CropMode::ActiveWindow,
             capture_shortcuts: false,
-            recording_consent_given: false,
             capture_typing: true,
             dark_mode: true,
             ui_theme_v3: true,
@@ -726,8 +710,6 @@ mod tests {
             language: "de".to_string(),
         };
         settings.ensure_profiles_consistent();
-    // Never import another user's personal recording consent from a shared .gsconfig bundle!
-    settings.recording_consent_given = false;
 
         assert_eq!(
             suggested_export_filename(&settings),
@@ -739,7 +721,6 @@ mod tests {
         assert_eq!(exp_sum.logos_count, 2);
         assert_eq!(exp_sum.word_templates_count, 1);
         assert_eq!(exp_sum.pptx_templates_count, 1);
-        assert!(exp_sum.has_ai_instructions);
 
         // Delete PC A's original files completely to prove 100% portability!
         fs::remove_dir_all(&src_assets).unwrap();
@@ -749,16 +730,9 @@ mod tests {
         assert_eq!(imp_sum.logos_count, 2);
         assert_eq!(imp_sum.word_templates_count, 1);
         assert_eq!(imp_sum.pptx_templates_count, 1);
-        assert!(imp_sum.has_ai_instructions);
 
         assert_eq!(imported.profiles.len(), 2);
         assert_eq!(imported.active_profile_id, "default");
-        assert_eq!(imported.ai.builtin_preset, BuiltInModelPreset::Qwen3B);
-        assert_eq!(imported.ai.tone, "Zakelijk (u)");
-        assert_eq!(
-            imported.ai.custom_instructions,
-            "Noem de applicatie altijd het 'klantportaal'."
-        );
         assert_eq!(imported.default_crop_mode, CropMode::ActiveWindow);
         assert!(!imported.capture_shortcuts);
         assert!(imported.dark_mode);

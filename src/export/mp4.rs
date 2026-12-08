@@ -1,7 +1,9 @@
+use crate::export::{contrast_ink_on_accent, prepare_brand_logo, PreparedBrandLogo};
 use crate::model::{Mp4Quality, NormRect, Project, Step};
 use crate::render::{
     apply_privacy_blur, compute_crop_box, draw_filled_circle_aa, draw_filled_rect,
-    draw_step_annotations, draw_text_rgba, draw_wrapped_text_rgba, measure_text_width, FontSet,
+    draw_rounded_rect_filled_aa, draw_rounded_rect_outline_aa, draw_step_annotations,
+    draw_text_rgba, draw_wrapped_text_rgba, measure_text_width, FontSet,
 };
 use image::{imageops, Rgba, RgbaImage};
 use std::path::Path;
@@ -26,6 +28,22 @@ pub fn export_mp4(
     {
         export_mp4_windows(project, project_dir, output_path, quality, pace_secs, &mut on_progress)
     }
+}
+
+fn decode_step_with_blurs(project_dir: &Path, step: &Step) -> Option<RgbaImage> {
+    let path = Project::resolve_screenshot_path(project_dir, step)?;
+    let mut rgba = image::open(path).ok()?.to_rgba8();
+    let (ow, oh) = (rgba.width(), rgba.height());
+    for br in &step.blur_rects {
+        apply_privacy_blur(
+            &mut rgba,
+            (br.x * ow as f32).floor().max(0.0) as u32,
+            (br.y * oh as f32).floor().max(0.0) as u32,
+            (br.w * ow as f32).ceil().max(1.0) as u32,
+            (br.h * oh as f32).ceil().max(1.0) as u32,
+        );
+    }
+    Some(rgba)
 }
 
 /// High-speed MP4 frame generator feeding Windows Media Foundation (`IMFSinkWriter`):
@@ -65,26 +83,26 @@ pub fn render_mp4_frames(
         .collect();
     let total_frames = intro_frames + step_frame_counts.iter().sum::<usize>() + outro_frames;
 
-    let decode_step = |step: &Step| -> Option<RgbaImage> {
-        let path = Project::resolve_screenshot_path(project_dir, step)?;
-        let mut rgba = image::open(path).ok()?.to_rgba8();
-        let (ow, oh) = (rgba.width(), rgba.height());
-        for br in &step.blur_rects {
-            apply_privacy_blur(
-                &mut rgba,
-                (br.x * ow as f32).floor().max(0.0) as u32,
-                (br.y * oh as f32).floor().max(0.0) as u32,
-                (br.w * ow as f32).ceil().max(1.0) as u32,
-                (br.h * oh as f32).ceil().max(1.0) as u32,
-            );
-        }
-        Some(rgba)
-    };
+    let decode_step = |step: &Step| -> Option<RgbaImage> { decode_step_with_blurs(project_dir, step) };
 
     let sc = video_h as f32 / 720.0;
     let caption_h = (132.0 * sc).round() as u32;
     let stage_h = video_h.saturating_sub(caption_h);
     let bar_h = s_i32(6.0, sc).max(4);
+
+    // Load & analyze the template brand logo ONCE for intro, step lower-thirds & outro!
+    let brand_logo = prepare_brand_logo(project.branding.logo_path.as_deref());
+    let lower_third_logo_badge = brand_logo.as_ref().map(|logo| {
+        render_logo_badge(
+            logo,
+            156.0 * sc,
+            46.0 * sc,
+            11.0 * sc,
+            7.0 * sc,
+            9.0 * sc,
+            sc,
+        )
+    });
 
     // Reusable full-frame buffers (eliminates hundreds of 8–15 MB allocations!)
     let mut canvas = RgbaImage::from_pixel(video_w, video_h, Rgba([9, 11, 18, 255]));
@@ -92,7 +110,14 @@ pub fn render_mp4_frames(
     let mut frame_index = 0usize;
 
     // 1. Intro Card
-    let intro_base = render_intro_card(project, fonts, accent, video_w, video_h);
+    let intro_base = render_intro_card(
+        project,
+        brand_logo.as_ref(),
+        fonts,
+        accent,
+        video_w,
+        video_h,
+    );
     for f in 0..intro_frames {
         let t = (f as f32 / (fps as f32 * 0.55)).min(1.0);
         if t >= 0.995 {
@@ -110,7 +135,15 @@ pub fn render_mp4_frames(
         }
     }
 
-    // 2. Steps (pre-rendered lower-third + settled stage cache + fast row blit)
+    // 2. Steps (pre-rendered lower-third + settled stage cache + 1-step bounded lookahead decode)
+    // Decoding step N+1 on a helper thread while step N encodes overlaps PNG decode & blur with H.264!
+    let mut prefetched_next: Option<std::thread::JoinHandle<Option<RgbaImage>>> =
+        project.steps.first().map(|first_step| {
+            let step_clone = first_step.clone();
+            let dir_clone = project_dir.to_path_buf();
+            std::thread::spawn(move || decode_step_with_blurs(&dir_clone, &step_clone))
+        });
+
     for (s_idx, step) in project.steps.iter().enumerate() {
         let n_frames = step_frame_counts[s_idx];
         let step_num = s_idx + 1;
@@ -132,14 +165,24 @@ pub fn render_mp4_frames(
             project.steps.len(),
             es.step_title,
             &project.branding,
+            lower_third_logo_badge.as_ref(),
             fonts,
             video_w,
             caption_h,
             sc,
         );
 
-        // Decode on-demand per step and drop immediately after this step finishes (zero multi-GB 4K RAM spike!)
-        let decoded_src = decode_step(step);
+        // Collect already-prefetched decode for current step and kick off lookahead for step N+1
+        let decoded_src = prefetched_next
+            .take()
+            .and_then(|h| h.join().ok())
+            .flatten()
+            .or_else(|| decode_step(step));
+        prefetched_next = project.steps.get(s_idx + 1).map(|next_step| {
+            let step_clone = next_step.clone();
+            let dir_clone = project_dir.to_path_buf();
+            std::thread::spawn(move || decode_step_with_blurs(&dir_clone, &step_clone))
+        });
         let src_ref = decoded_src.as_ref();
         // Check if this step actually animates zoom; if full-frame, reuse settled_bg from frame 0!
         let has_zoom_anim = src_ref.is_some_and(|src| {
@@ -272,7 +315,14 @@ pub fn render_mp4_frames(
     }
 
     // 3. Outro Card
-    let outro_base = render_outro_card(project, fonts, accent, video_w, video_h);
+    let outro_base = render_outro_card(
+        project,
+        brand_logo.as_ref(),
+        fonts,
+        accent,
+        video_w,
+        video_h,
+    );
     for f in 0..outro_frames {
         let fade_in = (f as f32 / (fps as f32 * 0.35)).min(1.0);
         let fade_out = ((outro_frames - f) as f32 / (fps as f32 * 0.4)).min(1.0);
@@ -524,6 +574,93 @@ fn blit_opaque_rgba(dst: &mut RgbaImage, src: &RgbaImage, ox: u32, oy: u32) {
     }
 }
 
+/// Renders the brand logo inside a studio-grade anti-aliased rounded plate with subtle shadow,
+/// crisp 1px border, and Lanczos3 downscaling so every logo (light, dark, transparent, or JPEG)
+/// looks intentional and sharp in the MP4 video.
+fn render_logo_badge(
+    logo: &PreparedBrandLogo,
+    max_w: f32,
+    max_h: f32,
+    pad_x: f32,
+    pad_y: f32,
+    radius: f32,
+    sc: f32,
+) -> RgbaImage {
+    let inner_max_w = (max_w - pad_x * 2.0).max(16.0);
+    let inner_max_h = (max_h - pad_y * 2.0).max(12.0);
+    let aspect = logo.image.width() as f32 / logo.image.height().max(1) as f32;
+    let (dw, dh) = if inner_max_h * aspect <= inner_max_w {
+        (
+            (inner_max_h * aspect).round().max(1.0) as u32,
+            inner_max_h.round().max(1.0) as u32,
+        )
+    } else {
+        (
+            inner_max_w.round().max(1.0) as u32,
+            (inner_max_w / aspect).round().max(1.0) as u32,
+        )
+    };
+
+    let resized = imageops::resize(&logo.image, dw, dh, imageops::FilterType::Lanczos3);
+    let plate_w = (dw as f32 + pad_x * 2.0).round();
+    let plate_h = (dh as f32 + pad_y * 2.0).round();
+    let shadow_pad = (5.0 * sc).ceil().max(3.0);
+    let canvas_w = (plate_w + shadow_pad * 2.0).ceil() as u32;
+    let canvas_h = (plate_h + shadow_pad * 2.0 + (2.0 * sc).ceil()).ceil() as u32;
+
+    let mut badge = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([0, 0, 0, 0]));
+    let px = shadow_pad;
+    let py = shadow_pad;
+
+    // Soft two-step ambient drop shadow beneath plate
+    draw_rounded_rect_filled_aa(
+        &mut badge,
+        px,
+        py + 2.5 * sc,
+        plate_w,
+        plate_h,
+        radius,
+        Rgba([0, 0, 0, 72]),
+    );
+    draw_rounded_rect_filled_aa(
+        &mut badge,
+        px,
+        py + 1.0 * sc,
+        plate_w,
+        plate_h,
+        radius,
+        Rgba([0, 0, 0, 48]),
+    );
+
+    let (plate_fill, plate_border) = if logo.needs_light_plate {
+        let fill = if logo.opaque_white_bg {
+            Rgba([255, 255, 255, 255])
+        } else {
+            Rgba([252, 252, 253, 246])
+        };
+        (fill, Rgba([226, 232, 240, 220]))
+    } else {
+        (Rgba([255, 255, 255, 20]), Rgba([255, 255, 255, 52]))
+    };
+
+    draw_rounded_rect_filled_aa(&mut badge, px, py, plate_w, plate_h, radius, plate_fill);
+    draw_rounded_rect_outline_aa(
+        &mut badge,
+        px,
+        py,
+        plate_w,
+        plate_h,
+        radius,
+        (1.2 * sc).max(1.0),
+        plate_border,
+    );
+
+    let logo_x = (px + (plate_w - dw as f32) * 0.5).round() as i64;
+    let logo_y = (py + (plate_h - dh as f32) * 0.5).round() as i64;
+    imageops::overlay(&mut badge, &resized, logo_x, logo_y);
+    badge
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_step_lower_third(
     step: &Step,
@@ -531,6 +668,7 @@ fn render_step_lower_third(
     total_steps: usize,
     step_title_word: &str,
     branding: &crate::model::BrandingConfig,
+    logo_badge: Option<&RgbaImage>,
     fonts: &FontSet,
     video_w: u32,
     caption_h: u32,
@@ -538,7 +676,15 @@ fn render_step_lower_third(
 ) -> RgbaImage {
     let mut bar = RgbaImage::from_pixel(video_w, caption_h, Rgba([13, 16, 26, 255]));
     let [ar, ag, ab] = branding.accent_color;
-    draw_filled_rect(&mut bar, 0, 0, video_w as i32, s_i32(3.0, sc).max(2), Rgba([ar, ag, ab, 255]));
+    let accent_ink = contrast_ink_on_accent(branding.accent_color);
+    draw_filled_rect(
+        &mut bar,
+        0,
+        0,
+        video_w as i32,
+        s_i32(3.0, sc).max(2),
+        Rgba([ar, ag, ab, 255]),
+    );
 
     draw_filled_circle_aa(&mut bar, 58.0 * sc, 62.0 * sc, 27.0 * sc, Rgba([ar, ag, ab, 255]));
     let num_s = step_num.to_string();
@@ -551,12 +697,16 @@ fn render_step_lower_third(
         (58.0 * sc - nw * 0.5).round() as i32,
         s_i32(47.0, sc),
         &num_s,
-        Rgba([255, 255, 255, 255]),
+        accent_ink,
     );
 
+    let right_margin = 30.0 * sc;
     let counter = format!("{step_title_word} {step_num} / {total_steps}");
     let cw_txt = measure_text_width(fonts, true, 16.0 * sc, &counter);
-    let max_title_w = (video_w as f32 - cw_txt - 160.0 * sc).max(200.0 * sc);
+    let logo_reserve = logo_badge.map_or(0.0, |b| b.width() as f32 + 20.0 * sc);
+    let right_col_w = cw_txt.max(logo_reserve);
+
+    let max_title_w = (video_w as f32 - 106.0 * sc - right_col_w - right_margin - 24.0 * sc).max(200.0 * sc);
     let fitted_title = fit_text_width(fonts, true, 25.0 * sc, &step.title, max_title_w);
     draw_text_rgba(
         &mut bar,
@@ -574,17 +724,29 @@ fn render_step_lower_third(
         fonts,
         true,
         16.0 * sc,
-        (video_w as f32 - cw_txt - 32.0 * sc) as i32,
-        s_i32(22.0, sc),
+        (video_w as f32 - cw_txt - right_margin) as i32,
+        s_i32(20.0, sc),
         &counter,
         Rgba([148, 163, 184, 255]),
     );
+
+    if let Some(badge) = logo_badge {
+        let bx = (video_w as i64 - badge.width() as i64 - right_margin.round() as i64).max(0);
+        // Vertically center the logo badge in the lower-right slot beneath the step counter
+        let slot_top = s_i32(48.0, sc);
+        let slot_h = (caption_h as i32 - slot_top - s_i32(10.0, sc)).max(badge.height() as i32);
+        let by = (slot_top + (slot_h - badge.height() as i32) / 2).max(0) as i64;
+        imageops::overlay(&mut bar, badge, bx, by);
+    }
 
     let body = if step.tip.trim().is_empty() {
         step.description.clone()
     } else {
         format!("{}  —  Tip: {}", step.description, step.tip.trim())
     };
+    let max_desc_w = (video_w as f32 - 106.0 * sc - logo_reserve - right_margin - 24.0 * sc)
+        .min(1120.0 * sc)
+        .max(280.0 * sc);
     draw_wrapped_text_rgba(
         &mut bar,
         fonts,
@@ -592,7 +754,7 @@ fn render_step_lower_third(
         18.0 * sc,
         s_i32(106.0, sc),
         s_i32(55.0, sc),
-        1120.0 * sc,
+        max_desc_w,
         2,
         &body,
         Rgba([203, 213, 225, 255]),
@@ -602,6 +764,7 @@ fn render_step_lower_third(
 
 fn render_intro_card(
     project: &Project,
+    brand_logo: Option<&PreparedBrandLogo>,
     fonts: &FontSet,
     accent: Rgba<u8>,
     video_w: u32,
@@ -610,37 +773,45 @@ fn render_intro_card(
     let es = project.export_strings();
     let sc = video_h as f32 / 720.0;
     let mut img = RgbaImage::from_pixel(video_w, video_h, Rgba([9, 11, 18, 255]));
-    draw_filled_rect(&mut img, 0, 0, s_i32(16.0, sc), video_h as i32, accent);
+    let accent_ink = contrast_ink_on_accent(project.branding.accent_color);
 
-    let pill_w = (measure_text_width(fonts, true, 18.0 * sc, es.guide_upper) + 52.0 * sc).max(160.0 * sc);
-    draw_filled_rect(&mut img, s_i32(96.0, sc), s_i32(150.0, sc), pill_w.round() as i32, s_i32(42.0, sc), accent);
+    // Left vertical brand accent rail
+    draw_filled_rect(&mut img, 0, 0, s_i32(14.0, sc), video_h as i32, accent);
+
+    // Top aligned header row: rounded GUIDE pill on left + studio brand logo badge on right
+    let pill_w = (measure_text_width(fonts, true, 17.0 * sc, es.guide_upper) + 46.0 * sc).max(152.0 * sc);
+    let pill_h = 40.0 * sc;
+    let pill_x = 96.0 * sc;
+    let pill_y = 104.0 * sc;
+    draw_rounded_rect_filled_aa(&mut img, pill_x, pill_y, pill_w, pill_h, 10.0 * sc, accent);
     draw_text_rgba(
         &mut img,
         fonts,
         true,
-        18.0 * sc,
-        s_i32(122.0, sc),
-        s_i32(161.0, sc),
+        17.0 * sc,
+        (pill_x + 23.0 * sc).round() as i32,
+        (pill_y + 11.0 * sc).round() as i32,
         es.guide_upper,
-        Rgba([255, 255, 255, 255]),
+        accent_ink,
     );
 
-    if let Some(ref lp) = project.branding.logo_path {
-        if let Ok(dyn_logo) = image::open(lp) {
-            let rgba = dyn_logo.to_rgba8();
-            let max_w = 240.0 * sc;
-            let max_h = 84.0 * sc;
-            let aspect = rgba.width() as f32 / rgba.height().max(1) as f32;
-            let (dw, dh) = if max_h * aspect <= max_w {
-                ((max_h * aspect).round() as u32, max_h.round() as u32)
-            } else {
-                (max_w.round() as u32, (max_w / aspect).round() as u32)
-            };
-            let resized = imageops::resize(&rgba, dw.max(1), dh.max(1), imageops::FilterType::CatmullRom);
-            let lx = (video_w as i64 - resized.width() as i64 - s_i32(84.0, sc) as i64).max(0);
-            let ly = (s_i32(118.0, sc) as i64).max(0);
-            imageops::overlay(&mut img, &resized, lx, ly);
-        }
+    if let Some(logo) = brand_logo {
+        let badge = render_logo_badge(
+            logo,
+            268.0 * sc,
+            82.0 * sc,
+            18.0 * sc,
+            12.0 * sc,
+            14.0 * sc,
+            sc,
+        );
+        let lx = (video_w as i64 - badge.width() as i64 - s_i32(80.0, sc) as i64).max(0);
+        // Align badge center cleanly with the top pill header row
+        let header_cy = pill_y + pill_h * 0.5;
+        let ly = (header_cy - badge.height() as f32 * 0.5)
+            .round()
+            .max(36.0 * sc) as i64;
+        imageops::overlay(&mut img, &badge, lx, ly);
     }
 
     draw_wrapped_text_rgba(
@@ -649,7 +820,7 @@ fn render_intro_card(
         true,
         52.0 * sc,
         s_i32(96.0, sc),
-        s_i32(220.0, sc),
+        s_i32(214.0, sc),
         1060.0 * sc,
         2,
         &project.title,
@@ -662,7 +833,7 @@ fn render_intro_card(
         false,
         24.0 * sc,
         s_i32(96.0, sc),
-        s_i32(365.0, sc),
+        s_i32(360.0, sc),
         980.0 * sc,
         2,
         &project.subtitle,
@@ -675,11 +846,21 @@ fn render_intro_card(
         false,
         20.0 * sc,
         s_i32(96.0, sc),
-        s_i32(445.0, sc),
+        s_i32(442.0, sc),
         960.0 * sc,
         3,
         &project.introduction,
         Rgba([203, 213, 225, 255]),
+    );
+
+    // Subtle studio divider above footer metadata
+    draw_filled_rect(
+        &mut img,
+        s_i32(96.0, sc),
+        s_i32(604.0, sc),
+        video_w as i32 - s_i32(180.0, sc),
+        s_i32(1.5, sc).max(1),
+        Rgba([30, 41, 59, 255]),
     );
 
     let brand_lbl = project.branding.company_name.trim();
@@ -699,9 +880,9 @@ fn render_intro_card(
         false,
         18.0 * sc,
         s_i32(96.0, sc),
-        s_i32(635.0, sc),
+        s_i32(628.0, sc),
         &meta,
-        Rgba([100, 116, 139, 255]),
+        Rgba([148, 163, 184, 255]),
     );
 
     img
@@ -709,6 +890,7 @@ fn render_intro_card(
 
 fn render_outro_card(
     project: &Project,
+    brand_logo: Option<&PreparedBrandLogo>,
     fonts: &FontSet,
     accent: Rgba<u8>,
     video_w: u32,
@@ -719,15 +901,17 @@ fn render_outro_card(
     draw_filled_rect(&mut img, 0, 0, video_w as i32, s_i32(10.0, sc), accent);
 
     let cx = video_w as f32 * 0.5;
-    draw_filled_circle_aa(&mut img, cx, 240.0 * sc, 50.0 * sc, Rgba([5, 150, 105, 255]));
-    let ok_w = measure_text_width(fonts, true, 40.0 * sc, "OK");
+    let shift_up = if brand_logo.is_some() { 36.0 * sc } else { 0.0 };
+
+    draw_filled_circle_aa(&mut img, cx, 236.0 * sc - shift_up, 48.0 * sc, Rgba([5, 150, 105, 255]));
+    let ok_w = measure_text_width(fonts, true, 38.0 * sc, "OK");
     draw_text_rgba(
         &mut img,
         fonts,
         true,
-        40.0 * sc,
+        38.0 * sc,
         (cx - ok_w * 0.5).round() as i32,
-        s_i32(218.0, sc),
+        (215.0 * sc - shift_up).round() as i32,
         "OK",
         Rgba([255, 255, 255, 255]),
     );
@@ -741,7 +925,7 @@ fn render_outro_card(
         true,
         44.0 * sc,
         ((video_w as f32 - tw) * 0.5) as i32,
-        s_i32(330.0, sc),
+        (322.0 * sc - shift_up).round() as i32,
         title,
         Rgba([255, 255, 255, 255]),
     );
@@ -756,7 +940,7 @@ fn render_outro_card(
             false,
             22.0 * sc,
             ((video_w as f32 - sw) * 0.5) as i32,
-            s_i32(405.0, sc),
+            (396.0 * sc - shift_up).round() as i32,
             &sub,
             Rgba([203, 213, 225, 255]),
         );
@@ -767,7 +951,7 @@ fn render_outro_card(
             false,
             22.0 * sc,
             s_i32(90.0, sc),
-            s_i32(400.0, sc),
+            (390.0 * sc - shift_up).round() as i32,
             max_sub_w,
             2,
             &sub,
@@ -775,8 +959,35 @@ fn render_outro_card(
         );
     }
 
+    // Centered branded sign-off lockup (logo badge + company name)
     let brand_lbl = project.branding.company_name.trim();
-    if !brand_lbl.is_empty() {
+    if let Some(logo) = brand_logo {
+        let badge = render_logo_badge(
+            logo,
+            220.0 * sc,
+            66.0 * sc,
+            16.0 * sc,
+            10.0 * sc,
+            12.0 * sc,
+            sc,
+        );
+        let bx = ((video_w as f32 - badge.width() as f32) * 0.5).round().max(0.0) as i64;
+        let by = s_i32(512.0, sc) as i64;
+        imageops::overlay(&mut img, &badge, bx, by);
+        if !brand_lbl.is_empty() {
+            let fw = measure_text_width(fonts, false, 17.0 * sc, brand_lbl);
+            draw_text_rgba(
+                &mut img,
+                fonts,
+                false,
+                17.0 * sc,
+                ((video_w as f32 - fw) * 0.5) as i32,
+                by as i32 + badge.height() as i32 + s_i32(12.0, sc),
+                brand_lbl,
+                Rgba([148, 163, 184, 255]),
+            );
+        }
+    } else if !brand_lbl.is_empty() {
         let fw = measure_text_width(fonts, false, 18.0 * sc, brand_lbl);
         draw_text_rgba(
             &mut img,
@@ -784,9 +995,9 @@ fn render_outro_card(
             false,
             18.0 * sc,
             ((video_w as f32 - fw) * 0.5) as i32,
-            s_i32(620.0, sc),
+            s_i32(616.0, sc),
             brand_lbl,
-            Rgba([100, 116, 139, 255]),
+            Rgba([148, 163, 184, 255]),
         );
     }
 
@@ -930,5 +1141,35 @@ mod tests {
         let (img, _, _, _, _, _) =
             build_zoomed_stage(&tiny, &step, 1.0, 1280, 588, imageops::FilterType::Triangle);
         assert!(img.width() >= 1 && img.height() >= 1);
+    }
+
+    #[test]
+    fn brand_logo_analyzer_chooses_right_plate_and_trims_margins() {
+        use crate::export::analyze_brand_logo;
+        // Dark wordmark on transparent canvas with generous empty margin -> light plate & trimmed!
+        let mut dark_trans = RgbaImage::from_pixel(200, 100, Rgba([0, 0, 0, 0]));
+        draw_filled_rect(&mut dark_trans, 40, 25, 120, 50, Rgba([20, 24, 34, 255]));
+        let p_dark = analyze_brand_logo(dark_trans);
+        assert!(p_dark.needs_light_plate);
+        assert!(!p_dark.opaque_white_bg);
+        assert_eq!(p_dark.image.dimensions(), (120, 50));
+
+        // Pure white mark on transparent canvas -> dark frosted glass plate!
+        let mut white_trans = RgbaImage::from_pixel(160, 80, Rgba([0, 0, 0, 0]));
+        draw_filled_rect(&mut white_trans, 20, 15, 120, 50, Rgba([255, 255, 255, 255]));
+        let p_white = analyze_brand_logo(white_trans);
+        assert!(!p_white.needs_light_plate);
+        assert!(p_white.needs_dark_plate_on_light);
+
+        // Opaque white JPEG-style logo -> pure white seamless plate!
+        let mut jpg_logo = RgbaImage::from_pixel(180, 90, Rgba([255, 255, 255, 255]));
+        draw_filled_rect(&mut jpg_logo, 30, 20, 120, 50, Rgba([43, 89, 240, 255]));
+        let p_jpg = analyze_brand_logo(jpg_logo);
+        assert!(p_jpg.needs_light_plate);
+        assert!(p_jpg.opaque_white_bg);
+        assert_eq!(p_jpg.image.dimensions(), (120, 50));
+
+        let badge = render_logo_badge(&p_dark, 240.0, 72.0, 16.0, 10.0, 12.0, 1.5);
+        assert!(badge.width() > 40 && badge.height() > 24);
     }
 }

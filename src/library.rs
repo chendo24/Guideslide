@@ -77,6 +77,12 @@ pub fn library_root_dir() -> PathBuf {
 
 /// Path to the single-instance file-handoff queue (used when double-clicking `.guideslide`
 /// or `.gsconfig` while GuideSlide is already running).
+pub fn pending_open_dir_path() -> PathBuf {
+    directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
+        .map(|d| d.data_local_dir().join("pending_open"))
+        .unwrap_or_else(|| std::env::temp_dir().join("guideslide-pending-open"))
+}
+
 pub fn pending_open_file_path() -> PathBuf {
     directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
         .map(|d| d.data_local_dir().join("pending_open.txt"))
@@ -87,35 +93,63 @@ pub fn enqueue_pending_open_files(paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
     }
-    let queue_path = pending_open_file_path();
-    if let Some(parent) = queue_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut existing = fs::read_to_string(&queue_path).unwrap_or_default();
+    let dir = pending_open_dir_path();
+    let _ = fs::create_dir_all(&dir);
+    let mut payload = String::new();
     for p in paths {
         let s = p.to_string_lossy();
         if !s.trim().is_empty() {
-            existing.push_str(s.trim());
-            existing.push('\n');
+            payload.push_str(s.trim());
+            payload.push('\n');
         }
     }
-    let _ = fs::write(&queue_path, existing);
+    if payload.is_empty() {
+        return;
+    }
+    // Each secondary launch writes its own unique file atomically -> zero concurrent overwrite races!
+    let dest = dir.join(format!("open_{}.txt", uuid::Uuid::new_v4().simple()));
+    let _ = crate::export::atomic_write_bytes(&dest, payload.as_bytes());
 }
 
 pub fn take_pending_open_files() -> Vec<PathBuf> {
-    let queue_path = pending_open_file_path();
-    if !queue_path.exists() {
-        return Vec::new();
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut push_from_content = |content: &str| {
+        for line in content.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(line);
+            if p.is_file() && seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+    };
+
+    // 1. Drain race-free per-handoff queue directory
+    let dir = pending_open_dir_path();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("txt"))
+            .collect();
+        files.sort();
+        for f in files {
+            if let Ok(content) = fs::read_to_string(&f) {
+                push_from_content(&content);
+            }
+            let _ = fs::remove_file(&f);
+        }
     }
-    let content = fs::read_to_string(&queue_path).unwrap_or_default();
-    let _ = fs::remove_file(&queue_path);
-    content
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .collect()
+
+    // 2. Drain legacy pending_open.txt if present
+    let queue_path = pending_open_file_path();
+    if queue_path.is_file() {
+        if let Ok(content) = fs::read_to_string(&queue_path) {
+            push_from_content(&content);
+        }
+        let _ = fs::remove_file(&queue_path);
+    }
+
+    out
 }
 
 pub fn list_library() -> Vec<LibraryEntry> {
@@ -145,7 +179,7 @@ pub fn list_library() -> Vec<LibraryEntry> {
         let has_cover = proj
             .steps
             .iter()
-            .any(|s| Project::resolve_screenshot_path(&dir, s).is_some_and(|p| p.exists()));
+            .any(|s| Project::has_screenshot_fast(&dir, s));
         let updated_label = proj.updated_at.format("%d-%m-%Y %H:%M").to_string();
 
         let language = proj.effective_language().to_string();
@@ -179,13 +213,19 @@ pub fn create_new_guide_localized(
     branding: BrandingConfig,
     lang: &str,
 ) -> Result<(Project, PathBuf), String> {
-    let stamp = Local::now().format("%Y%m%d_%H%M%S");
-    let slug = slugify(title);
     let mut proj = Project::new_localized(title, branding, lang);
-    let short_id = &proj.id[..6];
-    let dir = library_root_dir().join(format!("{slug}_{stamp}_{short_id}"));
+    let dir = reserve_new_guide_dir(&proj);
     proj.save_to_dir(&dir)?;
     Ok((proj, dir))
+}
+
+/// Computes a fresh unique directory path inside `library_root_dir()` WITHOUT creating
+/// an empty ghost folder on disk until the guide is actually recorded or saved.
+pub fn reserve_new_guide_dir(proj: &Project) -> PathBuf {
+    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let slug = slugify(&proj.title);
+    let short_id = &proj.id[..proj.id.len().min(6)];
+    library_root_dir().join(format!("{slug}_{stamp}_{short_id}"))
 }
 
 pub fn load_guide_by_dir_name(dir_name: &str) -> Result<(Project, PathBuf), String> {

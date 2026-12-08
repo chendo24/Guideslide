@@ -9,13 +9,15 @@ pub struct FontSet {
     pub regular: Option<Font>,
     pub bold: Option<Font>,
     pub fallback: Option<Font>,
-    pub extra_fallbacks: Vec<Font>,
+    /// Lazy-loaded CJK/Indic fallback fonts (~50 MB): only read from disk if a rendered string
+    /// actually contains characters missing from `regular`, `bold`, and `fallback`!
+    extra_fallbacks: OnceLock<Vec<Font>>,
 }
 
 static GLOBAL_FONT_SET: OnceLock<FontSet> = OnceLock::new();
 
 impl FontSet {
-    /// Returns a process-wide cached `FontSet` (avoids re-reading ~4 MB of TTFs on every export).
+    /// Returns a process-wide cached `FontSet` (avoids re-reading TTFs on every export).
     pub fn global() -> &'static Self {
         GLOBAL_FONT_SET.get_or_init(Self::load)
     }
@@ -44,27 +46,33 @@ impl FontSet {
         let regular = load_first_font(reg_paths);
         let bold = load_first_font(bold_paths).or_else(|| load_first_font(reg_paths));
         let fallback = load_first_font(fb_paths);
-        let extra_paths: &[&str] = &[
-            r"C:\Windows\Fonts\msyh.ttc",
-            r"C:\Windows\Fonts\meiryo.ttc",
-            r"C:\Windows\Fonts\malgun.ttf",
-            r"C:\Windows\Fonts\Nirmala.ttf",
-            r"C:\Windows\Fonts\simsun.ttc",
-        ];
-        let mut extra_fallbacks = Vec::new();
-        for p in extra_paths {
-            if let Ok(bytes) = fs::read(p) {
-                if let Ok(f) = Font::from_bytes(bytes, FontSettings::default()) {
-                    extra_fallbacks.push(f);
-                }
-            }
-        }
         Self {
             regular,
             bold,
             fallback,
-            extra_fallbacks,
+            extra_fallbacks: OnceLock::new(),
         }
+    }
+
+    fn extra_fallbacks(&self) -> &[Font] {
+        self.extra_fallbacks.get_or_init(|| {
+            let extra_paths: &[&str] = &[
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\meiryo.ttc",
+                r"C:\Windows\Fonts\malgun.ttf",
+                r"C:\Windows\Fonts\Nirmala.ttf",
+                r"C:\Windows\Fonts\simsun.ttc",
+            ];
+            let mut loaded = Vec::new();
+            for p in extra_paths {
+                if let Ok(bytes) = fs::read(p) {
+                    if let Ok(f) = Font::from_bytes(bytes, FontSettings::default()) {
+                        loaded.push(f);
+                    }
+                }
+            }
+            loaded
+        })
     }
 
     pub fn pick(&self, bold: bool) -> Option<&Font> {
@@ -87,14 +95,14 @@ impl FontSet {
                 return Some((fb, ch));
             }
         }
-        for fb in &self.extra_fallbacks {
-            if fb.lookup_glyph_index(ch) != 0 {
-                return Some((fb, ch));
-            }
-        }
         if let Some(ascii_fb) = ascii_fallback_char(ch) {
             if primary.lookup_glyph_index(ascii_fb) != 0 {
                 return Some((primary, ascii_fb));
+            }
+        }
+        for fb in self.extra_fallbacks() {
+            if fb.lookup_glyph_index(ch) != 0 {
+                return Some((fb, ch));
             }
         }
         None

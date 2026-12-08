@@ -1744,76 +1744,6 @@ impl Default for BrandingConfig {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum BuiltInModelPreset {
-    Qwen05B,
-    Qwen15B,
-    Qwen3B,
-}
-
-#[allow(dead_code)]
-impl BuiltInModelPreset {
-    pub fn label(&self) -> &'static str {
-        match self {
-            BuiltInModelPreset::Qwen05B => "Snel & licht (~400 MB)",
-            BuiltInModelPreset::Qwen15B => "Aanbevolen · Mooi Nederlands (~1,1 GB)",
-            BuiltInModelPreset::Qwen3B => "Extra slim & grondig (~2,0 GB)",
-        }
-    }
-
-    pub fn filename(&self) -> &'static str {
-        match self {
-            BuiltInModelPreset::Qwen05B => "qwen2.5-0.5b-instruct-q4_0.gguf",
-            // Q4_K_M unlocks Candle 0.11 repack_x86 AVX2/AVX-VNNI/AVX-512-VNNI tiled kernels (4-10x faster!)
-            BuiltInModelPreset::Qwen15B => "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            BuiltInModelPreset::Qwen3B => "qwen2.5-3b-instruct-q4_k_m.gguf",
-        }
-    }
-
-    pub fn download_url(&self) -> &'static str {
-        match self {
-            BuiltInModelPreset::Qwen05B => {
-                "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf"
-            }
-            BuiltInModelPreset::Qwen15B => {
-                "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"
-            }
-            BuiltInModelPreset::Qwen3B => {
-                "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf"
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AiConfig {
-    #[serde(default = "default_builtin_preset")]
-    pub builtin_preset: BuiltInModelPreset,
-    #[serde(default = "default_ai_tone")]
-    pub tone: String,
-    /// Optional global writing guidance applied across all manuals (audience, terminology, style).
-    #[serde(default)]
-    pub custom_instructions: String,
-}
-
-fn default_builtin_preset() -> BuiltInModelPreset {
-    BuiltInModelPreset::Qwen15B
-}
-
-fn default_ai_tone() -> String {
-    "Vriendelijk (je/jij)".to_string()
-}
-
-impl Default for AiConfig {
-    fn default() -> Self {
-        Self {
-            builtin_preset: BuiltInModelPreset::Qwen15B,
-            tone: default_ai_tone(),
-            custom_instructions: String::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Mp4Quality {
     Standard720p,
     #[serde(alias = "Ultra1080p60")]
@@ -1877,11 +1807,8 @@ pub struct AppSettings {
     pub branding: BrandingConfig,
     pub profiles: Vec<StyleProfile>,
     pub active_profile_id: String,
-    pub ai: AiConfig,
     pub default_crop_mode: CropMode,
     pub capture_shortcuts: bool,
-    /// Explicit user permission for screen/click recording (required before installing Windows hooks).
-    pub recording_consent_given: bool,
     /// Optional keyboard/typing recognition during recording (when false, zero keyboard hook is registered).
     pub capture_typing: bool,
     pub dark_mode: bool,
@@ -1889,7 +1816,7 @@ pub struct AppSettings {
     pub mp4_quality: Mp4Quality,
     pub video_pace: VideoPace,
     pub auto_check_updates: bool,
-    /// UI & AI language preference: `"auto"` (detect Windows OS language) or one of the 20 ISO codes.
+    /// UI & capture language preference: `"auto"` (detect Windows OS language) or one of the 20 ISO codes.
     pub language: String,
 }
 
@@ -1909,10 +1836,8 @@ impl Default for AppSettings {
             branding,
             profiles: vec![default_profile],
             active_profile_id: "default".to_string(),
-            ai: AiConfig::default(),
             default_crop_mode: CropMode::SmartZoom,
             capture_shortcuts: true,
-            recording_consent_given: false,
             capture_typing: true,
             dark_mode: false,
             ui_theme_v3: true,
@@ -1954,6 +1879,10 @@ impl AppSettings {
     fn config_path() -> Option<PathBuf> {
         directories::ProjectDirs::from("nl", "Guideslide", "Guideslide")
             .map(|d| d.config_dir().join("settings.json"))
+    }
+
+    pub fn settings_file_exists() -> bool {
+        Self::config_path().is_some_and(|p| p.is_file())
     }
 
     pub fn load() -> Self {
@@ -2288,9 +2217,6 @@ pub struct Project {
     /// Empty in legacy saved projects (defaults to `"nl"` for backwards compatibility).
     #[serde(default)]
     pub language: String,
-    /// Optional per-manual context/goal/audience to steer the local AI writing assistant.
-    #[serde(default)]
-    pub ai_context: String,
     #[serde(default = "default_timestamp")]
     pub created_at: DateTime<Local>,
     #[serde(default = "default_timestamp")]
@@ -2477,7 +2403,6 @@ impl Project {
             subtitle: subtitle.to_string(),
             introduction: introduction.to_string(),
             language: base.to_string(),
-            ai_context: String::new(),
             created_at: now,
             updated_at: now,
             steps: Vec::new(),
@@ -2598,6 +2523,32 @@ impl Project {
 
     pub fn export_strings(&self) -> ExportStrings {
         ExportStrings::for_language(self.effective_language())
+    }
+
+    /// Fast lexical check (zero `fs::canonicalize`) used during library listing to check
+    /// whether a step's screenshot exists on disk safely inside `project_dir`.
+    pub fn has_screenshot_fast(project_dir: &Path, step: &Step) -> bool {
+        let Some(rel) = step.screenshot_file.as_deref().map(str::trim) else {
+            return false;
+        };
+        if rel.is_empty() {
+            return false;
+        }
+        let normalized = rel.replace('\\', "/");
+        let p = Path::new(&normalized);
+        if p.is_absolute()
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return false;
+        }
+        project_dir.join(&normalized).is_file()
     }
 
     /// Resolve screenshot path against a project base directory (cross-platform `/` & `\` safe).
@@ -2736,5 +2687,38 @@ mod tests {
         assert!(proj.steps[1].description.contains("depuis 'Downloads' vers 'Documents'"));
         assert!(proj.steps[2].title.contains("Copier '484039'"));
         assert_eq!(proj.export_strings().step_upper, "ÉTAPE");
+    }
+
+    #[test]
+    fn legacy_v08_settings_and_project_json_deserialize_cleanly() {
+        let legacy_settings = r#"{
+            "ai": {
+                "builtin_preset": "Qwen15B",
+                "tone": "Zakelijk (u)",
+                "custom_instructions": "Gebruik altijd klantportaal."
+            },
+            "recording_consent_given": true,
+            "capture_typing": false,
+            "capture_shortcuts": true,
+            "dark_mode": true,
+            "language": "en"
+        }"#;
+        let parsed_settings: AppSettings = serde_json::from_str(legacy_settings).unwrap();
+        assert!(!parsed_settings.capture_typing);
+        assert!(parsed_settings.capture_shortcuts);
+        assert!(parsed_settings.dark_mode);
+        assert_eq!(parsed_settings.language, "en");
+
+        let legacy_project = r#"{
+            "id": "legacy-123",
+            "title": "Oude Handleiding",
+            "ai_context": "Oude AI instructies",
+            "language": "nl",
+            "steps": []
+        }"#;
+        let parsed_proj: Project = serde_json::from_str(legacy_project).unwrap();
+        assert_eq!(parsed_proj.id, "legacy-123");
+        assert_eq!(parsed_proj.title, "Oude Handleiding");
+        assert_eq!(parsed_proj.effective_language(), "nl");
     }
 }

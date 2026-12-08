@@ -1,7 +1,8 @@
 /* ============================================================================
-   GUIDESLIDE — Living Document Frontend Controller
-   Zero duplicate settings, draft-safe Instellingen, pointer-captured media
-   canvas, aspect-accurate crops, multi-step save queue. 100% local.
+   GUIDESLIDE v0.9 — Living Document Frontend Controller
+   100% local click/Windows capture studio with Windows OCR Foto-controle &
+   single-step button recognition, WCAG-aware theming, WAI-ARIA toolbar/tabs,
+   rAF-coalesced canvas overlays, key-reconciled lists & instant save queue.
    ============================================================================ */
 
 const state = {
@@ -11,14 +12,13 @@ const state = {
   settings: null,
   settingsDraft: null,
   library: [],
+  librarySort: 'newest',
   recording: false,
   paused: false,
-  aiInstalled: false,
-  aiInstalledPresets: [],
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.8.1',
+  appVersion: '0.9.0',
   installModeLabel: '',
   isMsix: false,
   isElevated: false,
@@ -38,21 +38,29 @@ const state = {
   lastRenderedStepId: null,
   lastSelectedStepIdx: 0,
   cancellingProgress: false,
+  progressWasOpen: false,
   editingOverview: false,
   railCollapsed: false,
   railOverlayOpen: false,
 
   tool: 'move',          // 'move' | 'box' | 'blur'
   imgRev: 1,
+  logoRev: 1,
+  lastLogoSig: '',
   draggingStepId: null,
+  draggingZoom: false,
+  recognizingStepId: null,
   blurDrag: null,
   boxDrag: null,
   panDrag: null,
   arrowDrag: null,
+  userPannedSteps: new Set(),
   pendingConfirm: null,
   lastRecordedLabel: '',
   outlineSignature: '',
   stageLoadToken: 0,
+  rafOverlayId: 0,
+  pendingOverlayArgs: null,
   bootReady: false,
   stoppingRecording: false,
 };
@@ -79,11 +87,25 @@ function kindLabel(kind) {
   return entry ? t(entry[0], entry[1]) : kind;
 }
 
+function formatAppCrumb(appName) {
+  const clean = (appName || '').trim();
+  if (!clean) return '';
+  const low = clean.toLowerCase();
+  if (low === 'taakbalk') return 'op de Taakbalk';
+  if (low === 'bureaublad') return 'op het Bureaublad';
+  if (low === 'taskbar' || low === 'desktop') return `on ${clean}`;
+  return `in ${clean}`;
+}
+
+/* --- Bounded Decoded Image Preload Cache (cap 12 for low 4K RAM footprint) --- */
 const preloadedShots = new Map();
+const MAX_PRELOADED_SHOTS = 12;
 
 function setPreloadedShot(url, loader) {
   if (!url) return;
-  if (!preloadedShots.has(url) && preloadedShots.size >= 40) {
+  if (preloadedShots.has(url)) {
+    preloadedShots.delete(url);
+  } else if (preloadedShots.size >= MAX_PRELOADED_SHOTS) {
     const firstKey = preloadedShots.keys().next().value;
     if (firstKey) preloadedShots.delete(firstKey);
   }
@@ -106,7 +128,6 @@ function preloadShot(url) {
   if (!url || preloadedShots.has(url)) return;
   const loader = new Image();
   loader.decoding = 'async';
-  // Deprioritize hidden adjacent slides so they never compete with the active hero image
   loader.fetchPriority = 'low';
   loader.src = url;
   const markReady = () => setPreloadedShot(url, loader);
@@ -135,9 +156,13 @@ function dismissBootOverlay() {
 function setStopButtonBusy(busy) {
   state.stoppingRecording = Boolean(busy);
   const btn = document.getElementById('btnRecStop');
+  const shotBtn = document.getElementById('btnRecShot');
+  const pauseBtn = document.getElementById('btnRecPause');
   const icon = document.getElementById('recStopIcon');
   const spin = document.getElementById('recStopSpinner');
   const lbl = document.getElementById('recStopLabel');
+  if (shotBtn) shotBtn.disabled = state.stoppingRecording;
+  if (pauseBtn) pauseBtn.disabled = state.stoppingRecording;
   if (!btn) return;
   btn.disabled = state.stoppingRecording;
   btn.setAttribute('aria-busy', state.stoppingRecording ? 'true' : 'false');
@@ -177,13 +202,14 @@ function setStageLoading(loading, step) {
     if (marker) marker.hidden = true;
     if (dragSvg) {
       dragSvg.style.display = 'none';
+      dragSvg.dataset.sig = '';
       dragSvg.innerHTML = '';
     }
     if (fieldBox) fieldBox.hidden = true;
   }
 }
 
-function wireProgressiveImg(imgEl, wrapperEl) {
+function wireProgressiveImg(imgEl, wrapperEl, onErrorFallback) {
   if (!imgEl || !wrapperEl) return;
   if (imgEl.complete && imgEl.naturalWidth > 0) {
     wrapperEl.classList.remove('is-loading');
@@ -192,7 +218,14 @@ function wireProgressiveImg(imgEl, wrapperEl) {
   wrapperEl.classList.add('is-loading');
   const done = () => wrapperEl.classList.remove('is-loading');
   imgEl.addEventListener('load', done, { once: true });
-  imgEl.addEventListener('error', done, { once: true });
+  imgEl.addEventListener(
+    'error',
+    () => {
+      done();
+      if (typeof onErrorFallback === 'function') onErrorFallback();
+    },
+    { once: true }
+  );
 }
 
 function prefetchAdjacentShots(steps, idx) {
@@ -202,25 +235,6 @@ function prefetchAdjacentShots(steps, idx) {
       preloadShot(stepShotUrl(neighbor, false));
     }
   }
-}
-
-const KIND_LABELS = {
-  LeftClick: 'Klik',
-  RightClick: 'Rechtsklik',
-  DoubleClick: 'Dubbelklik',
-  DragDrop: 'Slepen',
-  TypeText: 'Typen',
-  Shortcut: 'Sneltoets',
-  ManualNote: 'Notitie',
-};
-
-const TONE_PRESETS = ['Vriendelijk (je/jij)', 'Zakelijk (u)', 'Kort & bondig'];
-
-function normalizeToneValue(raw) {
-  const low = (raw || '').toLowerCase();
-  if (low.includes('zakelijk') || low.includes('(u)')) return 'Zakelijk (u)';
-  if (low.includes('kort') || low.includes('bondig')) return 'Kort & bondig';
-  return 'Vriendelijk (je/jij)';
 }
 
 const SUPPORTS_FIELD_SIZING = Boolean(window.CSS?.supports?.('field-sizing', 'content'));
@@ -273,7 +287,7 @@ function openDialogSafe(dlg) {
   dlg.showModal();
 }
 
-async function closeDialogAnimated(dialog) {
+async function closeDialogAnimated(dialog, returnValue = '') {
   if (!dialog || !dialog.open) return;
   if (!supportsTopLayerExit()) {
     dialog.setAttribute('data-closing', '');
@@ -287,20 +301,26 @@ async function closeDialogAnimated(dialog) {
     if (!dialog.hasAttribute('data-closing')) return;
     dialog.removeAttribute('data-closing');
   }
-  dialog.close();
+  dialog.close(returnValue);
 }
 
 function hidePopoverSafe(id) {
   const el = document.getElementById(id);
-  if (el && typeof el.hidePopover === 'function') {
+  if (!el) return;
+  if (typeof el.hidePopover === 'function') {
     try { el.hidePopover(); } catch (_) {}
+  } else {
+    el.hidden = true;
   }
 }
 
 function showPopoverSafe(id) {
   const el = document.getElementById(id);
-  if (el && typeof el.showPopover === 'function') {
+  if (!el) return;
+  if (typeof el.showPopover === 'function') {
     try { el.showPopover(); } catch (_) {}
+  } else {
+    el.hidden = false;
   }
 }
 
@@ -313,12 +333,17 @@ function wireDialogs() {
   document.querySelectorAll('dialog').forEach((dlg) => {
     dlg.addEventListener('cancel', (ev) => {
       ev.preventDefault();
-      closeDialogAnimated(dlg);
+      closeDialogAnimated(dlg, 'cancel');
     });
     dlg.addEventListener('close', () => {
+      const result = dlg.returnValue;
       dlg.returnValue = '';
-      if (dlg.id === 'settingsDialog' && state.settingsDraft) {
-        // Revert any live accent or language preview if the user cancelled/dismissed without saving
+      if (dlg.id === 'confirmDialog') {
+        const fn = result === 'confirm' ? state.pendingConfirm : null;
+        state.pendingConfirm = null;
+        if (fn) fn();
+      } else if (dlg.id === 'settingsDialog' && state.settingsDraft) {
+        // Revert any live accent or language preview if cancelled/dismissed without saving
         state.settingsDraft = null;
         applyBrandingAndTheme();
         renderAll();
@@ -332,7 +357,7 @@ function wireDialogs() {
       });
       dlg.addEventListener('pointerup', (e) => {
         if (pressedOutside && outsideDialog(e, dlg)) {
-          closeDialogAnimated(dlg);
+          closeDialogAnimated(dlg, 'dismiss');
         }
         pressedOutside = false;
       });
@@ -342,7 +367,7 @@ function wireDialogs() {
   document.querySelectorAll('[data-close-dialog]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const dlg = document.getElementById(btn.dataset.closeDialog);
-      closeDialogAnimated(dlg);
+      closeDialogAnimated(dlg, 'cancel');
     });
   });
 }
@@ -399,13 +424,20 @@ function syncActiveStepIdToBackend() {
   }
 }
 
+function computeLogoSignature(settings) {
+  if (!settings) return '';
+  const list = getProfilesList(settings);
+  return `${settings.active_profile_id || ''}|` + list.map((p) => `${p.id}:${p.branding?.logo_path || ''}:${p.branding?.logo_source_name || ''}`).join(';');
+}
+
 /* --- Rust -> JS Event Receiver --- */
 window.__gs_receive = function (msg) {
   const { type, data } = msg;
   switch (type) {
     case 'drag_hover': {
-      const ov = document.getElementById('dropOverlay');
-      if (ov) ov.hidden = !data?.active || state.recording;
+      const show = Boolean(data?.active) && !state.recording;
+      if (show) showPopoverSafe('dropOverlay');
+      else hidePopoverSafe('dropOverlay');
       break;
     }
     case 'state': {
@@ -422,8 +454,6 @@ window.__gs_receive = function (msg) {
       state.library = data.library || [];
       state.recording = Boolean(data.recording);
       state.paused = Boolean(data.paused);
-      state.aiInstalled = Boolean(data.ai_installed);
-      state.aiInstalledPresets = data.ai_installed_presets || [];
       state.canUndo = Boolean(data.can_undo);
       state.canRedo = Boolean(data.can_redo);
       if (data.app_version) state.appVersion = data.app_version;
@@ -436,6 +466,12 @@ window.__gs_receive = function (msg) {
       if (data.detected_system_language) state.detectedSystemLanguage = data.detected_system_language;
       state.imgRev++;
 
+      const nextLogoSig = computeLogoSignature(state.settings);
+      if (nextLogoSig !== state.lastLogoSig) {
+        state.lastLogoSig = nextLogoSig;
+        state.logoRev++;
+      }
+
       if (switchedProject) {
         cancelAllPendingSaves();
         state.forceSyncInputs = true;
@@ -443,14 +479,20 @@ window.__gs_receive = function (msg) {
         state.selectedStepId = null;
         state.lastSelectedStepIdx = 0;
         state.outlineSignature = '';
+        state.recognizingStepId = null;
+        state.userPannedSteps.clear();
         preloadedShots.clear();
+        if (state.library.length === 0 && !(state.project?.steps?.length)) {
+          state.view = 'library';
+        }
       } else if (backendForceSync) {
         cancelAllPendingSaves();
         state.forceSyncInputs = true;
+        state.recognizingStepId = null;
       } else {
-        // Re-apply in-flight unsaved edits so background state pushes (update check, AI install) never revert typing!
         reapplyPendingEditsToProject();
       }
+
       if (!prevRecording && state.recording) {
         setStopButtonBusy(false);
         dismissBootOverlay();
@@ -460,7 +502,7 @@ window.__gs_receive = function (msg) {
         const recLastEl = document.getElementById('recLast');
         if (recLastEl) {
           recLastEl.classList.remove('is-elevated');
-          recLastEl.textContent = t('rec_hint', "Klik op het scherm om dia's vast te leggen");
+          recLastEl.textContent = t('rec_click_hint', "Klik op het scherm om dia's vast te leggen");
         }
       } else if (prevRecording && !state.recording) {
         setStopButtonBusy(false);
@@ -469,8 +511,6 @@ window.__gs_receive = function (msg) {
         setStopButtonBusy(false);
       }
 
-      // If Settings modal is currently open, preserve user's unsaved draft fields while
-      // updating brand files & installed AI state that changed on disk!
       if (state.settingsDraft && document.getElementById('settingsDialog')?.open) {
         mergeExternalSettingsIntoDraft(state.settingsDraft, state.settings, prevSettings);
       }
@@ -533,8 +573,6 @@ window.__gs_receive = function (msg) {
         openSettingsModal(data.stab || 'branding');
       } else if (data.modal === 'translate') {
         openTranslateDialog();
-      } else if (data.popover === 'ai') {
-        requestAnimationFrame(() => showPopoverSafe('aiPopover'));
       } else if (data.open_select) {
         requestAnimationFrame(() => {
           const selEl = document.getElementById(data.open_select);
@@ -584,7 +622,7 @@ window.__gs_receive = function (msg) {
           ]
         : [];
       const extraMsg = state.isMsix
-        ? `${baseSummary} '${appName}' draait met beheerdersrechten, waardoor Windows klikken daarop blokkeert. Gebruik de cameraknop (📷) in de opnamebalk of open GuideSlide via Start → rechtermuisknop → 'Als administrator uitvoeren'.`
+        ? `${baseSummary} '${appName}' draait met beheerdersrechten, waardoor Windows klikken daarop blokkeert. Gebruik de cameraknop in de opnamebalk of open GuideSlide via Start → rechtermuisknop → 'Als administrator uitvoeren'.`
         : `${baseSummary} '${appName}' draait met beheerdersrechten, waardoor Windows automatische klikken blokkeert. Wil je ook klikken in dit venster opnemen?`;
       showToast('info', 'Beheervenster herkend tijdens opname', extraMsg, actions, { duration: 13000 });
       break;
@@ -604,12 +642,14 @@ window.__gs_receive = function (msg) {
       showToast('success', `${data.label} ${t('saved_suffix', 'opgeslagen')}`, data.path, actions);
       break;
     }
-    case 'ai_install_done':
-      hideProgress();
-      showToast('success', 'Schrijfhulp klaar!', data.message);
-      break;
     case 'toast':
-      if (data.clear_progress) hideProgress();
+      if (data.clear_progress) {
+        hideProgress();
+        if (state.recognizingStepId) {
+          state.recognizingStepId = null;
+          syncRecognizeButtonState();
+        }
+      }
       showToast(data.kind || 'info', data.title || '', data.message || '');
       break;
     case 'update_status':
@@ -631,7 +671,7 @@ window.__gs_receive = function (msg) {
           'Er staat een nieuwe versie van GuideSlide klaar met verbeteringen.',
           [
             {
-              label: 'Nu bijwerken',
+              label: t('update_now', 'Nu bijwerken'),
               onClick: () => {
                 flushAllPendingSaves();
                 sendIpc('install_update');
@@ -647,30 +687,23 @@ window.__gs_receive = function (msg) {
       }
       break;
     case 'error':
-      if (data.clear_progress !== false) hideProgress();
+      if (data.clear_progress !== false) {
+        hideProgress();
+        if (state.recognizingStepId) {
+          state.recognizingStepId = null;
+          syncRecognizeButtonState();
+        }
+      }
       showToast('error', 'Melding', data.message || 'Er ging iets mis.');
-      break;
-    case 'require_recording_consent':
-      openRecordingConsentDialog(Boolean(data.new_guide));
       break;
     case 'settings_bundle_done':
       handleSettingsBundleDone(data);
       break;
+    case 'brand_action_done':
+      handleBrandActionDone(data);
+      break;
   }
 };
-
-function openRecordingConsentDialog(newGuide) {
-  const dlg = document.getElementById('consentDialog');
-  if (!dlg) return;
-  dlg.dataset.newGuide = newGuide ? '1' : '0';
-  const cbScreen = document.getElementById('consentScreenClicks');
-  const cbTyping = document.getElementById('consentTyping');
-  const btnAllow = document.getElementById('btnConsentAllow');
-  if (cbScreen) cbScreen.checked = false;
-  if (cbTyping) cbTyping.checked = state.settings?.capture_typing !== false;
-  if (btnAllow) btnAllow.disabled = true;
-  openDialogSafe(dlg);
-}
 
 function getProfilesList(s) {
   if (!s) return [];
@@ -706,7 +739,6 @@ function mergeExternalSettingsIntoDraft(draft, fresh, prevSaved) {
     if (!prev) return cloneJson(fp);
     const merged = cloneJson(prev);
     const prevDisk = prevSavedById.get(fp.id);
-    // Refresh disk-backed template/logo files while preserving unsaved draft edits (name/company/accent/numbers)!
     merged.branding.logo_path = fp.branding.logo_path;
     merged.branding.logo_source_name = fp.branding.logo_source_name;
     merged.branding.docx_template_path = fp.branding.docx_template_path;
@@ -715,7 +747,6 @@ function mergeExternalSettingsIntoDraft(draft, fresh, prevSaved) {
     merged.branding.pptx_source_name = fp.branding.pptx_source_name;
     merged.branding.template_source_name = fp.branding.template_source_name;
     merged.branding.font_name = fp.branding.font_name;
-    // Only pull accent_color from disk if disk actually changed (e.g. brand file import extracted a new color)
     const diskColorChanged =
       !prevDisk ||
       JSON.stringify(prevDisk.branding?.accent_color) !== JSON.stringify(fp.branding?.accent_color);
@@ -725,16 +756,10 @@ function mergeExternalSettingsIntoDraft(draft, fresh, prevSaved) {
     return merged;
   });
 
-  // Keep user's selected draft profile unless a brand-new profile was just created or the draft one was deleted!
   if (hadNewProfileAdded || !draft.profiles.some((p) => p.id === prevDraftActiveId)) {
     draft.active_profile_id = fresh.active_profile_id;
   }
   syncActiveProfileBranding(draft);
-  const diskAiPresetChanged =
-    prevDisk && fresh.ai?.builtin_preset && prevDisk.ai?.builtin_preset !== fresh.ai.builtin_preset;
-  if (diskAiPresetChanged && state.aiInstalledPresets.includes(fresh.ai.builtin_preset)) {
-    draft.ai.builtin_preset = fresh.ai.builtin_preset;
-  }
 }
 
 function ensureSelectionValid() {
@@ -772,12 +797,29 @@ function resolveActiveLangForUi() {
   return pref;
 }
 
+/* --- WCAG 2.1 Relative Luminance & Contrast Helpers --- */
+function srgbToLinear(c8) {
+  const s = Math.min(255, Math.max(0, c8)) / 255;
+  return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+}
+
+function relativeLuminance(r, g, b) {
+  return 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
+}
+
+function contrastRatio(lum1, lum2) {
+  const hi = Math.max(lum1, lum2);
+  const lo = Math.min(lum1, lum2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
 function applyBrandingAndTheme() {
   const activeSettings = state.settingsDraft || state.settings;
   if (!activeSettings) return;
   const root = document.documentElement;
   const dark = Boolean(state.settings?.dark_mode);
   root.dataset.theme = dark ? 'dark' : 'light';
+  root.style.colorScheme = dark ? 'dark' : 'light';
 
   const activeProf = getActiveProfile(activeSettings);
   const [r, g, b] = activeProf?.branding?.accent_color || activeSettings.branding?.accent_color || [43, 89, 240];
@@ -785,33 +827,81 @@ function applyBrandingAndTheme() {
   root.style.setProperty('--accent-g', g);
   root.style.setProperty('--accent-b', b);
 
-  // Dark-mode readable accent foreground (prevents ink-black #1c1917 or deep blue from becoming invisible on #252321!)
+  // Accessible ink color for text/numbers rendered directly on `--accent` circles & badges
+  const accentLum = relativeLuminance(r, g, b);
+  root.style.setProperty('--accent-ink', accentLum > 0.42 ? '#191715' : '#ffffff');
+
+  // WCAG-contrast-safe `--accent-ui` foreground on dark (#252321) and light (#ffffff) surfaces
+  let ur = r;
+  let ug = g;
+  let ub = b;
   if (dark) {
-    const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-    if (lum < 0.36) {
-      const lift = lum < 0.12 ? 0.72 : 0.42;
-      const lr = Math.round(r + (255 - r) * lift);
-      const lg = Math.round(g + (255 - g) * lift);
-      const lb = Math.round(b + (255 - b) * lift);
-      root.style.setProperty('--accent-ui-r', lr);
-      root.style.setProperty('--accent-ui-g', lg);
-      root.style.setProperty('--accent-ui-b', lb);
-    } else {
-      root.style.setProperty('--accent-ui-r', r);
-      root.style.setProperty('--accent-ui-g', g);
-      root.style.setProperty('--accent-ui-b', b);
+    const darkSurfaceLum = relativeLuminance(37, 35, 33);
+    for (let step = 0; step < 12 && contrastRatio(relativeLuminance(ur, ug, ub), darkSurfaceLum) < 4.6; step++) {
+      ur = Math.round(ur + (255 - ur) * 0.22);
+      ug = Math.round(ug + (255 - ug) * 0.22);
+      ub = Math.round(ub + (255 - ub) * 0.22);
     }
   } else {
-    root.style.setProperty('--accent-ui-r', r);
-    root.style.setProperty('--accent-ui-g', g);
-    root.style.setProperty('--accent-ui-b', b);
+    const lightSurfaceLum = 1.0;
+    for (let step = 0; step < 10 && contrastRatio(relativeLuminance(ur, ug, ub), lightSurfaceLum) < 3.2; step++) {
+      ur = Math.round(ur * 0.84);
+      ug = Math.round(ug * 0.84);
+      ub = Math.round(ub * 0.84);
+    }
   }
+  root.style.setProperty('--accent-ui-r', ur);
+  root.style.setProperty('--accent-ui-g', ug);
+  root.style.setProperty('--accent-ui-b', ub);
 
-  document.getElementById('btnThemeLight').classList.toggle('active', !dark);
-  document.getElementById('btnThemeDark').classList.toggle('active', dark);
+  const btnLight = document.getElementById('btnThemeLight');
+  const btnDark = document.getElementById('btnThemeDark');
+  if (btnLight) {
+    btnLight.classList.toggle('active', !dark);
+    btnLight.setAttribute('aria-pressed', !dark ? 'true' : 'false');
+  }
+  if (btnDark) {
+    btnDark.classList.toggle('active', dark);
+    btnDark.setAttribute('aria-pressed', dark ? 'true' : 'false');
+  }
 
   if (window.GS_I18N) {
     window.GS_I18N.applyDomTranslations(resolveActiveLangForUi(), state.detectedSystemLanguage);
+  }
+}
+
+function syncPhotoCheckBadge() {
+  const badge = document.getElementById('photoCheckBadge');
+  const btn = document.getElementById('btnPhotoCheck');
+  const steps = state.project?.steps || [];
+  const warnCount = steps.filter((s) => s.flagged_misclick || (s.check_note && s.check_note.trim())).length;
+  if (badge) {
+    badge.hidden = warnCount === 0;
+    badge.textContent = String(warnCount);
+  }
+  if (btn) {
+    btn.disabled = steps.length === 0;
+  }
+}
+
+function syncRecognizeButtonState() {
+  const btn = document.getElementById('btnRecognizeBtn');
+  if (!btn) return;
+  const sel = getSelectedStep();
+  if (!sel || !sel.step.screenshot_file || sel.step.kind === 'TypeText') {
+    btn.hidden = true;
+    btn.disabled = false;
+    return;
+  }
+  btn.hidden = false;
+  const busy = state.recognizingStepId === sel.step.id;
+  btn.disabled = busy;
+  btn.setAttribute('aria-busy', busy ? 'true' : 'false');
+  const span = btn.querySelector('span');
+  if (span) {
+    span.textContent = busy
+      ? t('recognize_btn_busy', 'Herkennen…')
+      : t('recognize_btn', 'Knop herkennen');
   }
 }
 
@@ -830,10 +920,9 @@ function renderAll() {
   if ((state.forceSyncInputs || document.activeElement !== titleInput) && state.project) {
     titleInput.value = state.project.title || '';
   }
-  setValSafe('popAiContext', state.project?.ai_context || '');
   document.getElementById('libCountChip').textContent = state.library.length;
 
-  syncAiMenuState();
+  syncPhotoCheckBadge();
   syncGuideLanguageIndicators();
   syncHistoryButtons();
   renderUpdateIndicators();
@@ -850,7 +939,6 @@ function renderAll() {
     syncSettingsDialogValues();
   }
   if (document.getElementById('translateDialog')?.open) {
-    syncTranslateDialogAiState();
     syncTranslateDialogCta();
   }
   syncExportDialogValues();
@@ -864,49 +952,12 @@ function renderUpdateIndicators() {
   const toggleDot = document.getElementById('railToggleUpdateDot');
   const tabDot = document.getElementById('tabUpdateDot');
   if (railBtn) railBtn.hidden = !avail;
-  if (railLbl && avail) railLbl.textContent = `Update v${ver} ${t('update_avail_short', 'Update beschikbaar').split(' ').slice(-1)[0] || ''}`.trim();
+  if (railLbl && avail) {
+    const base = t('update_avail_short', 'Update beschikbaar');
+    railLbl.textContent = ver ? `${base} (v${ver})` : base;
+  }
   if (toggleDot) toggleDot.hidden = !avail;
   if (tabDot) tabDot.hidden = !avail;
-}
-
-function syncAiMenuState() {
-  const preset = state.settings?.ai?.builtin_preset || 'Qwen15B';
-  const aiReady = state.aiInstalledPresets.includes(preset);
-  document.getElementById('aiStatusDot').classList.toggle('ready', aiReady);
-
-  const popStatus = document.getElementById('popAiStatus');
-  popStatus.classList.toggle('ready', aiReady);
-  popStatus.textContent = aiReady
-    ? t('ai_ready', 'Klaar op deze pc')
-    : t('ai_not_downloaded', 'Nog niet gedownload');
-
-  const singleBtn = document.getElementById('btnPopAiSingle');
-  if (singleBtn) {
-    const canRewriteSingle =
-      aiReady && state.view === 'editor' && !state.editingOverview && Boolean(getSelectedStep());
-    singleBtn.hidden = !canRewriteSingle;
-  }
-
-  const primaryTitle = document.getElementById('popAiPrimaryTitle');
-  const primaryBadge = document.getElementById('popAiPrimaryBadge');
-  const primarySub = document.getElementById('popAiPrimarySub');
-  const sizeLabel = preset === 'Qwen3B' ? '~2,0 GB' : preset === 'Qwen15B' ? '~1,1 GB' : '~400 MB';
-
-  if (aiReady) {
-    primaryTitle.textContent = t('ai_all_title', 'Alles herschrijven met AI');
-    if (primaryBadge) primaryBadge.textContent = t('ai_all_badge', 'Lokaal taalmodel');
-    primarySub.textContent = t(
-      'ai_all_desc',
-      'Herschrijft elke titel, uitleg en inleiding in jouw schrijfstijl (inclusief foto-controle).'
-    );
-  } else {
-    primaryTitle.textContent = t('ai_download_title', 'AI-schrijfhulp downloaden');
-    if (primaryBadge) primaryBadge.textContent = sizeLabel;
-    primarySub.textContent = t(
-      'ai_download_desc',
-      'Herschrijft elke titel, uitleg en inleiding vlot in jouw schrijfstijl (100% lokaal).'
-    );
-  }
 }
 
 function resolveGuideLanguage() {
@@ -925,7 +976,7 @@ function syncGuideLanguageIndicators() {
   const covLbl = document.getElementById('coverLangLabel');
   if (hdrCode) hdrCode.textContent = meta.code.toUpperCase();
   if (hdrBtn) {
-    hdrBtn.title = `${t('guide_lang_tooltip', 'Taal van deze handleiding wijzigen of vertalen')} (${meta.native})`;
+    hdrBtn.title = `${t('guide_lang_tooltip', 'Taal van deze handleiding wijzigen')} (${meta.native})`;
   }
   if (covLbl) covLbl.textContent = meta.native;
 }
@@ -936,34 +987,13 @@ function syncTranslateDialogCta() {
   const mode = document.querySelector('input[name="translateMode"]:checked')?.value || 'quick';
   const copy = Boolean(document.getElementById('translateCreateCopy')?.checked);
   let base =
-    mode === 'ai'
-      ? t('translate_apply_ai', 'Vertalen met AI')
-      : mode === 'meta'
-        ? t('translate_apply_meta', 'Taal instellen')
-        : t('translate_apply_quick', 'Snel omzetten');
+    mode === 'meta'
+      ? t('translate_apply_meta', 'Taal instellen')
+      : t('translate_apply_quick', 'Toepassen');
   if (copy) {
     base += t('translate_apply_copy_suffix', ' (kopie)');
   }
   btn.textContent = base;
-}
-
-function syncTranslateDialogAiState() {
-  const preset = state.settings?.ai?.builtin_preset || 'Qwen15B';
-  const aiReady = state.aiInstalledPresets.includes(preset);
-  const aiRadio = document.getElementById('translateModeAi');
-  const aiCard = document.getElementById('translateModeAiCard');
-  const aiNotice = document.getElementById('translateAiNotice');
-  const aiBadge = document.getElementById('translateAiBadge');
-  if (aiRadio) aiRadio.disabled = !aiReady;
-  if (aiCard) aiCard.classList.toggle('is-disabled', !aiReady);
-  if (aiNotice) aiNotice.hidden = aiReady;
-  if (aiBadge) {
-    aiBadge.classList.toggle('ready', aiReady);
-    aiBadge.textContent = aiReady
-      ? t('translate_mode_ai_badge', 'Aanbevolen · 100% lokaal')
-      : t('translate_mode_ai_badge_missing', 'AI niet gedownload');
-  }
-  return aiReady;
 }
 
 function openTranslateDialog() {
@@ -977,7 +1007,10 @@ function openTranslateDialog() {
     : { code: currentCode, native: currentCode.toUpperCase() };
 
   const curEl = document.getElementById('translateCurrentLang');
-  if (curEl) curEl.textContent = `${currentMeta.native} (${currentMeta.code.toUpperCase()})`;
+  if (curEl) {
+    const bdi = curEl.querySelector('bdi') || curEl;
+    bdi.textContent = `${currentMeta.native} (${currentMeta.code.toUpperCase()})`;
+  }
 
   if (window.GS_I18N?.populateGuideLanguageSelect) {
     window.GS_I18N.populateGuideLanguageSelect(sel);
@@ -993,14 +1026,8 @@ function openTranslateDialog() {
     sel.value = suggested;
   }
 
-  const aiReady = syncTranslateDialogAiState();
-  const aiRadio = document.getElementById('translateModeAi');
   const quickRadio = document.getElementById('translateModeQuick');
-  if (aiReady && aiRadio) {
-    aiRadio.checked = true;
-  } else if (quickRadio) {
-    quickRadio.checked = true;
-  }
+  if (quickRadio) quickRadio.checked = true;
 
   const copyCb = document.getElementById('translateCreateCopy');
   if (copyCb) copyCb.checked = false;
@@ -1015,9 +1042,12 @@ function renderRecorderPill() {
   document.getElementById('recDot').classList.toggle('paused', state.paused);
   document.getElementById('recLabel').textContent = state.paused
     ? t('rec_paused', 'Pauze')
-    : t('rec_label', 'Opname');
+    : t('rec_status', 'Opname');
   document.getElementById('iconPause').toggleAttribute('hidden', Boolean(state.paused));
   document.getElementById('iconResume').toggleAttribute('hidden', !state.paused);
+  const pauseBtn = document.getElementById('btnRecPause');
+  if (pauseBtn) pauseBtn.setAttribute('aria-pressed', state.paused ? 'true' : 'false');
+
   const recLastEl = document.getElementById('recLast');
   const shotBtn = document.getElementById('btnRecShot');
   const showElevatedHint = Boolean(state.elevatedWindowApp && !state.paused);
@@ -1027,8 +1057,12 @@ function renderRecorderPill() {
       const msg = `${state.elevatedWindowApp}: ${t('rec_elevated_pill', 'Beheervenster actief — klik op de camera voor een dia')}`;
       recLastEl.textContent = msg;
       recLastEl.title = msg;
+    } else if (state.paused) {
+      const pausedMsg = t('rec_paused_hint', 'Opname gepauzeerd — klik op Hervat om verder te gaan');
+      recLastEl.textContent = pausedMsg;
+      recLastEl.title = pausedMsg;
     } else {
-      const normalText = state.lastRecordedLabel || t('rec_hint', "Klik op het scherm om dia's vast te leggen");
+      const normalText = state.lastRecordedLabel || t('rec_click_hint', "Klik op het scherm om dia's vast te leggen");
       recLastEl.textContent = normalText;
       recLastEl.title = normalText;
     }
@@ -1067,120 +1101,242 @@ function renderViewVisibility() {
 }
 
 /* ============================================================================
-   BIBLIOTHEEK GALLERY
+   BIBLIOTHEEK GALLERY (Key-Cached Cards — Zero Cover Reloads on Search/Sort)
    ============================================================================ */
+const libraryCardCache = new Map();
+
+function buildLibraryCard(item, isActive) {
+  const card = document.createElement('article');
+  card.className = 'guide-card' + (isActive ? ' is-active' : '');
+  card.tabIndex = 0;
+  card.dataset.dirName = item.dir_name;
+
+  const coverVer = encodeURIComponent(item.updated_at || item.updated_label || '1');
+  const placeholderHtml = `<div class="guide-cover-placeholder">
+       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="12" cy="12" r="3"/></svg>
+       <span>${escapeHtml(t('empty_page', 'Lege pagina'))}</span>
+     </div>`;
+  const coverHtml = item.has_cover
+    ? `<img src="/api/cover/${encodeURIComponent(item.dir_name)}?u=${coverVer}" alt="" loading="lazy" decoding="async">`
+    : placeholderHtml;
+
+  const itemLang = (item.language || '').trim().toLowerCase();
+  const langMeta = itemLang && window.GS_I18N?.getLangMeta ? window.GS_I18N.getLangMeta(itemLang) : null;
+  const langBadgeHtml = itemLang
+    ? `<span class="guide-lang-pill-card" title="${escapeHtml(langMeta ? langMeta.native : itemLang.toUpperCase())}">${escapeHtml(itemLang.toUpperCase())}</span>`
+    : '';
+  const activeBadgeHtml = isActive
+    ? `<span class="guide-active-badge">${escapeHtml(t('active_guide_badge', 'Actief'))}</span>`
+    : '';
+  const subText = (item.subtitle || '').trim();
+
+  card.innerHTML = `
+    <div class="guide-cover${item.has_cover ? ' is-loading' : ''}">
+      ${coverHtml}
+      ${activeBadgeHtml}
+      <span class="guide-step-pill">${item.step_count} ${escapeHtml(diaWord(item.step_count))}</span>
+      ${langBadgeHtml}
+      <div class="guide-hover-actions">
+        <button type="button" class="guide-float-btn" data-dup title="${escapeHtml(t('duplicate', 'Dupliceren'))}" aria-label="${escapeHtml(t('duplicate', 'Dupliceren'))}">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        </button>
+        <button type="button" class="guide-float-btn del" data-del title="${escapeHtml(t('delete', 'Verwijderen'))}" aria-label="${escapeHtml(t('delete', 'Verwijderen'))}">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="guide-card-body">
+      <div class="guide-card-title"></div>
+      ${subText ? '<div class="guide-card-sub"></div>' : ''}
+      <div class="guide-card-meta">${escapeHtml(t('updated_prefix', 'Bijgewerkt'))} · ${escapeHtml(item.updated_label)}</div>
+    </div>
+  `;
+
+  card.querySelector('.guide-card-title').textContent = item.title;
+  if (subText) {
+    card.querySelector('.guide-card-sub').textContent = subText;
+  }
+  if (item.has_cover) {
+    const coverWrap = card.querySelector('.guide-cover');
+    const coverImg = coverWrap?.querySelector('img');
+    wireProgressiveImg(coverImg, coverWrap, () => {
+      if (coverImg && coverWrap) {
+        coverImg.remove();
+        coverWrap.insertAdjacentHTML('afterbegin', placeholderHtml);
+      }
+    });
+  }
+
+  const openFn = () => {
+    flushAllPendingSaves();
+    state.view = 'editor';
+    sendIpc('open_library_guide', { dir_name: item.dir_name });
+  };
+
+  card.addEventListener('click', (e) => {
+    if (e.target.closest('button')) return;
+    openFn();
+  });
+  card.addEventListener('keydown', (e) => {
+    if (e.target.closest('button')) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      openFn();
+    }
+  });
+  card.querySelector('[data-dup]').addEventListener('click', (e) => {
+    e.stopPropagation();
+    sendIpc('duplicate_library_guide', { dir_name: item.dir_name });
+  });
+  card.querySelector('[data-del]').addEventListener('click', (e) => {
+    e.stopPropagation();
+    openConfirm(
+      t('confirm_del_guide_title', 'Handleiding verwijderen?'),
+      `Weet je zeker dat je "${item.title}" definitief uit je bibliotheek wilt verwijderen?`,
+      t('confirm_del_guide_ok', 'Definitief verwijderen'),
+      () => sendIpc('delete_library_guide', { dir_name: item.dir_name })
+    );
+  });
+
+  return card;
+}
+
 function renderLibrary() {
   if (state.view !== 'library') return;
   const grid = document.getElementById('libraryGrid');
-  const q = (document.getElementById('libSearch').value || '').trim().toLowerCase();
-  const list = state.library.filter(
+  const searchInput = document.getElementById('libSearch');
+  const sortSel = document.getElementById('libSort');
+  const countMeta = document.getElementById('libCountMeta');
+  const q = (searchInput?.value || '').trim().toLowerCase();
+  const sortBy = sortSel?.value || state.librarySort || 'newest';
+  state.librarySort = sortBy;
+
+  let list = state.library.filter(
     (item) =>
       !q ||
       item.title.toLowerCase().includes(q) ||
       (item.subtitle || '').toLowerCase().includes(q)
   );
 
-  grid.innerHTML = '';
+  if (sortBy === 'title') {
+    list = [...list].sort((a, b) => (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' }));
+  } else if (sortBy === 'steps') {
+    list = [...list].sort((a, b) => (b.step_count || 0) - (a.step_count || 0));
+  }
+
+  if (countMeta) {
+    if (q) {
+      countMeta.textContent = `${list.length} / ${state.library.length}`;
+    } else if (state.library.length > 0) {
+      countMeta.textContent = `(${state.library.length})`;
+    } else {
+      countMeta.textContent = '';
+    }
+  }
+
+  // Prune stale cache entries for deleted guides
+  const liveDirs = new Set(state.library.map((i) => i.dir_name));
+  for (const dir of libraryCardCache.keys()) {
+    if (!liveDirs.has(dir)) libraryCardCache.delete(dir);
+  }
+
   if (list.length === 0) {
-    grid.innerHTML = `<div class="muted-text" style="grid-column:1/-1;padding:36px 16px;text-align:center">${escapeHtml(t('no_manuals_found', 'Geen handleidingen gevonden. Klik links op Nieuwe opname om te beginnen.'))}</div>`;
+    grid.innerHTML = '';
+    const empty = document.createElement('div');
+    empty.className = 'lib-empty-card';
+    if (q && state.library.length > 0) {
+      empty.innerHTML = `
+        <strong>${escapeHtml(t('no_search_results', 'Geen handleidingen komen overeen met je zoekopdracht.'))}</strong>
+        <p>"${escapeHtml(searchInput.value.trim())}"</p>
+        <button type="button" class="btn btn-surface btn-xs" id="btnClearLibSearch">${escapeHtml(t('clear_search', 'Zoekopdracht wissen'))}</button>
+      `;
+      empty.querySelector('#btnClearLibSearch').addEventListener('click', () => {
+        if (searchInput) {
+          searchInput.value = '';
+          searchInput.focus();
+        }
+        renderLibrary();
+      });
+    } else {
+      empty.className = 'craft-sheet lib-empty-sheet';
+      empty.innerHTML = `
+        <div class="lib-empty-icon" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M9 10h6"/><path d="M12 7v6"/></svg>
+        </div>
+        <h2 class="craft-serif-h2">${escapeHtml(t('empty_lib_title', 'Geen handleidingen'))}</h2>
+        <p class="lib-empty-sub">${escapeHtml(t('empty_lib_sub', 'Start een opname of importeer een bestand.'))}</p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-record-lg" id="btnEmptyLibRecord">
+            <span class="rec-mini-dot" aria-hidden="true"></span>
+            <span>${escapeHtml(t('new_recording', 'Nieuwe opname'))}</span>
+          </button>
+          <button type="button" class="btn btn-surface" id="btnEmptyLibImport">${escapeHtml(t('import_manual', 'Handleiding importeren…'))}</button>
+        </div>
+      `;
+      empty.querySelector('#btnEmptyLibRecord').addEventListener('click', () => {
+        flushAllPendingSaves();
+        sendIpc('start_recording', { new_guide: true });
+      });
+      empty.querySelector('#btnEmptyLibImport').addEventListener('click', () => {
+        flushAllPendingSaves();
+        sendIpc('open_project_file');
+      });
+    }
+    grid.appendChild(empty);
     return;
   }
 
+  const activeLang = resolveActiveLangForUi();
+  const frag = document.createDocumentFragment();
   for (const item of list) {
-    const card = document.createElement('article');
-    card.className = 'guide-card';
-    card.tabIndex = 0;
-
-    const coverVer = encodeURIComponent(item.updated_at || item.updated_label || '1');
-    const coverHtml = item.has_cover
-      ? `<img src="/api/cover/${encodeURIComponent(item.dir_name)}?u=${coverVer}" alt="" loading="lazy" decoding="async">`
-      : `<div class="guide-cover-placeholder">
-           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="12" cy="12" r="3"/></svg>
-           <span>${escapeHtml(t('empty_page', 'Lege pagina'))}</span>
-         </div>`;
-
-    const itemLang = (item.language || '').trim().toLowerCase();
-    const langMeta = itemLang && window.GS_I18N?.getLangMeta ? window.GS_I18N.getLangMeta(itemLang) : null;
-    const langBadgeHtml = itemLang
-      ? `<span class="guide-lang-pill-card" title="${escapeHtml(langMeta ? langMeta.native : itemLang.toUpperCase())}">${escapeHtml(itemLang.toUpperCase())}</span>`
-      : '';
-
-    card.innerHTML = `
-      <div class="guide-cover${item.has_cover ? ' is-loading' : ''}">
-        ${coverHtml}
-        <span class="guide-step-pill">${item.step_count} ${escapeHtml(diaWord(item.step_count))}</span>
-        ${langBadgeHtml}
-        <div class="guide-hover-actions">
-          <button type="button" class="guide-float-btn" data-dup title="Dupliceren" aria-label="Dupliceren">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-          </button>
-          <button type="button" class="guide-float-btn del" data-del title="Verwijderen" aria-label="Verwijderen">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-          </button>
-        </div>
-      </div>
-      <div class="guide-card-body">
-        <div class="guide-card-title"></div>
-        <div class="guide-card-meta">${escapeHtml(t('updated_prefix', 'Bijgewerkt'))} · ${escapeHtml(item.updated_label)}</div>
-      </div>
-    `;
-
-    card.querySelector('.guide-card-title').textContent = item.title;
-    if (item.has_cover) {
-      wireProgressiveImg(card.querySelector('.guide-cover img'), card.querySelector('.guide-cover'));
+    const isActive = item.dir_name === state.projectDirName;
+    const sig = `${activeLang}|${isActive ? 1 : 0}|${item.title}|${item.subtitle || ''}|${item.step_count}|${item.updated_at || item.updated_label}|${item.has_cover ? 1 : 0}|${item.language || ''}`;
+    let cached = libraryCardCache.get(item.dir_name);
+    if (!cached || cached.sig !== sig) {
+      cached = { sig, el: buildLibraryCard(item, isActive) };
+      libraryCardCache.set(item.dir_name, cached);
     }
-
-    const openFn = () => {
-      flushAllPendingSaves();
-      state.view = 'editor';
-      sendIpc('open_library_guide', { dir_name: item.dir_name });
-    };
-
-    card.addEventListener('click', (e) => {
-      if (e.target.closest('button')) return;
-      openFn();
-    });
-    card.addEventListener('keydown', (e) => {
-      if (e.target.closest('button')) return;
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        openFn();
-      }
-    });
-    card.querySelector('[data-dup]').addEventListener('click', (e) => {
-      e.stopPropagation();
-      sendIpc('duplicate_library_guide', { dir_name: item.dir_name });
-    });
-    card.querySelector('[data-del]').addEventListener('click', (e) => {
-      e.stopPropagation();
-      openConfirm(
-        t('confirm_del_guide_title', 'Handleiding verwijderen?'),
-        `Weet je zeker dat je "${item.title}" definitief uit je bibliotheek wilt verwijderen?`,
-        t('confirm_del_guide_ok', 'Definitief verwijderen'),
-        () => sendIpc('delete_library_guide', { dir_name: item.dir_name })
-      );
-    });
-
-    grid.appendChild(card);
+    frag.appendChild(cached.el);
   }
+  grid.replaceChildren(frag);
 }
 
 /* ============================================================================
-   EDITOR RENDERING (Left Outline + Focused Paper Sheet / Scrolling Document)
+   EDITOR RENDERING (Key-Reconciled Left Outline + Hero Stage / Document View)
    ============================================================================ */
+function computeCoverDotCoords(step) {
+  if (!step?.click_pos) return null;
+  const [nx, ny] = step.click_pos;
+  const iw = step.image_width || 16;
+  const ih = step.image_height || 9;
+  const imgAspect = iw / Math.max(1, ih);
+  const boxAspect = 46 / 30;
+  let u = nx;
+  let v = ny;
+  if (imgAspect > boxAspect) {
+    const scale = imgAspect / boxAspect;
+    u = (nx - 0.5) * scale + 0.5;
+  } else if (imgAspect < boxAspect) {
+    const scale = boxAspect / imgAspect;
+    v = (ny - 0.5) * scale + 0.5;
+  }
+  return [Math.min(0.95, Math.max(0.05, u)), Math.min(0.95, Math.max(0.05, v))];
+}
+
 function syncOutlineClickDot(step) {
   if (!step) return;
   const thumb = document.querySelector(`.outline-step[data-id="${CSS.escape(step.id)}"] .outline-thumb`);
   if (!thumb) return;
   let dot = thumb.querySelector('.outline-thumb-dot');
-  if (step.show_click_indicator && step.click_pos) {
+  const pt = step.show_click_indicator ? computeCoverDotCoords(step) : null;
+  if (pt) {
     if (!dot) {
       dot = document.createElement('span');
       dot.className = 'outline-thumb-dot';
       thumb.appendChild(dot);
     }
-    dot.style.left = `${step.click_pos[0] * 100}%`;
-    dot.style.top = `${step.click_pos[1] * 100}%`;
+    dot.style.left = `${pt[0] * 100}%`;
+    dot.style.top = `${pt[1] * 100}%`;
   } else if (dot) {
     dot.remove();
   }
@@ -1189,6 +1345,11 @@ function syncOutlineClickDot(step) {
 function renderEditor() {
   if (!state.project) return;
   const steps = state.project.steps || [];
+
+  const railOutline = document.getElementById('railOutline');
+  if (railOutline) {
+    railOutline.hidden = state.library.length === 0 && steps.length === 0 && state.view === 'library';
+  }
 
   document.getElementById('sidebarGuideTitle').textContent = state.project.title || t('untitled_manual', 'Naamloze handleiding');
   document.getElementById('sidebarGuideMeta').textContent = `${t('cover_page', 'Voorblad')} · ${steps.length} ${diaWord(steps.length)}`;
@@ -1200,18 +1361,24 @@ function renderEditor() {
   if (contBtn) contBtn.hidden = steps.length === 0;
 
   syncActiveStepIdToBackend();
-  syncAiMenuState();
+  syncPhotoCheckBadge();
 
   const emptyEl = document.getElementById('emptyStage');
   const focusEl = document.getElementById('focusStage');
   const docEl = document.getElementById('documentStage');
 
-  // Render the active hero stage BEFORE sidebar thumbnails so the hero LCP image
-  // always enters WebView2's async protocol pool at high priority first!
+  // Render hero stage BEFORE sidebar thumbnails so LCP image gets first priority!
   if (steps.length === 0 && !state.editingOverview) {
-    emptyEl.hidden = false;
-    focusEl.hidden = true;
-    docEl.hidden = true;
+    if (state.editorMode === 'document') {
+      emptyEl.hidden = true;
+      focusEl.hidden = true;
+      docEl.hidden = false;
+      renderDocumentView(steps);
+    } else {
+      emptyEl.hidden = false;
+      focusEl.hidden = true;
+      docEl.hidden = true;
+    }
     dismissBootOverlay();
     renderOutlineList(steps);
     return;
@@ -1232,6 +1399,184 @@ function renderEditor() {
   renderOutlineList(steps);
 }
 
+function createOutlineStepElement(step, idx) {
+  const item = document.createElement('div');
+  item.className = 'outline-step';
+  item.draggable = true;
+  item.tabIndex = 0;
+  item.setAttribute('role', 'listitem');
+  item.dataset.id = step.id;
+
+  item.innerHTML = `
+    <div class="outline-thumb">
+      <span class="outline-num"></span>
+    </div>
+    <div class="outline-info">
+      <div class="outline-title"></div>
+      <div class="outline-meta">
+        <span class="outline-meta-main"></span>
+        <span class="outline-dot-warn" hidden></span>
+      </div>
+    </div>
+  `;
+
+  const selectThisStep = () => {
+    flushAllPendingSaves();
+    state.view = 'editor';
+    state.selectedStepId = item.dataset.id;
+    state.editingOverview = false;
+    closeRailOverlayIfNarrow();
+    renderViewVisibility();
+    if (state.editorMode === 'document') {
+      syncActiveStepIdToBackend();
+      syncOutlineSelection();
+      const target = document.getElementById(`doc-step-${item.dataset.id}`);
+      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else {
+      renderEditor();
+    }
+  };
+
+  item.addEventListener('click', selectThisStep);
+  item.addEventListener('keydown', (e) => {
+    const steps = state.project?.steps || [];
+    const curIdx = steps.findIndex((s) => s.id === item.dataset.id);
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      selectThisStep();
+    } else if (e.altKey && e.key === 'ArrowUp' && curIdx > 0) {
+      e.preventDefault();
+      moveStep(curIdx, curIdx - 1);
+    } else if (e.altKey && e.key === 'ArrowDown' && curIdx >= 0 && curIdx < steps.length - 1) {
+      e.preventDefault();
+      moveStep(curIdx, curIdx + 1);
+    } else if (!e.altKey && e.key === 'ArrowDown') {
+      e.preventDefault();
+      item.nextElementSibling?.focus();
+    } else if (!e.altKey && e.key === 'ArrowUp') {
+      e.preventDefault();
+      item.previousElementSibling?.focus();
+    }
+  });
+
+  item.addEventListener('dragstart', (e) => {
+    state.draggingStepId = item.dataset.id;
+    item.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    try { e.dataTransfer.setData('text/plain', item.dataset.id); } catch (_) {}
+  });
+  item.addEventListener('dragend', () => {
+    state.draggingStepId = null;
+    document.querySelectorAll('#stepList .outline-step').forEach((c) => {
+      c.classList.remove('dragging', 'drag-over-before', 'drag-over-after');
+    });
+  });
+  item.addEventListener('dragover', (e) => {
+    if (!state.draggingStepId) return;
+    e.preventDefault();
+    if (state.draggingStepId !== item.dataset.id) {
+      const steps = state.project?.steps || [];
+      const fromIdx = steps.findIndex((s) => s.id === state.draggingStepId);
+      const toIdx = steps.findIndex((s) => s.id === item.dataset.id);
+      const dropAfter = fromIdx >= 0 && fromIdx < toIdx;
+      item.classList.toggle('drag-over-after', dropAfter);
+      item.classList.toggle('drag-over-before', !dropAfter);
+    }
+  });
+  item.addEventListener('dragleave', (e) => {
+    if (item.contains(e.relatedTarget)) return;
+    item.classList.remove('drag-over-before', 'drag-over-after');
+  });
+  item.addEventListener('drop', (e) => {
+    if (!state.draggingStepId) return;
+    e.preventDefault();
+    item.classList.remove('drag-over-before', 'drag-over-after');
+    if (state.draggingStepId === item.dataset.id) return;
+    const steps = state.project?.steps || [];
+    const fromIdx = steps.findIndex((s) => s.id === state.draggingStepId);
+    const toIdx = steps.findIndex((s) => s.id === item.dataset.id);
+    state.draggingStepId = null;
+    if (fromIdx >= 0 && toIdx >= 0) moveStep(fromIdx, toIdx);
+  });
+
+  patchOutlineStepElement(item, step, idx);
+  return item;
+}
+
+function patchOutlineStepElement(item, step, idx) {
+  const isActive =
+    state.view === 'editor' &&
+    !state.editingOverview &&
+    step.id === state.selectedStepId;
+  item.classList.toggle('active', isActive);
+  item.setAttribute('aria-current', isActive ? 'step' : 'false');
+
+  const numEl = item.querySelector('.outline-num');
+  if (numEl) numEl.textContent = String(idx + 1);
+
+  const titleEl = item.querySelector('.outline-title');
+  if (titleEl) titleEl.textContent = step.title || `${t('dia_badge', 'Dia')} ${idx + 1}`;
+
+  const metaParts = [kindLabel(step.kind)];
+  if (step.blur_rects?.length) {
+    metaParts.push(`${step.blur_rects.length} ${t('outline_blurred_suffix', 'vervaagd')}`);
+  }
+  const metaMain = item.querySelector('.outline-meta-main');
+  if (metaMain) metaMain.textContent = metaParts.join(' · ');
+
+  const warnEl = item.querySelector('.outline-dot-warn');
+  const hasWarn = Boolean(step.flagged_misclick || (step.check_note && step.check_note.trim()));
+  if (warnEl) {
+    warnEl.hidden = !hasWarn;
+    if (hasWarn) warnEl.textContent = `· ${t('outline_check_label', 'Controleer')}`;
+  }
+
+  const thumb = item.querySelector('.outline-thumb');
+  const hasShot = Boolean(step.screenshot_file);
+  const nextUrl = hasShot ? stepShotUrl(step, true) : '';
+  if (thumb && thumb.dataset.shotUrl !== nextUrl) {
+    thumb.dataset.shotUrl = nextUrl;
+    const existingImg = thumb.querySelector('img');
+    const existingSvg = thumb.querySelector('svg');
+    if (hasShot) {
+      if (existingSvg) existingSvg.remove();
+      const img = existingImg || document.createElement('img');
+      img.alt = '';
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.src = nextUrl;
+      if (!existingImg) thumb.insertBefore(img, thumb.firstChild);
+      wireProgressiveImg(img, thumb);
+    } else {
+      if (existingImg) existingImg.remove();
+      thumb.classList.remove('is-loading');
+      if (!existingSvg) {
+        thumb.insertAdjacentHTML(
+          'afterbegin',
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--ink-muted)" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
+        );
+      }
+    }
+  }
+
+  // Update accurate cover-projected click dot
+  if (thumb) {
+    let dot = thumb.querySelector('.outline-thumb-dot');
+    const pt = hasShot && step.show_click_indicator ? computeCoverDotCoords(step) : null;
+    if (pt) {
+      if (!dot) {
+        dot = document.createElement('span');
+        dot.className = 'outline-thumb-dot';
+        thumb.appendChild(dot);
+      }
+      dot.style.left = `${pt[0] * 100}%`;
+      dot.style.top = `${pt[1] * 100}%`;
+    } else if (dot) {
+      dot.remove();
+    }
+  }
+}
+
 function renderOutlineList(steps) {
   const listEl = document.getElementById('stepList');
 
@@ -1242,123 +1587,39 @@ function renderOutlineList(steps) {
   }
 
   const activeLang = resolveActiveLangForUi();
-  const sig = `${activeLang}\n` + steps
-    .map((s) => `${s.id}|${s.title}|${s.kind}|${s.flagged_misclick ? 1 : 0}|${s.check_note ? 1 : 0}|${stepShotKey(s)}|${s.show_click_indicator ? 1 : 0}|${s.click_pos ? `${s.click_pos[0].toFixed(2)},${s.click_pos[1].toFixed(2)}` : ''}`)
-    .join('\n');
+  const sig =
+    `${activeLang}\n` +
+    steps
+      .map(
+        (s) =>
+          `${s.id}|${s.title}|${s.kind}|${s.flagged_misclick ? 1 : 0}|${s.check_note ? 1 : 0}|${stepShotKey(s)}|${s.show_click_indicator ? 1 : 0}|${s.click_pos ? `${s.click_pos[0].toFixed(2)},${s.click_pos[1].toFixed(2)}` : ''}`
+      )
+      .join('\n');
 
-  if (sig === state.outlineSignature && listEl.children.length === steps.length) {
+  if (sig === state.outlineSignature && listEl.querySelectorAll('.outline-step').length === steps.length) {
     syncOutlineSelection();
     return;
   }
   state.outlineSignature = sig;
 
-  const prevScroll = listEl.scrollTop;
-  listEl.innerHTML = '';
-
-  steps.forEach((step, idx) => {
-    const isActive =
-      state.view === 'editor' &&
-      !state.editingOverview &&
-      step.id === state.selectedStepId;
-
-    const item = document.createElement('div');
-    item.className = 'outline-step' + (isActive ? ' active' : '');
-    item.draggable = true;
-    item.tabIndex = 0;
-    item.setAttribute('role', 'button');
-    item.dataset.id = step.id;
-
-    const hasShot = Boolean(step.screenshot_file);
-    const thumbInner = hasShot
-      ? `<img src="${escapeHtml(stepShotUrl(step, true))}" alt="" loading="lazy" decoding="async">` +
-        (step.show_click_indicator && step.click_pos
-          ? `<span class="outline-thumb-dot" style="left:${step.click_pos[0] * 100}%;top:${step.click_pos[1] * 100}%"></span>`
-          : '')
-      : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--ink-muted)"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
-
-    const metaParts = [kindLabel(step.kind)];
-    if (step.blur_rects?.length) metaParts.push(`${step.blur_rects.length} ${t('outline_blurred_suffix', 'vervaagd')}`);
-
-    item.innerHTML = `
-      <div class="outline-thumb${hasShot ? ' is-loading' : ''}">
-        ${thumbInner}
-        <span class="outline-num">${idx + 1}</span>
-      </div>
-      <div class="outline-info">
-        <div class="outline-title"></div>
-        <div class="outline-meta">
-          <span>${escapeHtml(metaParts.join(' · '))}</span>
-          ${step.flagged_misclick || (step.check_note && step.check_note.trim()) ? `<span class="outline-dot-warn">· ${escapeHtml(t('outline_check_label', 'Controleer'))}</span>` : ''}
-        </div>
-      </div>
-    `;
-
-    item.querySelector('.outline-title').textContent = step.title || `${t('dia_badge', 'Dia')} ${idx + 1}`;
-    if (hasShot) {
-      wireProgressiveImg(item.querySelector('.outline-thumb img'), item.querySelector('.outline-thumb'));
-    }
-
-    const selectThisStep = () => {
-      flushAllPendingSaves();
-      state.view = 'editor';
-      state.selectedStepId = step.id;
-      state.editingOverview = false;
-      closeRailOverlayIfNarrow();
-      renderViewVisibility();
-      if (state.editorMode === 'document') {
-        syncActiveStepIdToBackend();
-        syncAiMenuState();
-        syncOutlineSelection();
-        const target = document.getElementById(`doc-step-${step.id}`);
-        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      } else {
-        renderEditor();
-      }
-    };
-    item.addEventListener('click', selectThisStep);
-    item.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        selectThisStep();
-      }
-    });
-
-    item.addEventListener('dragstart', (e) => {
-      state.draggingStepId = step.id;
-      item.classList.add('dragging');
-      e.dataTransfer.effectAllowed = 'move';
-    });
-    item.addEventListener('dragend', () => {
-      state.draggingStepId = null;
-      listEl
-        .querySelectorAll('.outline-step')
-        .forEach((c) => c.classList.remove('dragging', 'drag-over-before', 'drag-over-after'));
-    });
-    item.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      if (state.draggingStepId && state.draggingStepId !== step.id) {
-        const fromIdx = steps.findIndex((s) => s.id === state.draggingStepId);
-        const dropAfter = fromIdx >= 0 && fromIdx < idx;
-        item.classList.toggle('drag-over-after', dropAfter);
-        item.classList.toggle('drag-over-before', !dropAfter);
-      }
-    });
-    item.addEventListener('dragleave', (e) => {
-      if (item.contains(e.relatedTarget)) return;
-      item.classList.remove('drag-over-before', 'drag-over-after');
-    });
-    item.addEventListener('drop', (e) => {
-      e.preventDefault();
-      item.classList.remove('drag-over-before', 'drag-over-after');
-      if (!state.draggingStepId || state.draggingStepId === step.id) return;
-      const fromIdx = steps.findIndex((s) => s.id === state.draggingStepId);
-      const toIdx = steps.findIndex((s) => s.id === step.id);
-      if (fromIdx >= 0 && toIdx >= 0) moveStep(fromIdx, toIdx);
-    });
-
-    listEl.appendChild(item);
+  // Key-reconcile existing DOM rows so reordering or editing NEVER reloads thumbnails!
+  const existingById = new Map();
+  listEl.querySelectorAll('.outline-step').forEach((el) => {
+    if (el.dataset.id) existingById.set(el.dataset.id, el);
   });
 
+  const prevScroll = listEl.scrollTop;
+  const frag = document.createDocumentFragment();
+  steps.forEach((step, idx) => {
+    let el = existingById.get(step.id);
+    if (el) {
+      patchOutlineStepElement(el, step, idx);
+    } else {
+      el = createOutlineStepElement(step, idx);
+    }
+    frag.appendChild(el);
+  });
+  listEl.replaceChildren(frag);
   listEl.scrollTop = prevScroll;
 }
 
@@ -1372,6 +1633,7 @@ function syncOutlineSelection() {
       !state.editingOverview &&
       item.dataset.id === state.selectedStepId;
     item.classList.toggle('active', isActive);
+    item.setAttribute('aria-current', isActive ? 'step' : 'false');
     if (isActive) activeEl = item;
   });
   if (activeEl) {
@@ -1408,7 +1670,8 @@ function computeNormalizedCrop(step) {
     if (zoom > 1.02) {
       const cw = 1 / zoom;
       const ch = 1 / zoom;
-      let cx = 0.5, cy = 0.5;
+      let cx = 0.5;
+      let cy = 0.5;
       if (step.click_pos) {
         [cx, cy] = step.click_pos;
       } else if (step.ui_info?.element_rect) {
@@ -1421,7 +1684,13 @@ function computeNormalizedCrop(step) {
       let x = Math.min(1 - cw, Math.max(0, cx - cw / 2));
       const y = Math.min(1 - ch, Math.max(0, cy - ch / 2));
 
-      if (step.kind === 'TypeText' && step.ui_info?.element_rect && !state.panDrag) {
+      // Skip auto left-alignment if user has actively panned or repositioned this TypeText step!
+      if (
+        step.kind === 'TypeText' &&
+        step.ui_info?.element_rect &&
+        !state.panDrag &&
+        !state.userPannedSteps.has(step.id)
+      ) {
         const er = step.ui_info.element_rect;
         const focusNearEr = !step.click_pos || (
           step.click_pos[0] >= er.x - 0.05 &&
@@ -1460,7 +1729,11 @@ function renderFocusStage(steps) {
 
     const logoImg = document.getElementById('ovLogoImg');
     if (state.settings?.branding?.logo_path) {
-      logoImg.src = `/api/brand/logo?v=${state.imgRev}`;
+      const logoUrl = `/api/brand/logo?v=${state.logoRev}`;
+      if (logoImg.dataset.logoUrl !== logoUrl) {
+        logoImg.dataset.logoUrl = logoUrl;
+        logoImg.src = logoUrl;
+      }
       logoImg.hidden = false;
     } else {
       logoImg.hidden = true;
@@ -1493,23 +1766,10 @@ function renderFocusStage(steps) {
   // Step Sheet Header
   document.getElementById('sheetStepBadge').textContent = `${t('dia_badge', 'Dia')} ${idx + 1}`;
   document.getElementById('inspKind').value = step.kind;
-  const appName = step.ui_info?.app_name || '';
   const appCrumb = document.getElementById('sheetAppCrumb');
-  if (appName) {
-    const lowApp = appName.toLowerCase();
-    if (lowApp === 'taakbalk') {
-      appCrumb.textContent = 'op de Taakbalk';
-    } else if (lowApp === 'bureaublad') {
-      appCrumb.textContent = 'op het Bureaublad';
-    } else if (lowApp === 'taskbar' || lowApp === 'desktop') {
-      appCrumb.textContent = `on ${appName}`;
-    } else {
-      appCrumb.textContent = `in ${appName}`;
-    }
-  } else {
-    appCrumb.textContent = '';
-  }
-  appCrumb.hidden = !appName;
+  const appText = formatAppCrumb(step.ui_info?.app_name);
+  appCrumb.textContent = appText;
+  appCrumb.hidden = !appText;
 
   document.getElementById('btnStepUp').disabled = idx === 0;
   document.getElementById('btnStepDown').disabled = idx === steps.length - 1;
@@ -1518,13 +1778,13 @@ function renderFocusStage(steps) {
   document.getElementById('misclickAlert').hidden = !showAlert;
   if (showAlert) {
     document.getElementById('misclickTitle').textContent = step.flagged_misclick
-      ? `${t('photo_check', 'Foto-controle')} · Aandachtspunt`
-      : `${t('photo_check', 'Foto-controle')} · Tip`;
+      ? `${t('photo_check_btn', 'Foto-controle')} · Aandachtspunt`
+      : `${t('photo_check_btn', 'Foto-controle')} · Tip`;
     document.getElementById('misclickMsg').textContent =
       checkNote || 'Dit lijkt op een dubbele klik op dezelfde plek.';
   }
 
-  // Inline Editorial Title, Description & Tip Callout (always sync when switching to another slide!)
+  // Inline Editorial Title, Description & Tip Callout
   const switchedStep = state.lastRenderedStepId !== step.id;
   state.lastRenderedStepId = step.id;
   const prevForce = state.forceSyncInputs;
@@ -1540,7 +1800,7 @@ function renderFocusStage(steps) {
   document.getElementById('btnPrevStep').disabled = idx === 0;
   document.getElementById('btnNextStep').disabled = idx === steps.length - 1;
 
-  // Hero Media Block (with clean '+ Foto toevoegen of plakken' slot on text-only Notitie dia's!)
+  // Hero Media Block
   const mediaBlock = document.getElementById('heroMediaBlock');
   const emptyShotCard = document.getElementById('emptyShotCard');
   if (!step.screenshot_file) {
@@ -1548,6 +1808,7 @@ function renderFocusStage(steps) {
     setStageLoading(false, null);
     mediaBlock.hidden = true;
     if (emptyShotCard) emptyShotCard.hidden = false;
+    syncRecognizeButtonState();
     dismissBootOverlay();
     refreshFallbackTextareas(stSheet);
     return;
@@ -1555,24 +1816,48 @@ function renderFocusStage(steps) {
   if (emptyShotCard) emptyShotCard.hidden = true;
   mediaBlock.hidden = false;
 
-  // Sync Docked Media Strip
-  document.getElementById('toolMoveClick').classList.toggle('active', state.tool === 'move');
-  document.getElementById('toolDrawBox')?.classList.toggle('active', state.tool === 'box');
-  document.getElementById('toolDrawBlur').classList.toggle('active', state.tool === 'blur');
+  // Sync WAI-ARIA Docked Media Strip (aria-pressed drives visual toggle state!)
+  const toolBtns = [
+    ['toolMoveClick', 'move'],
+    ['toolDrawBox', 'box'],
+    ['toolDrawBlur', 'blur'],
+  ];
+  for (const [id, toolName] of toolBtns) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const pressed = state.tool === toolName;
+    el.classList.toggle('active', pressed);
+    el.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+  }
   syncClickDotToggle(step);
+  syncRecognizeButtonState();
 
   document.querySelectorAll('#cropGroup [data-crop]').forEach((b) => {
-    b.classList.toggle('active', b.dataset.crop === step.crop_mode);
+    const pressed = b.dataset.crop === step.crop_mode;
+    b.classList.toggle('active', pressed);
+    b.setAttribute('aria-pressed', pressed ? 'true' : 'false');
   });
 
   const zoomCtrl = document.getElementById('zoomControl');
   zoomCtrl.hidden = step.crop_mode !== 'SmartZoom';
-  document.getElementById('zoomSlider').value = step.zoom_level || 1.55;
-  document.getElementById('zoomVal').textContent = `${(step.zoom_level || 1.55).toFixed(2)}×`;
+  const zoomVal = step.zoom_level || 1.55;
+  if (!state.draggingZoom) {
+    document.getElementById('zoomSlider').value = zoomVal;
+  }
+  document.getElementById('zoomVal').textContent = `${zoomVal.toFixed(2)}×`;
 
   const blurCount = (step.blur_rects || []).length;
   document.getElementById('btnClearBlurs').hidden = blurCount === 0;
   document.getElementById('blurCount').textContent = blurCount;
+
+  const blurBadge = document.getElementById('stageBlurBadge');
+  const blurBadgeText = document.getElementById('stageBlurBadgeText');
+  if (blurBadge && blurBadgeText) {
+    blurBadge.hidden = blurCount === 0 || state.tool === 'blur';
+    if (blurCount > 0) {
+      blurBadgeText.textContent = `${blurCount} ${t('outline_blurred_suffix', 'vervaagd')}`;
+    }
+  }
 
   const hasCustomBox = step.kind !== 'TypeText' && shouldShowFieldHighlight(step) && Boolean(effectiveFieldRect(step));
   const clearBoxBtn = document.getElementById('btnClearBox');
@@ -1585,7 +1870,11 @@ function renderFocusStage(steps) {
       : t('tool_focus', 'Focus');
   }
 
-  const canPanZoom = state.tool === 'move' && !step.show_click_indicator && step.crop_mode === 'SmartZoom' && (step.zoom_level || 1.55) > 1.05;
+  const canPanZoom =
+    state.tool === 'move' &&
+    !step.show_click_indicator &&
+    step.crop_mode === 'SmartZoom' &&
+    zoomVal > 1.05;
   const maskEl = document.getElementById('shotCropMask');
   if (maskEl) {
     maskEl.classList.toggle('pan-cursor', canPanZoom);
@@ -1605,6 +1894,11 @@ function renderFocusStage(steps) {
 
   const img = document.getElementById('stageImage');
   const nextSrc = stepShotUrl(step, false);
+  const sameUnderlyingPhoto =
+    img.dataset.stepId === step.id &&
+    img.dataset.shotFile === (step.screenshot_file || '') &&
+    img.complete &&
+    img.naturalWidth > 0;
   const token = ++state.stageLoadToken;
 
   if (img.dataset.srcKey === nextSrc) {
@@ -1614,12 +1908,18 @@ function renderFocusStage(steps) {
   } else if (preloadedShots.has(nextSrc)) {
     setStageLoading(false, step);
     img.dataset.srcKey = nextSrc;
+    img.dataset.stepId = step.id;
+    img.dataset.shotFile = step.screenshot_file || '';
     img.src = nextSrc;
     applyStageOverlays(step, idx + 1);
     dismissBootOverlay();
   } else {
-    // Show smooth shimmer + accessible loading spinner immediately while the hero image decodes
-    setStageLoading(true, step);
+    // Only show shimmer when switching to a DIFFERENT screenshot; keep image visible during blur swaps!
+    if (!sameUnderlyingPhoto) {
+      setStageLoading(true, step);
+    } else {
+      applyStageOverlays(step, idx + 1);
+    }
     const loader = new Image();
     loader.decoding = 'async';
     loader.fetchPriority = 'high';
@@ -1628,6 +1928,8 @@ function renderFocusStage(steps) {
       setPreloadedShot(nextSrc, loader);
       if (token !== state.stageLoadToken) return;
       img.dataset.srcKey = nextSrc;
+      img.dataset.stepId = step.id;
+      img.dataset.shotFile = step.screenshot_file || '';
       img.src = nextSrc;
       setStageLoading(false, step);
       applyStageOverlays(step, idx + 1);
@@ -1637,6 +1939,8 @@ function renderFocusStage(steps) {
       loader.decode().then(commit).catch(() => {
         if (token !== state.stageLoadToken) return;
         img.dataset.srcKey = nextSrc;
+        img.dataset.stepId = step.id;
+        img.dataset.shotFile = step.screenshot_file || '';
         img.src = nextSrc;
         setStageLoading(false, step);
         applyStageOverlays(step, idx + 1);
@@ -1683,12 +1987,12 @@ function syncClickDotToggle(step) {
   if (step.kind === 'TypeText') {
     const on = shouldShowFieldHighlight(step);
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    btn.title = 'Kader rond het invoerveld tonen of verbergen';
+    btn.title = t('toggle_box_tip', 'Kader rond het invoerveld tonen of verbergen');
     lbl.textContent = on ? t('box_on', 'Kader aan') : t('box_off', 'Kader uit');
   } else {
     const on = Boolean(step.show_click_indicator);
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    btn.title = 'Klik-cirkel op deze dia tonen of verbergen';
+    btn.title = t('toggle_circle_tip', 'Klik-cirkel op deze dia tonen of verbergen');
     lbl.textContent = on ? t('circle_on', 'Cirkel aan') : t('circle_off', 'Cirkel uit');
   }
 }
@@ -1754,20 +2058,31 @@ function buildDragOverlaySvg(sxNorm, syNorm, txNorm, tyNorm, cropAspect) {
   return { viewBox: `0 0 ${vbW} ${vbH}`, inner };
 }
 
-function applyStageOverlays(step, stepNum) {
-  const crop = computeNormalizedCrop(step);
+function scheduleStageOverlays(step, stepNum, frozenCrop = null) {
+  state.pendingOverlayArgs = { step, stepNum, frozenCrop };
+  if (state.rafOverlayId) return;
+  state.rafOverlayId = requestAnimationFrame(() => {
+    state.rafOverlayId = 0;
+    const args = state.pendingOverlayArgs;
+    state.pendingOverlayArgs = null;
+    if (args) applyStageOverlays(args.step, args.stepNum, args.frozenCrop);
+  });
+}
+
+function applyStageOverlays(step, stepNum, frozenCrop = null) {
+  const crop = frozenCrop || computeNormalizedCrop(step);
   const img = document.getElementById('stageImage');
   const mask = document.getElementById('shotCropMask');
   const viewport = document.getElementById('shotViewport');
+  if (!img || !mask) return;
 
   const nonUniformCrop = Math.abs(crop.w - crop.h) > 0.005;
   const natW = step.image_width || img.naturalWidth || 1600;
   const natH = step.image_height || img.naturalHeight || 900;
 
   if (nonUniformCrop && natW > 0 && natH > 0) {
-    // True aspect-preserving ActiveWindow preview (zero horizontal/vertical stretching!)
     const cropAspect = (crop.w * natW) / Math.max(1, crop.h * natH);
-    const maxW = Math.max(240, (viewport?.clientWidth || 720));
+    const maxW = Math.max(240, viewport?.clientWidth || 720);
     const maxH = Math.max(180, Math.round(window.innerHeight * 0.41));
     const dispW = Math.min(maxW, maxH * cropAspect);
     const dispH = dispW / cropAspect;
@@ -1806,7 +2121,7 @@ function applyStageOverlays(step, stepNum) {
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   };
 
-  // Rounded input-field / region outline (`Kader / Omringing`)
+  // Rounded input-field / region outline
   const fieldBox = document.getElementById('fieldHighlight');
   const fieldBadge = document.getElementById('fieldHighlightBadge');
   const fieldDel = document.getElementById('btnRemoveFieldHighlight');
@@ -1858,43 +2173,55 @@ function applyStageOverlays(step, stepNum) {
     badge.classList.toggle('flip-left', cx > 0.88);
 
     if (dragSvg) {
-      // IMPORTANT: Never use `.hidden` on SVGElement (it is an HTMLElement-only IDL property,
-      // so `dragSvg.hidden = false` never removes `[hidden]` in Chromium/WebView2!).
       dragSvg.removeAttribute('hidden');
       if (step.drag_to_pos) {
         const [dmx, dmy] = mapPt(step.drag_to_pos[0], step.drag_to_pos[1]);
         const tx = Math.min(0.98, Math.max(0.02, dmx));
         const ty = Math.min(0.98, Math.max(0.02, dmy));
         const cropAspect = (crop.w * natW) / Math.max(1, crop.h * natH);
-        const svgData = buildDragOverlaySvg(cx, cy, tx, ty, cropAspect);
-        if (svgData) {
-          dragSvg.setAttribute('viewBox', svgData.viewBox);
-          dragSvg.setAttribute('preserveAspectRatio', 'none');
-          dragSvg.innerHTML = svgData.inner;
-          dragSvg.style.display = 'block';
-        } else {
-          dragSvg.style.display = 'none';
-          dragSvg.innerHTML = '';
+        const svgSig = `${cx.toFixed(3)},${cy.toFixed(3)},${tx.toFixed(3)},${ty.toFixed(3)},${cropAspect.toFixed(2)}`;
+        if (dragSvg.dataset.sig !== svgSig) {
+          dragSvg.dataset.sig = svgSig;
+          const svgData = buildDragOverlaySvg(cx, cy, tx, ty, cropAspect);
+          if (svgData) {
+            dragSvg.setAttribute('viewBox', svgData.viewBox);
+            dragSvg.setAttribute('preserveAspectRatio', 'none');
+            dragSvg.innerHTML = svgData.inner;
+            dragSvg.style.display = 'block';
+          } else {
+            dragSvg.style.display = 'none';
+            dragSvg.innerHTML = '';
+          }
         }
-      } else {
+      } else if (dragSvg.dataset.sig !== '') {
+        dragSvg.dataset.sig = '';
         dragSvg.style.display = 'none';
         dragSvg.innerHTML = '';
       }
     }
   } else {
     marker.hidden = true;
-    if (dragSvg) {
+    if (dragSvg && dragSvg.dataset.sig !== '') {
       dragSvg.removeAttribute('hidden');
+      dragSvg.dataset.sig = '';
       dragSvg.style.display = 'none';
       dragSvg.innerHTML = '';
     }
   }
 
-  // Interactive blur boxes
+  // Interactive blur boxes (only rebuild DOM when signature changes!)
   const blurLayer = document.getElementById('blurLayer');
-  blurLayer.innerHTML = '';
-  if (state.tool === 'blur' && step.blur_rects) {
-    step.blur_rects.forEach((br, bi) => {
+  const activeBlurs = state.tool === 'blur' && Array.isArray(step.blur_rects) ? step.blur_rects : [];
+  const blurDomSig =
+    activeBlurs.length === 0
+      ? ''
+      : `${step.id}|${crop.x.toFixed(3)},${crop.y.toFixed(3)},${crop.w.toFixed(3)},${crop.h.toFixed(3)}|` +
+        activeBlurs.map((b) => `${b.x.toFixed(3)},${b.y.toFixed(3)},${b.w.toFixed(3)},${b.h.toFixed(3)}`).join(';');
+
+  if (blurLayer.dataset.sig !== blurDomSig) {
+    blurLayer.dataset.sig = blurDomSig;
+    blurLayer.innerHTML = '';
+    activeBlurs.forEach((br, bi) => {
       const m = mapRect(br);
       if (!m) return;
       const box = document.createElement('div');
@@ -1908,11 +2235,12 @@ function applyStageOverlays(step, stepNum) {
       del.className = 'blur-box-del';
       if (m.y < 0.06 || m.x + m.w > 0.94) del.classList.add('flip-inside');
       del.textContent = '×';
-      del.title = 'Verwijder deze vervaging';
+      del.title = t('remove_blur_tip', 'Verwijder deze vervaging');
+      del.setAttribute('aria-label', t('remove_blur_tip', 'Verwijder deze vervaging'));
       del.addEventListener('click', (ev) => {
         ev.stopPropagation();
         flushAllPendingSaves();
-        const next = step.blur_rects.filter((_, idx) => idx !== bi);
+        const next = step.blur_rects.filter((_, i) => i !== bi);
         step.blur_rects = next;
         sendIpc('update_step', { id: step.id, blur_rects: next });
       });
@@ -1923,14 +2251,13 @@ function applyStageOverlays(step, stepNum) {
 }
 
 /* ============================================================================
-   MODE B: FULL SCROLLING DOCUMENT VIEW
+   MODE B: FULL SCROLLING DOCUMENT VIEW (Inline Title, Desc, Tip + Actions)
    ============================================================================ */
 function renderDocumentView(steps) {
   const container = document.getElementById('documentStage');
   const editorView = document.getElementById('editorView');
   const prevScrollTop = editorView ? editorView.scrollTop : 0;
 
-  // Preserve active textarea focus & caret position across background state pushes (e.g. update check)!
   let restoreFocus = null;
   if (!state.forceSyncInputs && document.activeElement && container.contains(document.activeElement)) {
     const el = document.activeElement;
@@ -1939,7 +2266,13 @@ function renderDocumentView(steps) {
       restoreFocus = {
         metaKey: el.dataset.docMeta || null,
         stepId: cardEl ? cardEl.dataset.stepId : null,
-        fieldType: el.hasAttribute('data-doc-title') ? 'title' : el.hasAttribute('data-doc-desc') ? 'desc' : null,
+        fieldType: el.hasAttribute('data-doc-title')
+          ? 'title'
+          : el.hasAttribute('data-doc-desc')
+            ? 'desc'
+            : el.hasAttribute('data-doc-tip')
+              ? 'tip'
+              : null,
         start: el.selectionStart,
         end: el.selectionEnd,
       };
@@ -1957,7 +2290,7 @@ function renderDocumentView(steps) {
     <div class="cover-accent-strip"></div>
     <div class="cover-top-row">
       <span class="sheet-kicker">${escapeHtml(company)}</span>
-      ${hasLogo ? `<img class="cover-logo" src="/api/brand/logo?v=${state.imgRev}" alt="">` : ''}
+      ${hasLogo ? `<img class="cover-logo" src="/api/brand/logo?v=${state.logoRev}" alt="">` : ''}
     </div>
     <textarea class="inline-field cover-title-field" rows="1" placeholder="${escapeHtml(t('cover_title_ph', 'Titel van je handleiding…'))}" data-doc-meta="title"></textarea>
     <textarea class="inline-field cover-sub-field" rows="1" placeholder="${escapeHtml(t('cover_sub_ph', 'Korte ondertitel…'))}" data-doc-meta="subtitle"></textarea>
@@ -1991,6 +2324,33 @@ function renderDocumentView(steps) {
   });
   container.appendChild(cover);
 
+  if (steps.length === 0) {
+    const emptyDoc = document.createElement('div');
+    emptyDoc.className = 'doc-empty-card';
+    emptyDoc.innerHTML = `
+      <strong>${escapeHtml(t('no_slides_yet', "Nog geen dia's."))}</strong>
+      <p class="sheet-muted">${escapeHtml(t('empty_desc', 'Klik op Start opname en doorloop rustig je stappen op Windows.'))}</p>
+      <div class="empty-actions">
+        <button type="button" class="btn btn-record-lg" data-doc-start-rec>
+          <span class="rec-mini-dot" aria-hidden="true"></span>
+          <span>${escapeHtml(t('start_recording', 'Start opname'))}</span>
+        </button>
+        <button type="button" class="btn btn-surface" data-doc-add-first-note>${escapeHtml(t('doc_add_note', '+ Notitie-dia'))}</button>
+      </div>
+    `;
+    emptyDoc.querySelector('[data-doc-start-rec]').addEventListener('click', () => {
+      flushAllPendingSaves();
+      sendIpc('start_recording', { new_guide: false });
+    });
+    emptyDoc.querySelector('[data-doc-add-first-note]').addEventListener('click', () => {
+      flushAllPendingSaves();
+      sendIpc('add_note_step');
+    });
+    container.appendChild(emptyDoc);
+    refreshFallbackTextareas(container);
+    return;
+  }
+
   const showStepNumbers = Boolean(state.settings?.branding?.show_step_numbers);
   steps.forEach((step, idx) => {
     const card = document.createElement('article');
@@ -1998,14 +2358,15 @@ function renderDocumentView(steps) {
     card.id = `doc-step-${step.id}`;
     card.dataset.stepId = step.id;
 
-    const appName = step.ui_info?.app_name ? `in ${escapeHtml(step.ui_info.app_name)}` : '';
+    const appText = formatAppCrumb(step.ui_info?.app_name);
     const localizedKind = kindLabel(step.kind);
 
     let shotHtml = '';
     if (step.screenshot_file) {
       const crop = computeNormalizedCrop(step);
-      const natW = step.image_width || 1600;
-      const natH = step.image_height || 900;
+      const hasKnownDim = Boolean(step.image_width > 0 && step.image_height > 0);
+      const natW = hasKnownDim ? step.image_width : 1600;
+      const natH = hasKnownDim ? step.image_height : 900;
       const cropAspect = ((crop.w * natW) / Math.max(1, crop.h * natH)).toFixed(4);
       const imgStyle = `position:absolute;left:${(-crop.x / crop.w) * 100}%;top:${(-crop.y / crop.h) * 100}%;width:${(1 / crop.w) * 100}%;height:${(1 / crop.h) * 100}%;max-width:none;`;
 
@@ -2023,9 +2384,10 @@ function renderDocumentView(steps) {
           const bh = Math.min(0.988 - by, (y1 - y0) + 0.016);
           const fB = by < 0.08 ? ' flip-bottom' : '';
           const fL = bx + bw > 0.94 ? ' flip-left' : '';
-          const badgeHtml = (showStepNumbers && !step.show_click_indicator)
-            ? `<span class="field-highlight-badge${fB}${fL}">${idx + 1}</span>`
-            : '';
+          const badgeHtml =
+            showStepNumbers && !step.show_click_indicator
+              ? `<span class="field-highlight-badge${fB}${fL}">${idx + 1}</span>`
+              : '';
           fieldBoxHtml = `<div class="field-highlight" style="left:${bx * 100}%;top:${by * 100}%;width:${bw * 100}%;height:${bh * 100}%">${badgeHtml}</div>`;
         }
       }
@@ -2055,7 +2417,7 @@ function renderDocumentView(steps) {
       }
 
       shotHtml = `
-        <div class="doc-step-shot is-loading" data-edit-step="${escapeHtml(step.id)}" style="aspect-ratio:${cropAspect}" title="${escapeHtml(t('doc_hover_edit', 'Klik om afbeelding te bewerken'))}">
+        <div class="doc-step-shot is-loading" data-edit-step="${escapeHtml(step.id)}" data-crop-w="${crop.w}" data-crop-h="${crop.h}" data-has-dim="${hasKnownDim ? '1' : '0'}" style="aspect-ratio:${cropAspect}" title="${escapeHtml(t('doc_hover_edit', 'Klik om afbeelding te bewerken'))}">
           <img src="${escapeHtml(stepShotUrl(step, false))}" alt="" loading="lazy" decoding="async" style="${imgStyle}">
           ${fieldBoxHtml}
           ${dragSvgHtml}
@@ -2065,49 +2427,81 @@ function renderDocumentView(steps) {
       `;
     }
 
-    const tipHtml = (step.tip || '').trim()
-      ? `<div class="doc-tip-readonly">
-           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>
-           <span>${escapeHtml(step.tip)}</span>
-         </div>`
-      : '';
+    const hasTip = Boolean((step.tip || '').trim());
 
     card.innerHTML = `
       <div class="doc-step-head">
         <div class="doc-step-meta">
           <span class="step-pill-num">${escapeHtml(t('dia_badge', 'Dia'))} ${idx + 1}</span>
           <span class="doc-kind-pill">${escapeHtml(localizedKind)}</span>
-          ${appName ? `<span class="step-app-crumb">${appName}</span>` : ''}
+          ${appText ? `<span class="step-app-crumb">${escapeHtml(appText)}</span>` : ''}
         </div>
-        <button type="button" class="text-link" data-focus-step="${escapeHtml(step.id)}">${escapeHtml(t('doc_edit_slide', 'Bewerk dia →'))}</button>
+        <div class="doc-step-actions">
+          <button type="button" class="icon-btn sm" data-doc-up title="${escapeHtml(t('step_up', 'Dia omhoog'))}" aria-label="${escapeHtml(t('step_up', 'Dia omhoog'))}"${idx === 0 ? ' disabled' : ''}>
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+          </button>
+          <button type="button" class="icon-btn sm" data-doc-down title="${escapeHtml(t('step_down', 'Dia omlaag'))}" aria-label="${escapeHtml(t('step_down', 'Dia omlaag'))}"${idx === steps.length - 1 ? ' disabled' : ''}>
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <button type="button" class="icon-btn sm" data-doc-dup title="${escapeHtml(t('step_duplicate', 'Dupliceer dia'))}" aria-label="${escapeHtml(t('step_duplicate', 'Dupliceer dia'))}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          </button>
+          <button type="button" class="icon-btn sm danger" data-doc-del title="${escapeHtml(t('step_delete', 'Verwijder dia'))}" aria-label="${escapeHtml(t('step_delete', 'Verwijder dia'))}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+          </button>
+          <button type="button" class="text-link" data-focus-step="${escapeHtml(step.id)}">${escapeHtml(t('doc_edit_slide', 'Bewerk dia →'))}</button>
+        </div>
       </div>
       <div class="sheet-prose">
         <textarea class="inline-field step-title-field" rows="1" placeholder="${escapeHtml(t('slide_title_ph', 'Titel van deze dia…'))}" data-doc-title></textarea>
         <textarea class="inline-field step-desc-field" rows="1" placeholder="${escapeHtml(t('slide_desc_ph', 'Voeg een korte uitleg toe voor de lezer…'))}" data-doc-desc></textarea>
       </div>
       ${shotHtml}
-      ${tipHtml}
+      <div class="tip-callout${hasTip ? ' has-tip' : ''}" data-doc-tip-wrap>
+        <span class="tip-callout-icon" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>
+        </span>
+        <textarea class="inline-field tip-callout-field" rows="1" placeholder="${escapeHtml(t('slide_tip_ph', 'Tip of aandachtspunt toevoegen (optioneel)…'))}" data-doc-tip></textarea>
+      </div>
     `;
 
     const titleField = card.querySelector('[data-doc-title]');
     const descField = card.querySelector('[data-doc-desc]');
+    const tipField = card.querySelector('[data-doc-tip]');
+    const tipWrap = card.querySelector('[data-doc-tip-wrap]');
     const docShotEl = card.querySelector('.doc-step-shot');
     if (docShotEl) {
-      wireProgressiveImg(docShotEl.querySelector('img'), docShotEl);
+      const shotImg = docShotEl.querySelector('img');
+      if (shotImg && docShotEl.dataset.hasDim === '0') {
+        shotImg.addEventListener(
+          'load',
+          () => {
+            if (shotImg.naturalWidth > 0 && shotImg.naturalHeight > 0) {
+              const cw = parseFloat(docShotEl.dataset.cropW || '1');
+              const ch = parseFloat(docShotEl.dataset.cropH || '1');
+              docShotEl.style.aspectRatio = ((cw * shotImg.naturalWidth) / Math.max(1, ch * shotImg.naturalHeight)).toFixed(4);
+            }
+          },
+          { once: true }
+        );
+      }
+      wireProgressiveImg(shotImg, docShotEl);
     }
+
     titleField.value = step.title || '';
     descField.value = step.description || '';
+    tipField.value = step.tip || '';
 
     const selectOnFocus = () => {
       if (state.selectedStepId !== step.id) {
         state.selectedStepId = step.id;
         syncActiveStepIdToBackend();
-        syncAiMenuState();
         syncOutlineSelection();
       }
     };
     titleField.addEventListener('focus', selectOnFocus);
     descField.addEventListener('focus', selectOnFocus);
+    tipField.addEventListener('focus', selectOnFocus);
 
     titleField.addEventListener('input', () => {
       autoResizeFallback(titleField);
@@ -2123,6 +2517,13 @@ function renderDocumentView(steps) {
       setSaveChipState(false);
       saveStepTextDebounced(step);
     });
+    tipField.addEventListener('input', () => {
+      autoResizeFallback(tipField);
+      step.tip = tipField.value;
+      if (tipWrap) tipWrap.classList.toggle('has-tip', Boolean(tipField.value.trim()));
+      setSaveChipState(false);
+      saveStepTextDebounced(step);
+    });
 
     const jumpToStep = () => {
       flushAllPendingSaves();
@@ -2135,6 +2536,20 @@ function renderDocumentView(steps) {
     };
 
     card.querySelector('[data-focus-step]').addEventListener('click', jumpToStep);
+    card.querySelector('[data-doc-up]')?.addEventListener('click', () => {
+      if (idx > 0) moveStep(idx, idx - 1);
+    });
+    card.querySelector('[data-doc-down]')?.addEventListener('click', () => {
+      if (idx < steps.length - 1) moveStep(idx, idx + 1);
+    });
+    card.querySelector('[data-doc-dup]')?.addEventListener('click', () => {
+      flushAllPendingSaves();
+      sendIpc('duplicate_step', { id: step.id });
+    });
+    card.querySelector('[data-doc-del]')?.addEventListener('click', () => {
+      flushAllPendingSaves();
+      sendIpc('delete_step', { id: step.id });
+    });
     const shotEl = card.querySelector('[data-edit-step]');
     if (shotEl) shotEl.addEventListener('click', jumpToStep);
 
@@ -2146,7 +2561,7 @@ function renderDocumentView(steps) {
   foot.innerHTML = `
     <button type="button" class="btn btn-surface" data-doc-add-note>${escapeHtml(t('doc_add_note', '+ Notitie-dia'))}</button>
     <button type="button" class="btn btn-surface" data-doc-continue-rec>
-      <span class="rec-mini-dot"></span>
+      <span class="rec-mini-dot" aria-hidden="true"></span>
       <span>${escapeHtml(t('continue_recording', 'Verder opnemen'))}</span>
     </button>
   `;
@@ -2169,7 +2584,13 @@ function renderDocumentView(steps) {
     } else if (restoreFocus.stepId && restoreFocus.fieldType) {
       const cardEl = container.querySelector(`.doc-step-card[data-step-id="${CSS.escape(restoreFocus.stepId)}"]`);
       if (cardEl) {
-        targetEl = cardEl.querySelector(restoreFocus.fieldType === 'title' ? '[data-doc-title]' : '[data-doc-desc]');
+        const sel =
+          restoreFocus.fieldType === 'title'
+            ? '[data-doc-title]'
+            : restoreFocus.fieldType === 'desc'
+              ? '[data-doc-desc]'
+              : '[data-doc-tip]';
+        targetEl = cardEl.querySelector(sel);
       }
     }
     if (targetEl) {
@@ -2188,14 +2609,15 @@ function setValSafe(id, value) {
 }
 
 /* ============================================================================
-   SETTINGS (DRAFT-BUFFERED) & EXPORT DIALOG SYNC
+   SETTINGS (DRAFT-BUFFERED, 3 WAI-ARIA TABS) & EXPORT DIALOG SYNC
    ============================================================================ */
 function openSettingsModal(stab = 'branding') {
   if (!state.settings) return;
+  const safeTab = ['branding', 'recording', 'updates'].includes(stab) ? stab : 'branding';
   state.settingsDraft = cloneJson(state.settings);
   hideSettingsTransferBanner();
   syncSettingsDialogValues();
-  switchSettingsTab(stab);
+  switchSettingsTab(safeTab, false);
   openDialogSafe(document.getElementById('settingsDialog'));
 }
 
@@ -2229,6 +2651,45 @@ function showSettingsTransferBanner(kind, title, msg, buttons = []) {
   banner.hidden = false;
 }
 
+function handleBrandActionDone(data) {
+  if (!data) return;
+  if (data.ok) {
+    // Always bump logoRev so replacing an existing logo file with the same filename forces an instant preview reload!
+    state.logoRev++;
+    if (document.getElementById('settingsDialog')?.open) {
+      syncSettingsDialogValues();
+      showSettingsTransferBanner(
+        'ok',
+        data.title || 'Sjabloon bijgewerkt',
+        data.message || '',
+        [
+          {
+            label: t('close', 'Sluiten'),
+            onClick: hideSettingsTransferBanner,
+          },
+        ]
+      );
+    } else {
+      showToast(data.action === 'clear' ? 'info' : 'success', data.title || 'Sjabloon bijgewerkt', data.message || '');
+    }
+    if (state.view === 'editor' && (state.editingOverview || state.editorMode === 'document')) {
+      renderEditor();
+    }
+  } else {
+    const errMsg = data.message || 'Kon bestand niet laden.';
+    if (document.getElementById('settingsDialog')?.open) {
+      showSettingsTransferBanner('err', data.title || 'Kon bestand niet laden', errMsg, [
+        {
+          label: t('close', 'Sluiten'),
+          onClick: hideSettingsTransferBanner,
+        },
+      ]);
+    } else {
+      showToast('error', data.title || 'Sjabloon', errMsg);
+    }
+  }
+}
+
 function handleSettingsBundleDone(data) {
   if (!data) return;
   if (!data.ok) {
@@ -2245,7 +2706,7 @@ function handleSettingsBundleDone(data) {
     const btns = [];
     if (data.folder) {
       btns.push({
-        label: 'Map openen',
+        label: t('open_folder', 'Open map'),
         onClick: () => sendIpc('open_path', { path: data.folder }),
       });
     }
@@ -2266,21 +2727,11 @@ function handleSettingsBundleDone(data) {
       syncSettingsDialogValues();
       syncExportDialogValues();
     }
-    const btns = [];
-    let extra = '';
-    if (data.ai_preset_installed === false) {
-      extra = ' Het gekozen taalmodel is op deze pc nog niet gedownload.';
-      btns.push({
-        label: 'Naar Schrijfhulp',
-        onClick: () => switchSettingsTab('ai'),
-      });
-    }
     if (document.getElementById('settingsDialog')?.open) {
       showSettingsTransferBanner(
         'ok',
         'Alle instellingen overgenomen!',
-        `Geïmporteerd uit ${data.filename || 'bestand'}: ${data.summary || 'alle voorkeuren'}.${extra}`,
-        btns
+        `Geïmporteerd uit ${data.filename || 'bestand'}: ${data.summary || 'alle voorkeuren'}.`
       );
     } else {
       showToast('success', 'Instellingen geïmporteerd', `${data.summary || 'Alle voorkeuren'} overgenomen.`);
@@ -2301,34 +2752,34 @@ function collectSettingsDraftFromDom() {
     if (numEl) prof.branding.show_step_numbers = numEl.checked;
     syncActiveProfileBranding(s);
   }
-  const toneEl = document.getElementById('setAiTone');
-  const instrEl = document.getElementById('setAiInstructions');
   const langEl = document.getElementById('setLanguage');
   const cropEl = document.getElementById('setDefCrop');
   const typingEl = document.getElementById('setCaptureTyping');
   const scEl = document.getElementById('setCaptureShortcuts');
-  const consentEl = document.getElementById('setRecordingConsent');
   const updEl = document.getElementById('setAutoCheckUpdates');
-  if (toneEl) s.ai.tone = toneEl.value;
-  if (instrEl) s.ai.custom_instructions = instrEl.value.trim();
   if (langEl) s.language = langEl.value || 'auto';
   if (cropEl) s.default_crop_mode = cropEl.value;
   if (typingEl) s.capture_typing = typingEl.checked;
   if (scEl) s.capture_shortcuts = scEl.checked;
-  if (consentEl) s.recording_consent_given = consentEl.checked;
   if (updEl) s.auto_check_updates = updEl.checked;
   return s;
 }
 
-function switchSettingsTab(stab) {
-  document.querySelectorAll('#settingsTabs .modal-tab').forEach((t) => {
-    const active = t.dataset.stab === stab;
-    t.classList.toggle('active', active);
-    t.setAttribute('aria-selected', active ? 'true' : 'false');
+function switchSettingsTab(stab, moveFocus = false) {
+  let activeTab = null;
+  document.querySelectorAll('#settingsTabs .modal-tab').forEach((tab) => {
+    const active = tab.dataset.stab === stab;
+    tab.classList.toggle('active', active);
+    tab.setAttribute('aria-selected', active ? 'true' : 'false');
+    tab.tabIndex = active ? 0 : -1;
+    if (active) activeTab = tab;
   });
   document.querySelectorAll('.stab-panel').forEach((p) => {
     p.hidden = p.id !== `stab-${stab}`;
   });
+  if (moveFocus && activeTab) {
+    activeTab.focus();
+  }
 }
 
 function syncSettingsDialogValues() {
@@ -2339,7 +2790,7 @@ function syncSettingsDialogValues() {
   if (!prof) return;
   const b = prof.branding || {};
 
-  // Tab 1: Sjablonen (multi-profile selector + fields)
+  // Tab 1: Sjablonen
   const profSel = document.getElementById('setProfileSelect');
   if (profSel) {
     profSel.innerHTML = '<button><selectedcontent></selectedcontent></button>';
@@ -2377,7 +2828,12 @@ function syncSettingsDialogValues() {
   const hasLogo = Boolean(b.logo_path);
   document.getElementById('brandLogoPreview').hidden = !hasLogo;
   if (hasLogo) {
-    document.getElementById('brandLogoImg').src = `/api/brand/logo?profile=${encodeURIComponent(prof.id)}&v=${state.imgRev}`;
+    const logoImg = document.getElementById('brandLogoImg');
+    const url = `/api/brand/logo?profile=${encodeURIComponent(prof.id)}&v=${state.logoRev}`;
+    if (logoImg && logoImg.dataset.logoUrl !== url) {
+      logoImg.dataset.logoUrl = url;
+      logoImg.src = url;
+    }
   }
 
   const logoName = b.logo_path ? (b.logo_source_name || 'Eigen logo') : null;
@@ -2401,38 +2857,7 @@ function syncSettingsDialogValues() {
   const resetRow = document.getElementById('brandResetRow');
   if (resetRow) resetRow.hidden = !(logoName || wordName || pptxName);
 
-  // Tab 2: Schrijfhulp
-  const curPreset = s.ai?.builtin_preset || 'Qwen15B';
-  document.querySelectorAll('input[name="builtinPreset"]').forEach((r) => {
-    r.checked = r.value === curPreset;
-  });
-
-  document.querySelectorAll('[data-preset-badge]').forEach((el) => {
-    const installed = state.aiInstalledPresets.includes(el.dataset.presetBadge);
-    el.classList.toggle('installed', installed);
-    el.textContent = installed ? t('installed_check', 'Geïnstalleerd ✓') : t('not_downloaded', 'Niet gedownload');
-  });
-
-  const installedCur = state.aiInstalledPresets.includes(curPreset);
-  const badge = document.getElementById('settingsAiBadge');
-  badge.classList.toggle('ready', installedCur);
-  badge.textContent = installedCur
-    ? t('ai_installed_ready', 'Geïnstalleerd & klaar voor gebruik')
-    : t('ai_not_downloaded', 'Nog niet gedownload');
-
-  const installBtn = document.getElementById('btnSettingsInstallAi');
-  const deleteBtn = document.getElementById('btnSettingsDeleteAi');
-  installBtn.hidden = installedCur;
-  deleteBtn.hidden = !installedCur;
-
-  const normalizedTone = normalizeToneValue(s.ai?.tone);
-  const toneSel = document.getElementById('setAiTone');
-  if (toneSel && TONE_PRESETS.includes(normalizedTone)) {
-    toneSel.value = normalizedTone;
-  }
-  setValSafe('setAiInstructions', s.ai?.custom_instructions || '');
-
-  // Tab 3: Algemeen & Opnemen (20-Language Picker + Capture Defaults)
+  // Tab 2: Algemeen & Opnemen
   const langSel = document.getElementById('setLanguage');
   if (langSel && window.GS_I18N) {
     window.GS_I18N.populateLanguageSelect(langSel, state.detectedSystemLanguage);
@@ -2441,14 +2866,12 @@ function syncSettingsDialogValues() {
   document.getElementById('setDefCrop').value = s.default_crop_mode || 'SmartZoom';
   const typingEl = document.getElementById('setCaptureTyping');
   const scEl = document.getElementById('setCaptureShortcuts');
-  const consentEl = document.getElementById('setRecordingConsent');
   const typingOn = s.capture_typing !== false;
   if (typingEl) typingEl.checked = typingOn;
   if (scEl) {
     scEl.checked = Boolean(s.capture_shortcuts);
     scEl.disabled = !typingOn;
   }
-  if (consentEl) consentEl.checked = Boolean(s.recording_consent_given);
 
   const adminBadge = document.getElementById('adminActiveBadge');
   const relaunchBtn = document.getElementById('btnRelaunchAdmin');
@@ -2474,7 +2897,7 @@ function syncSettingsDialogValues() {
     }
   }
 
-  // Tab 4: Updates
+  // Tab 3: Updates
   const autoUpd = document.getElementById('setAutoCheckUpdates');
   if (autoUpd) autoUpd.checked = s.auto_check_updates !== false;
   syncUpdatesTab();
@@ -2494,7 +2917,7 @@ function syncUpdatesTab() {
   verEl.textContent = `GuideSlide v${state.appVersion}`;
   if (modeEl) modeEl.textContent = state.installModeLabel || 'Windows-app';
 
-  const autoCheckRow = document.getElementById('setAutoCheckUpdates')?.closest('.toggle-row');
+  const autoCheckRow = document.getElementById('autoCheckUpdatesRow');
   const actionsRow = document.getElementById('updateActionsRow');
   const releasesBtn = document.getElementById('btnOpenReleasesPage');
   const shaNote = document.getElementById('updateShaNote');
@@ -2564,9 +2987,7 @@ function syncUpdatesTab() {
   } else if (info) {
     badgeEl.classList.add('ready');
     badgeEl.textContent = t('updates_uptodate', 'Up-to-date ✓');
-    if (textEl) {
-      textEl.textContent = `GuideSlide v${info.current_version}`;
-    }
+    if (textEl) textEl.textContent = `GuideSlide v${info.current_version}`;
     if (installBtn) installBtn.hidden = true;
     if (notesDet) notesDet.hidden = true;
   } else {
@@ -2585,6 +3006,13 @@ function syncUpdatesTab() {
 
 function syncExportDialogValues() {
   if (!state.settings) return;
+  const hasSteps = Boolean(state.project?.steps?.length);
+  const emptyNotice = document.getElementById('exportEmptyNotice');
+  if (emptyNotice) emptyNotice.hidden = hasSteps;
+  document.querySelectorAll('#exportDialog .export-card').forEach((card) => {
+    card.disabled = !hasSteps;
+  });
+
   let mp4q = state.settings.mp4_quality || 'FullHd1080p';
   if (mp4q === 'Ultra1080p60') mp4q = 'FullHd1080p';
   document.querySelectorAll('#mp4QualityCards .q-card').forEach((c) => {
@@ -2635,9 +3063,27 @@ function syncExportDialogValues() {
 function promoteTopLayer(el) {
   if (!el || typeof el.showPopover !== 'function') return;
   try {
-    if (el.matches(':popover-open')) el.hidePopover();
-    el.showPopover();
+    if (!el.matches(':popover-open')) {
+      el.showPopover();
+    }
   } catch (_) {}
+}
+
+function announceLive(text) {
+  if (!text) return;
+  if (typeof document.ariaNotify === 'function') {
+    try {
+      document.ariaNotify(text);
+      return;
+    } catch (_) {}
+  }
+  const live = document.getElementById('ariaLiveFallback');
+  if (live) {
+    live.textContent = '';
+    requestAnimationFrame(() => {
+      live.textContent = text;
+    });
+  }
 }
 
 function dismissOverlaysForRecording() {
@@ -2646,10 +3092,10 @@ function dismissOverlaysForRecording() {
     stack.innerHTML = '';
     hidePopoverSafe('toastStack');
   }
+  hidePopoverSafe('dropOverlay');
   hideProgress();
-  hidePopoverSafe('aiPopover');
   document.querySelectorAll('dialog[open]').forEach((dlg) => {
-    try { dlg.close(); } catch (_) {}
+    try { dlg.close('cancel'); } catch (_) {}
   });
 }
 
@@ -2660,11 +3106,15 @@ function showProgress(frac, text, cancellable = false) {
   if (!wasOpen) {
     state.cancellingProgress = false;
   }
+  const label = text || 'Bezig…';
   if (!state.cancellingProgress) {
-    document.getElementById('progressText').textContent = text || 'Bezig…';
+    document.getElementById('progressText').textContent = label;
   }
-  const pct = Math.round(Math.min(1, Math.max(0.03, frac || 0.1)) * 100);
-  document.getElementById('progressBarFill').style.width = `${pct}%`;
+  const safeFrac = typeof frac === 'number' && Number.isFinite(frac) ? frac : 0;
+  const pct = Math.round(Math.min(1, Math.max(0, safeFrac)) * 100);
+  document.getElementById('progressBarFill').style.width = `${Math.max(3, pct)}%`;
+  const nativeProg = document.getElementById('progressBarNative');
+  if (nativeProg) nativeProg.value = pct;
   document.getElementById('progressPct').textContent = `${pct}%`;
 
   const cancelBtn = document.getElementById('btnCancelProgress');
@@ -2672,58 +3122,58 @@ function showProgress(frac, text, cancellable = false) {
     cancelBtn.hidden = !cancellable;
     if (!state.cancellingProgress) {
       cancelBtn.disabled = false;
-      cancelBtn.textContent = 'Annuleren';
+      cancelBtn.textContent = t('cancel', 'Annuleren');
     }
   }
   if (!wasOpen) {
+    state.progressWasOpen = true;
     promoteTopLayer(pill);
+    announceLive(label);
   }
 }
 
 function hideProgress() {
   state.cancellingProgress = false;
-  const pill = document.getElementById('progressPill');
+  state.progressWasOpen = false;
   hidePopoverSafe('progressPill');
   const cancelBtn = document.getElementById('btnCancelProgress');
   if (cancelBtn) {
     cancelBtn.disabled = false;
-    cancelBtn.textContent = 'Annuleren';
+    cancelBtn.textContent = t('cancel', 'Annuleren');
     cancelBtn.hidden = true;
-  }
-  if (pill && typeof pill.hidePopover !== 'function') {
-    pill.hidden = true;
   }
 }
 
 function flushQueuedToastsIfNoModal() {
   if (state.recording || document.querySelector('dialog[open]') || state.queuedToasts.length === 0) return;
   const queued = state.queuedToasts.splice(0);
-  queued.forEach((t) => showToast(t.kind, t.title, t.message, t.actions, { ...t.options, suppressWhenModalOpen: false }));
+  queued.forEach((item) =>
+    showToast(item.kind, item.title, item.message, item.actions, { ...item.options, suppressWhenModalOpen: false })
+  );
 }
 
 function showToast(kind, title, message, actions = [], options = {}) {
-  // Never surface top-layer toasts over the compact floating recording bar; queue until recording stops
   if (state.recording) {
     state.queuedToasts.push({ kind, title, message, actions, options });
     return;
   }
-  // Queue toasts while any modal dialog is open (browser top-layer inertness makes external toasts unclickable!)
   if (options.suppressWhenModalOpen !== false && document.querySelector('dialog[open]')) {
     state.queuedToasts.push({ kind, title, message, actions, options });
     return;
   }
 
   const stack = document.getElementById('toastStack');
-  const priorFocus = document.activeElement instanceof HTMLElement && !stack.contains(document.activeElement)
-    ? document.activeElement
-    : null;
+  const priorFocus =
+    document.activeElement instanceof HTMLElement && !stack.contains(document.activeElement)
+      ? document.activeElement
+      : null;
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.innerHTML = `
     <div class="toast-head">
       <div class="toast-title"></div>
-      <button type="button" class="toast-close" aria-label="Melding sluiten">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      <button type="button" class="toast-close" aria-label="${escapeHtml(t('close', 'Sluiten'))}">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
       </button>
     </div>
     <div class="toast-msg"></div>
@@ -2733,8 +3183,9 @@ function showToast(kind, title, message, actions = [], options = {}) {
 
   const dismiss = () => {
     const hadFocus = el.contains(document.activeElement);
-    const nextFocus = el.nextElementSibling?.querySelector('.toast-close')
-      || el.previousElementSibling?.querySelector('.toast-close');
+    const nextFocus =
+      el.nextElementSibling?.querySelector('.toast-close') ||
+      el.previousElementSibling?.querySelector('.toast-close');
     el.remove();
     if (stack.children.length === 0) {
       hidePopoverSafe('toastStack');
@@ -2767,17 +3218,7 @@ function showToast(kind, title, message, actions = [], options = {}) {
 
   stack.appendChild(el);
   promoteTopLayer(stack);
-
-  const announcement = `${title}. ${message}${actions.length ? ' Acties beschikbaar.' : ''}`;
-  if (typeof document.ariaNotify === 'function') {
-    try { document.ariaNotify(announcement); } catch (_) {}
-  } else {
-    const live = document.getElementById('ariaLiveFallback');
-    if (live) {
-      live.textContent = '';
-      requestAnimationFrame(() => { live.textContent = announcement; });
-    }
-  }
+  announceLive(`${title}. ${message}${actions.length ? ' Acties beschikbaar.' : ''}`);
 
   const duration = options.duration || (actions.length ? 9000 : 5500);
   let timerId = null;
@@ -2841,7 +3282,6 @@ function scheduleMetaSave() {
     title: state.project.title,
     subtitle: state.project.subtitle,
     introduction: state.project.introduction,
-    ai_context: state.project.ai_context || '',
   };
   clearTimeout(pendingMetaTimer);
   pendingMetaTimer = setTimeout(flushPendingMetaSave, 300);
@@ -2858,7 +3298,6 @@ function flushPendingMetaSave() {
     title: p.title,
     subtitle: p.subtitle,
     introduction: p.introduction,
-    ai_context: p.ai_context,
   });
   setSaveChipState(true);
 }
@@ -2872,7 +3311,6 @@ function reapplyPendingEditsToProject() {
     state.project.title = pendingMetaPayload.title;
     state.project.subtitle = pendingMetaPayload.subtitle;
     state.project.introduction = pendingMetaPayload.introduction;
-    state.project.ai_context = pendingMetaPayload.ai_context;
   }
   if (pendingStepSaves.size > 0 && Array.isArray(state.project.steps)) {
     for (const [id, saved] of pendingStepSaves.entries()) {
@@ -2936,10 +3374,28 @@ function saveStepTextDebounced(step) {
 function wireEvents() {
   wireDialogs();
 
-  // Floating Recorder Controls
-  document.getElementById('dragGrip').addEventListener('mousedown', () => sendIpc('drag_window'));
-  document.getElementById('btnRecPause').addEventListener('click', () => sendIpc('toggle_pause'));
-  document.getElementById('btnRecShot').addEventListener('click', () => sendIpc('manual_screenshot'));
+  // Flush any in-flight typing immediately before window closes
+  window.addEventListener('beforeunload', flushAllPendingSaves);
+  window.addEventListener('pagehide', flushAllPendingSaves);
+
+  // Floating Recorder Controls (entire non-button bar surface is draggable!)
+  document.getElementById('recorderPill').addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || e.target.closest('button')) return;
+    sendIpc('drag_window');
+  });
+  document.getElementById('dragGrip').addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    sendIpc('drag_window');
+  });
+  document.getElementById('btnRecPause').addEventListener('click', () => {
+    if (state.stoppingRecording) return;
+    sendIpc('toggle_pause');
+  });
+  document.getElementById('btnRecShot').addEventListener('click', () => {
+    if (state.stoppingRecording) return;
+    sendIpc('manual_screenshot');
+  });
   document.getElementById('btnRecStop').addEventListener('click', () => {
     if (state.stoppingRecording) return;
     setStopButtonBusy(true);
@@ -2950,11 +3406,23 @@ function wireEvents() {
   document.getElementById('btnRailToggle').addEventListener('click', toggleRail);
   document.getElementById('btnRailClose').addEventListener('click', toggleRail);
   document.getElementById('railBackdrop').addEventListener('click', closeRailOverlayIfNarrow);
+
+  // ResizeObserver on #shotViewport keeps ActiveWindow aspect & overlays crisp on rail toggle/resize
+  const shotViewport = document.getElementById('shotViewport');
+  if (shotViewport && typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => {
+      const sel = getSelectedStep();
+      if (sel && state.view === 'editor' && state.editorMode === 'step' && !state.editingOverview && sel.step.screenshot_file) {
+        scheduleStageOverlays(sel.step, sel.idx + 1);
+      }
+    });
+    ro.observe(shotViewport);
+  }
   window.addEventListener('resize', () => {
     syncRailClasses();
     const sel = getSelectedStep();
     if (sel && state.view === 'editor' && state.editorMode === 'step' && !state.editingOverview && sel.step.screenshot_file) {
-      applyStageOverlays(sel.step, sel.idx + 1);
+      scheduleStageOverlays(sel.step, sel.idx + 1);
     }
   });
 
@@ -2970,7 +3438,6 @@ function wireEvents() {
 
   function performRedo() {
     if (!state.canRedo) return;
-    // Discard stale debounce timers so redo_stack is NEVER wiped right before redo!
     cancelAllPendingSaves();
     sendIpc('redo');
   }
@@ -2984,22 +3451,23 @@ function wireEvents() {
     btn.disabled = true;
     btn.textContent = 'Stoppen…';
     document.getElementById('progressText').textContent = 'Bezig met annuleren…';
-    sendIpc('cancel_ai');
+    sendIpc('cancel_task');
   });
 
-  // Navigation: Bibliotheek & Brand Home
+  // Navigation: Bibliotheek & Brand Home (triggers async background refresh too)
   const goToLibrary = () => {
     flushAllPendingSaves();
     state.view = 'library';
     closeRailOverlayIfNarrow();
     renderViewVisibility();
     renderLibrary();
+    sendIpc('refresh_library');
   };
   document.getElementById('navLibrary').addEventListener('click', goToLibrary);
   document.getElementById('btnBrandHome').addEventListener('click', goToLibrary);
   document.getElementById('btnCrumbLib').addEventListener('click', goToLibrary);
 
-  // Centered Mode Switch (Stap | Document)
+  // Centered Mode Switch (Dia | Document)
   document.getElementById('modeStepBtn').addEventListener('click', () => {
     flushAllPendingSaves();
     state.editorMode = 'step';
@@ -3014,13 +3482,14 @@ function wireEvents() {
     renderEditor();
   });
 
-  // Recording CTAs:
-  // 'Nieuwe opname' ALWAYS starts a fresh manual; 'Verder opnemen' appends to current manual!
-  // Note: dismissOverlaysForRecording() runs when recording actually begins (in case='state'),
-  // so opening the consent dialog never flashes or drops pending toasts prematurely.
+  // Recording CTAs (instant start — zero permission gate!)
   document.getElementById('btnRecord').addEventListener('click', () => {
     flushAllPendingSaves();
     closeRailOverlayIfNarrow();
+    sendIpc('start_recording', { new_guide: true });
+  });
+  document.getElementById('btnHeaderRecord')?.addEventListener('click', () => {
+    flushAllPendingSaves();
     sendIpc('start_recording', { new_guide: true });
   });
   document.getElementById('btnContinueRecord').addEventListener('click', () => {
@@ -3060,54 +3529,20 @@ function wireEvents() {
   document.getElementById('btnThemeLight').addEventListener('click', () => setTheme(false));
   document.getElementById('btnThemeDark').addEventListener('click', () => setTheme(true));
 
-  // Schrijfhulp Popover Actions & Per-Manual Context Steering
-  document.getElementById('popAiContext').addEventListener('input', (e) => {
-    if (!state.project) return;
-    state.project.ai_context = e.target.value;
-    scheduleMetaSave();
-  });
-  document.getElementById('btnPopOfflinePolish').addEventListener('click', () => {
+  // Direct 1-click Windows OCR Foto-controle
+  document.getElementById('btnPhotoCheck')?.addEventListener('click', () => {
+    if (!state.project?.steps?.length) return;
     flushAllPendingSaves();
-    hidePopoverSafe('aiPopover');
     sendIpc('smart_offline_polish');
   });
-  document.getElementById('btnPopAiSingle')?.addEventListener('click', () => {
-    const sel = getSelectedStep();
-    if (!sel) return;
-    const ctxVal = document.getElementById('popAiContext')?.value ?? state.project?.ai_context ?? '';
-    if (state.project) state.project.ai_context = ctxVal;
-    flushAllPendingSaves();
-    hidePopoverSafe('aiPopover');
-    sendIpc('polish_single_step_ai', { step_id: sel.step.id, ai_context: ctxVal });
-  });
-  document.getElementById('btnPopAiPrimary').addEventListener('click', () => {
-    const ctxVal = document.getElementById('popAiContext')?.value ?? state.project?.ai_context ?? '';
-    if (state.project) state.project.ai_context = ctxVal;
-    flushAllPendingSaves();
-    hidePopoverSafe('aiPopover');
-    const preset = state.settings?.ai?.builtin_preset || 'Qwen15B';
-    const aiReady = state.aiInstalledPresets.includes(preset);
-    if (!aiReady) {
-      sendIpc('install_builtin_ai', { preset });
-    } else {
-      sendIpc('polish_ai', { ai_context: ctxVal });
-    }
-  });
-  document.getElementById('btnPopAiSettings').addEventListener('click', () => {
-    hidePopoverSafe('aiPopover');
-    openSettingsModal('ai');
-  });
-  document.getElementById('btnPopTranslate')?.addEventListener('click', () => {
-    hidePopoverSafe('aiPopover');
-    openTranslateDialog();
-  });
 
-  // Per-Guide Language & Local Translation Triggers + Dialog
+  // Per-Guide Language Dialog (100% instant, zero AI models)
   document.getElementById('btnGuideLang')?.addEventListener('click', openTranslateDialog);
   document.getElementById('btnCoverLang')?.addEventListener('click', openTranslateDialog);
-  document.getElementById('btnTranslateInstallAi')?.addEventListener('click', () => {
-    closeDialogAnimated(document.getElementById('translateDialog'));
-    openSettingsModal('ai');
+  document.getElementById('btnTranslateAppLang')?.addEventListener('click', async () => {
+    await closeDialogAnimated(document.getElementById('translateDialog'), 'cancel');
+    openSettingsModal('recording');
+    requestAnimationFrame(() => document.getElementById('setLanguage')?.focus());
   });
   document.querySelectorAll('input[name="translateMode"]').forEach((r) => {
     r.addEventListener('change', syncTranslateDialogCta);
@@ -3119,8 +3554,8 @@ function wireEvents() {
     const mode = document.querySelector('input[name="translateMode"]:checked')?.value || 'quick';
     const createCopy = Boolean(document.getElementById('translateCreateCopy')?.checked);
     const currentCode = resolveGuideLanguage();
-    if (mode === 'ai' && !createCopy && targetLang === currentCode) {
-      closeDialogAnimated(dlg);
+    if (!createCopy && targetLang === currentCode) {
+      closeDialogAnimated(dlg, 'cancel');
       showToast(
         'info',
         t('translate_title', 'Taal van deze handleiding'),
@@ -3129,14 +3564,12 @@ function wireEvents() {
       return;
     }
     flushAllPendingSaves();
-    closeDialogAnimated(dlg);
-    if (mode === 'ai') {
-      sendIpc('translate_guide_ai', { language: targetLang, create_copy: createCopy });
-    } else if (mode === 'meta') {
-      sendIpc('set_guide_language', { language: targetLang, convert_steps: false, create_copy: createCopy });
-    } else {
-      sendIpc('set_guide_language', { language: targetLang, convert_steps: true, create_copy: createCopy });
-    }
+    closeDialogAnimated(dlg, 'apply');
+    sendIpc('set_guide_language', {
+      language: targetLang,
+      convert_steps: mode !== 'meta',
+      create_copy: createCopy,
+    });
   });
 
   // Modals Open
@@ -3149,21 +3582,22 @@ function wireEvents() {
     closeRailOverlayIfNarrow();
     openSettingsModal('branding');
   });
+  document.getElementById('btnHeaderSettings')?.addEventListener('click', () => {
+    openSettingsModal('branding');
+  });
   document.getElementById('btnRailUpdate').addEventListener('click', () => {
     closeRailOverlayIfNarrow();
     openSettingsModal('updates');
   });
 
-  // Confirm Dialog OK
+  // Confirm Dialog OK (dispatches via dialog.returnValue = 'confirm' in close listener!)
   document.getElementById('btnConfirmOk').addEventListener('click', () => {
-    const fn = state.pendingConfirm;
-    state.pendingConfirm = null;
-    closeDialogAnimated(document.getElementById('confirmDialog'));
-    if (fn) fn();
+    closeDialogAnimated(document.getElementById('confirmDialog'), 'confirm');
   });
 
   // Library Actions
   document.getElementById('libSearch').addEventListener('input', renderLibrary);
+  document.getElementById('libSort')?.addEventListener('change', renderLibrary);
   document.getElementById('btnLibNewEmpty').addEventListener('click', () => {
     flushAllPendingSaves();
     state.view = 'editor';
@@ -3200,7 +3634,7 @@ function wireEvents() {
       state.project.subtitle = document.getElementById('ovSubInput').value;
       state.project.introduction = document.getElementById('ovIntroInput').value;
       document.getElementById('headerTitleInput').value = state.project.title;
-      document.getElementById('sidebarGuideTitle').textContent = state.project.title || 'Naamloze handleiding';
+      document.getElementById('sidebarGuideTitle').textContent = state.project.title || t('untitled_manual', 'Naamloze handleiding');
       setSaveChipState(false);
       scheduleMetaSave();
     });
@@ -3235,9 +3669,7 @@ function wireEvents() {
     const sel = getSelectedStep();
     if (!sel) return;
     const steps = state.project?.steps || [];
-    const nextSel = sel.idx > 0
-      ? steps[sel.idx - 1]
-      : steps[sel.idx + 1] || null;
+    const nextSel = sel.idx > 0 ? steps[sel.idx - 1] : steps[sel.idx + 1] || null;
     state.selectedStepId = nextSel ? nextSel.id : null;
     state.lastSelectedStepIdx = sel.idx > 0 ? sel.idx - 1 : 0;
     sendIpc('delete_step', { id: sel.step.id });
@@ -3317,7 +3749,25 @@ function wireEvents() {
     renderEditor();
   });
 
-  // Docked Media Toolbar
+  // WAI-ARIA Docked Media Toolbar + Roving Arrow Key Navigation
+  const stageToolbar = document.getElementById('stageToolbar');
+  if (stageToolbar) {
+    stageToolbar.addEventListener('keydown', (e) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+      if (e.target.tagName === 'INPUT') return;
+      const items = Array.from(stageToolbar.querySelectorAll('button:not([hidden]):not(:disabled)'));
+      const curIdx = items.indexOf(document.activeElement);
+      if (curIdx < 0 || items.length < 2) return;
+      e.preventDefault();
+      let nextIdx = curIdx;
+      if (e.key === 'ArrowRight') nextIdx = (curIdx + 1) % items.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (curIdx - 1 + items.length) % items.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = items.length - 1;
+      items[nextIdx]?.focus();
+    });
+  }
+
   document.getElementById('toolMoveClick').addEventListener('click', () => {
     state.tool = 'move';
     renderEditor();
@@ -3329,6 +3779,20 @@ function wireEvents() {
   document.getElementById('toolDrawBlur').addEventListener('click', () => {
     state.tool = 'blur';
     renderEditor();
+  });
+  document.getElementById('stageBlurBadge')?.addEventListener('click', () => {
+    state.tool = 'blur';
+    renderEditor();
+  });
+
+  document.getElementById('btnRecognizeBtn')?.addEventListener('click', () => {
+    const sel = getSelectedStep();
+    if (!sel || !sel.step.screenshot_file || sel.step.kind === 'TypeText') return;
+    if (state.recognizingStepId === sel.step.id) return;
+    flushAllPendingSaves();
+    state.recognizingStepId = sel.step.id;
+    syncRecognizeButtonState();
+    sendIpc('recognize_step_button', { id: sel.step.id });
   });
 
   document.getElementById('btnToggleClickDot').addEventListener('click', () => {
@@ -3351,7 +3815,6 @@ function wireEvents() {
         id: sel.step.id,
         show_click_indicator: sel.step.show_click_indicator,
       };
-      // If enabling click circle on a step without click_pos (e.g. shortcut/manual shot), center it!
       if (sel.step.show_click_indicator && !sel.step.click_pos) {
         sel.step.click_pos = [0.5, 0.5];
         payload.click_pos = [0.5, 0.5];
@@ -3379,7 +3842,6 @@ function wireEvents() {
       id: sel.step.id,
       show_field_highlight: false,
     };
-    // Preserve real UIA element_rect on TypeText steps so toggling 'Kader aan' restores the exact input box!
     if (sel.step.kind !== 'TypeText') {
       if (sel.step.ui_info) sel.step.ui_info.element_rect = null;
       payload.element_rect = null;
@@ -3403,16 +3865,22 @@ function wireEvents() {
     });
   });
 
-  document.getElementById('zoomSlider').addEventListener('input', (e) => {
+  const zoomSlider = document.getElementById('zoomSlider');
+  zoomSlider.addEventListener('pointerdown', () => { state.draggingZoom = true; });
+  zoomSlider.addEventListener('pointerup', () => { state.draggingZoom = false; });
+  zoomSlider.addEventListener('blur', () => { state.draggingZoom = false; });
+  zoomSlider.addEventListener('input', (e) => {
     const sel = getSelectedStep();
     if (!sel) return;
     sel.step.zoom_level = parseFloat(e.target.value);
     document.getElementById('zoomVal').textContent = `${sel.step.zoom_level.toFixed(2)}×`;
     const maskEl = document.getElementById('shotCropMask');
-    const canPan = state.tool === 'move' && !sel.step.show_click_indicator && sel.step.crop_mode === 'SmartZoom' && sel.step.zoom_level > 1.05;
-    if (maskEl) {
-      maskEl.classList.toggle('pan-cursor', canPan);
-    }
+    const canPan =
+      state.tool === 'move' &&
+      !sel.step.show_click_indicator &&
+      sel.step.crop_mode === 'SmartZoom' &&
+      sel.step.zoom_level > 1.05;
+    if (maskEl) maskEl.classList.toggle('pan-cursor', canPan);
     if (state.tool === 'move' && !sel.step.show_click_indicator) {
       const hintEl = document.getElementById('stageHint');
       if (hintEl) {
@@ -3421,12 +3889,25 @@ function wireEvents() {
           : t('hint_focus', 'Klik op de afbeelding om het focuspunt te verplaatsen (zonder cirkel).');
       }
     }
-    applyStageOverlays(sel.step, sel.idx + 1);
+    scheduleStageOverlays(sel.step, sel.idx + 1);
   });
-  document.getElementById('zoomSlider').addEventListener('change', (e) => {
+  zoomSlider.addEventListener('change', (e) => {
+    state.draggingZoom = false;
     const sel = getSelectedStep();
     if (!sel) return;
     sendIpc('update_step', { id: sel.step.id, zoom_level: parseFloat(e.target.value) });
+  });
+
+  // 1-Click Zoom Reset Pill (`1.55×`)
+  document.getElementById('zoomVal')?.addEventListener('click', () => {
+    const sel = getSelectedStep();
+    if (!sel || sel.step.crop_mode !== 'SmartZoom') return;
+    const targetZoom = 1.55;
+    sel.step.zoom_level = targetZoom;
+    zoomSlider.value = targetZoom;
+    document.getElementById('zoomVal').textContent = `${targetZoom.toFixed(2)}×`;
+    applyStageOverlays(sel.step, sel.idx + 1);
+    sendIpc('update_step', { id: sel.step.id, zoom_level: targetZoom });
   });
 
   document.getElementById('btnClearBlurs').addEventListener('click', () => {
@@ -3441,16 +3922,15 @@ function wireEvents() {
   document.getElementById('btnPrevStep').addEventListener('click', () => stepBy(-1));
   document.getElementById('btnNextStep').addEventListener('click', () => stepBy(1));
 
-  // Pointer-Captured Screenshot Focus/Pan, Drag-to-Highlight (`Kader`) & Drag-to-Blur (stepId-locked!)
+  // Pointer-Captured Screenshot Focus/Pan, Drag-to-Highlight (`Kader`) & Drag-to-Blur
   const mask = document.getElementById('shotCropMask');
   const dragBox = document.getElementById('dragBlurPreview');
   const dragHighlightBox = document.getElementById('dragHighlightPreview');
 
-  function screenToOrig(clientX, clientY, step) {
+  function screenToOrigWithCrop(clientX, clientY, crop) {
     const rect = mask.getBoundingClientRect();
     const u = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
     const v = Math.min(1, Math.max(0, (clientY - rect.top) / Math.max(1, rect.height)));
-    const crop = computeNormalizedCrop(step);
     return {
       u,
       v,
@@ -3459,19 +3939,24 @@ function wireEvents() {
     };
   }
 
+  function screenToOrig(clientX, clientY, step) {
+    return screenToOrigWithCrop(clientX, clientY, computeNormalizedCrop(step));
+  }
+
   mask.addEventListener('pointerdown', (ev) => {
     if (ev.button !== 0) return;
     if (ev.target.closest('.blur-box-del') || ev.target.closest('.field-highlight-del')) return;
     const sel = getSelectedStep();
     if (!sel || !sel.step.screenshot_file) return;
-    const pt = screenToOrig(ev.clientX, ev.clientY, sel.step);
+    const crop = computeNormalizedCrop(sel.step);
+    const pt = screenToOrigWithCrop(ev.clientX, ev.clientY, crop);
 
     if (state.tool === 'move') {
-      const canPan = !sel.step.show_click_indicator
-        && sel.step.crop_mode === 'SmartZoom'
-        && (sel.step.zoom_level || 1.55) > 1.05;
+      const canPan =
+        !sel.step.show_click_indicator &&
+        sel.step.crop_mode === 'SmartZoom' &&
+        (sel.step.zoom_level || 1.55) > 1.05;
       if (canPan) {
-        const crop = computeNormalizedCrop(sel.step);
         const startCenter = [crop.x + crop.w * 0.5, crop.y + crop.h * 0.5];
         state.panDrag = {
           stepId: sel.step.id,
@@ -3486,14 +3971,12 @@ function wireEvents() {
         try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
         mask.classList.add('panning');
       } else if (sel.step.kind === 'DragDrop' && sel.step.show_click_indicator) {
-        // On DragDrop slides: grab near destination ring to adjust drop target, or drag anywhere
-        // from start -> end to reposition the full drag arrow cleanly!
         const rect = mask.getBoundingClientRect();
-        const crop = computeNormalizedCrop(sel.step);
         let mode = 'both';
         if (sel.step.drag_to_pos) {
-          const du = (sel.step.drag_to_pos[0] - crop.x) / Math.max(0.001, crop.w);
-          const dv = (sel.step.drag_to_pos[1] - crop.y) / Math.max(0.001, crop.h);
+          // Match clamped visual ring position so grabbing edge-clamped drop targets works seamlessly!
+          const du = Math.min(0.98, Math.max(0.02, (sel.step.drag_to_pos[0] - crop.x) / Math.max(0.001, crop.w)));
+          const dv = Math.min(0.98, Math.max(0.02, (sel.step.drag_to_pos[1] - crop.y) / Math.max(0.001, crop.h)));
           const distToEndPx = Math.hypot((pt.u - du) * rect.width, (pt.v - dv) * rect.height);
           if (distToEndPx <= 28) {
             mode = 'end';
@@ -3504,13 +3987,20 @@ function wireEvents() {
           pointerId: ev.pointerId,
           startX: ev.clientX,
           startY: ev.clientY,
+          startCrop: crop,
           startOrig: [pt.ox, pt.oy],
           mode,
           moved: false,
         };
         try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
       } else {
-        // Move focus / click position ONLY — NEVER reactivate `show_click_indicator` when turned off!
+        // Avoid phantom undo entries when clicking on a FullScreen slide with click circle turned off!
+        if (sel.step.crop_mode === 'FullScreen' && !sel.step.show_click_indicator) {
+          return;
+        }
+        if (sel.step.kind === 'TypeText') {
+          state.userPannedSteps.add(sel.step.id);
+        }
         sel.step.click_pos = [pt.ox, pt.oy];
         applyStageOverlays(sel.step, sel.idx + 1);
         syncOutlineClickDot(sel.step);
@@ -3520,14 +4010,14 @@ function wireEvents() {
         });
       }
     } else if (state.tool === 'box') {
-      state.boxDrag = { stepId: sel.step.id, pointerId: ev.pointerId, start: pt, cur: pt };
+      state.boxDrag = { stepId: sel.step.id, pointerId: ev.pointerId, start: pt, cur: pt, crop };
       try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
       if (dragHighlightBox) {
         dragHighlightBox.hidden = false;
         updateRectPreview(dragHighlightBox, state.boxDrag);
       }
     } else if (state.tool === 'blur') {
-      state.blurDrag = { stepId: sel.step.id, pointerId: ev.pointerId, start: pt, cur: pt };
+      state.blurDrag = { stepId: sel.step.id, pointerId: ev.pointerId, start: pt, cur: pt, crop };
       try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
       dragBox.hidden = false;
       updateRectPreview(dragBox, state.blurDrag);
@@ -3545,14 +4035,15 @@ function wireEvents() {
       const dyPx = ev.clientY - state.arrowDrag.startY;
       if (!state.arrowDrag.moved && Math.hypot(dxPx, dyPx) < 6) return;
       state.arrowDrag.moved = true;
-      const pt = screenToOrig(ev.clientX, ev.clientY, sel.step);
+      // Freeze crop during drag so camera never jumps mid-drag when zoomed!
+      const pt = screenToOrigWithCrop(ev.clientX, ev.clientY, state.arrowDrag.startCrop);
       if (state.arrowDrag.mode === 'end') {
         sel.step.drag_to_pos = [pt.ox, pt.oy];
       } else {
         sel.step.click_pos = state.arrowDrag.startOrig;
         sel.step.drag_to_pos = [pt.ox, pt.oy];
       }
-      applyStageOverlays(sel.step, sel.idx + 1);
+      scheduleStageOverlays(sel.step, sel.idx + 1, state.arrowDrag.startCrop);
       return;
     }
 
@@ -3571,7 +4062,7 @@ function wireEvents() {
       const nx = Math.min(1, Math.max(0, startCenter[0] - (dxPx / Math.max(1, rect.width)) * startCrop.w));
       const ny = Math.min(1, Math.max(0, startCenter[1] - (dyPx / Math.max(1, rect.height)) * startCrop.h));
       sel.step.click_pos = [nx, ny];
-      applyStageOverlays(sel.step, sel.idx + 1);
+      scheduleStageOverlays(sel.step, sel.idx + 1);
       return;
     }
 
@@ -3581,7 +4072,7 @@ function wireEvents() {
         cancelAllDrags();
         return;
       }
-      state.boxDrag.cur = screenToOrig(ev.clientX, ev.clientY, sel.step);
+      state.boxDrag.cur = screenToOrigWithCrop(ev.clientX, ev.clientY, state.boxDrag.crop);
       if (dragHighlightBox) updateRectPreview(dragHighlightBox, state.boxDrag);
       return;
     }
@@ -3592,7 +4083,7 @@ function wireEvents() {
         cancelAllDrags();
         return;
       }
-      state.blurDrag.cur = screenToOrig(ev.clientX, ev.clientY, sel.step);
+      state.blurDrag.cur = screenToOrigWithCrop(ev.clientX, ev.clientY, state.blurDrag.crop);
       updateRectPreview(dragBox, state.blurDrag);
     }
   });
@@ -3631,6 +4122,9 @@ function wireEvents() {
       if (!pan.moved) {
         sel.step.click_pos = pan.clickOrig;
       }
+      if (sel.step.kind === 'TypeText') {
+        state.userPannedSteps.add(sel.step.id);
+      }
       applyStageOverlays(sel.step, sel.idx + 1);
       if (sel.step.click_pos) {
         sendIpc('update_step', {
@@ -3654,7 +4148,6 @@ function wireEvents() {
       let w = Math.abs(cur.ox - start.ox);
       let h = Math.abs(cur.oy - start.oy);
       if (w < 0.014 || h < 0.010) {
-        // Single click in Kader tool places a clean default-sized input box right where clicked
         w = 0.24;
         h = 0.056;
         x = Math.min(1 - w - 0.015, Math.max(0.015, start.ox - w * 0.5));
@@ -3664,6 +4157,7 @@ function wireEvents() {
       if (!sel.step.ui_info) sel.step.ui_info = {};
       sel.step.ui_info.element_rect = box;
       sel.step.show_field_highlight = true;
+      state.userPannedSteps.delete(sel.step.id);
       const payload = {
         id: sel.step.id,
         element_rect: box,
@@ -3767,41 +4261,54 @@ function wireEvents() {
   });
 
   document.getElementById('btnExportEditBrand').addEventListener('click', async () => {
-    await closeDialogAnimated(exportDlg);
+    await closeDialogAnimated(exportDlg, 'cancel');
     openSettingsModal('branding');
   });
 
-  document.getElementById('btnDoExportDocx').addEventListener('click', () => {
-    closeDialogAnimated(exportDlg);
-    sendIpc('export_docx');
+  const exportPayload = () => ({
+    profile_id: document.getElementById('exportProfileSelect')?.value || state.settings?.active_profile_id,
   });
-  document.getElementById('btnDoExportPdf').addEventListener('click', () => {
-    closeDialogAnimated(exportDlg);
-    sendIpc('export_pdf');
-  });
-  document.getElementById('btnDoExportPptx').addEventListener('click', () => {
-    closeDialogAnimated(exportDlg);
-    sendIpc('export_pptx');
-  });
-  document.getElementById('btnDoExportMp4').addEventListener('click', () => {
-    closeDialogAnimated(exportDlg);
-    sendIpc('export_mp4', {
-      quality: state.settings?.mp4_quality || 'FullHd1080p',
-      video_pace: state.settings?.video_pace || 'Normal',
-    });
-  });
-  document.getElementById('btnDoExportHtml').addEventListener('click', () => {
-    closeDialogAnimated(exportDlg);
-    sendIpc('export_html');
-  });
-  document.getElementById('btnDoExportGuideslide')?.addEventListener('click', () => {
-    closeDialogAnimated(exportDlg);
-    sendIpc('export_guideslide');
-  });
+  const guardExportClick = (fn) => () => {
+    if (!state.project?.steps?.length) return;
+    closeDialogAnimated(exportDlg, 'export');
+    fn();
+  };
+  document.getElementById('btnDoExportDocx').addEventListener('click', guardExportClick(() => sendIpc('export_docx', exportPayload())));
+  document.getElementById('btnDoExportPdf').addEventListener('click', guardExportClick(() => sendIpc('export_pdf', exportPayload())));
+  document.getElementById('btnDoExportPptx').addEventListener('click', guardExportClick(() => sendIpc('export_pptx', exportPayload())));
+  document.getElementById('btnDoExportMp4').addEventListener(
+    'click',
+    guardExportClick(() =>
+      sendIpc('export_mp4', {
+        ...exportPayload(),
+        quality: state.settings?.mp4_quality || 'FullHd1080p',
+        video_pace: state.settings?.video_pace || 'Normal',
+      })
+    )
+  );
+  document.getElementById('btnDoExportHtml').addEventListener('click', guardExportClick(() => sendIpc('export_html', exportPayload())));
+  document.getElementById('btnDoExportGuideslide')?.addEventListener(
+    'click',
+    guardExportClick(() => sendIpc('export_guideslide', exportPayload()))
+  );
 
-  // Settings Modal: Tabs, Multi-Profile Sjablonen, Draft-Buffered Controls & Updates
-  document.querySelectorAll('#settingsTabs .modal-tab').forEach((tab) => {
-    tab.addEventListener('click', () => switchSettingsTab(tab.dataset.stab));
+  // Settings Modal: WAI-ARIA Tabs (Click + ArrowLeft/ArrowRight/Home/End)
+  const settingsTabList = document.getElementById('settingsTabs');
+  const settingsTabs = Array.from(document.querySelectorAll('#settingsTabs .modal-tab'));
+  settingsTabs.forEach((tab) => {
+    tab.addEventListener('click', () => switchSettingsTab(tab.dataset.stab, false));
+  });
+  settingsTabList?.addEventListener('keydown', (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const curIdx = settingsTabs.indexOf(document.activeElement);
+    if (curIdx < 0) return;
+    e.preventDefault();
+    let nextIdx = curIdx;
+    if (e.key === 'ArrowRight') nextIdx = (curIdx + 1) % settingsTabs.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (curIdx - 1 + settingsTabs.length) % settingsTabs.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = settingsTabs.length - 1;
+    switchSettingsTab(settingsTabs[nextIdx].dataset.stab, true);
   });
 
   const activeDraftProfile = () => (state.settingsDraft ? getActiveProfile(state.settingsDraft) : null);
@@ -3905,22 +4412,6 @@ function wireEvents() {
     syncActiveProfileBranding(state.settingsDraft);
   });
 
-  document.querySelectorAll('input[name="builtinPreset"]').forEach((r) => {
-    r.addEventListener('change', () => {
-      if (!state.settingsDraft) return;
-      state.settingsDraft.ai.builtin_preset = r.value;
-      syncSettingsDialogValues();
-    });
-  });
-
-  document.getElementById('setAiTone').addEventListener('change', (e) => {
-    if (state.settingsDraft) state.settingsDraft.ai.tone = e.target.value;
-  });
-
-  document.getElementById('setAiInstructions').addEventListener('input', (e) => {
-    if (state.settingsDraft) state.settingsDraft.ai.custom_instructions = e.target.value;
-  });
-
   document.getElementById('setLanguage')?.addEventListener('change', (e) => {
     if (!state.settingsDraft) return;
     state.settingsDraft.language = e.target.value || 'auto';
@@ -3942,32 +4433,10 @@ function wireEvents() {
     if (state.settingsDraft) state.settingsDraft.capture_shortcuts = e.target.checked;
   });
 
-  document.getElementById('setRecordingConsent')?.addEventListener('change', (e) => {
-    if (state.settingsDraft) state.settingsDraft.recording_consent_given = e.target.checked;
-  });
-
   document.getElementById('btnRelaunchAdmin')?.addEventListener('click', () => {
     flushAllPendingSaves();
-    closeDialogAnimated(document.getElementById('settingsDialog'));
+    closeDialogAnimated(document.getElementById('settingsDialog'), 'cancel');
     sendIpc('relaunch_as_admin');
-  });
-
-  // Explicit Windows Recording Consent Dialog wiring
-  const consentScreenCb = document.getElementById('consentScreenClicks');
-  const consentTypingCb = document.getElementById('consentTyping');
-  const btnConsentAllow = document.getElementById('btnConsentAllow');
-  consentScreenCb?.addEventListener('change', () => {
-    if (btnConsentAllow) btnConsentAllow.disabled = !consentScreenCb.checked;
-  });
-  btnConsentAllow?.addEventListener('click', () => {
-    const dlg = document.getElementById('consentDialog');
-    const newGuide = dlg?.dataset.newGuide === '1';
-    closeDialogAnimated(dlg);
-    sendIpc('grant_recording_consent', {
-      capture_typing: consentTypingCb ? Boolean(consentTypingCb.checked) : true,
-      new_guide: newGuide,
-      start_immediately: true,
-    });
   });
 
   document.getElementById('setAutoCheckUpdates').addEventListener('change', (e) => {
@@ -3980,25 +4449,13 @@ function wireEvents() {
 
   document.getElementById('btnInstallUpdate').addEventListener('click', () => {
     flushAllPendingSaves();
-    closeDialogAnimated(document.getElementById('settingsDialog'));
+    closeDialogAnimated(document.getElementById('settingsDialog'), 'cancel');
     sendIpc('install_update');
   });
 
   document.getElementById('btnOpenReleasesPage').addEventListener('click', () => {
     const url = state.latestUpdate?.release_url || 'https://github.com/chendo24/Guideslide/releases';
     sendIpc('open_url', { url });
-  });
-
-  document.getElementById('btnSettingsInstallAi').addEventListener('click', () => {
-    const preset = state.settingsDraft?.ai?.builtin_preset || state.settings?.ai?.builtin_preset || 'Qwen15B';
-    // Close modal so the floating progress pill + Cancel button are interactive outside the modal top-layer!
-    closeDialogAnimated(document.getElementById('settingsDialog'));
-    sendIpc('install_builtin_ai', { preset });
-  });
-
-  document.getElementById('btnSettingsDeleteAi').addEventListener('click', () => {
-    const preset = state.settingsDraft?.ai?.builtin_preset || state.settings?.ai?.builtin_preset || 'Qwen15B';
-    sendIpc('delete_builtin_ai', { preset });
   });
 
   document.getElementById('btnExportSettings')?.addEventListener('click', () => {
@@ -4012,7 +4469,7 @@ function wireEvents() {
   });
 
   document.getElementById('btnCancelSettings').addEventListener('click', () => {
-    closeDialogAnimated(document.getElementById('settingsDialog'));
+    closeDialogAnimated(document.getElementById('settingsDialog'), 'cancel');
   });
 
   document.getElementById('btnSaveSettings').addEventListener('click', () => {
@@ -4023,7 +4480,7 @@ function wireEvents() {
     state.settingsDraft = null;
     applyBrandingAndTheme();
     sendIpc('update_settings', state.settings);
-    closeDialogAnimated(document.getElementById('settingsDialog'));
+    closeDialogAnimated(document.getElementById('settingsDialog'), 'save');
     showToast(
       'success',
       t('settings_saved_title', 'Instellingen opgeslagen'),
@@ -4031,7 +4488,7 @@ function wireEvents() {
     );
   });
 
-  // Global Clipboard Image Paste (Ctrl+V from Windows Snipping Tool Win+Shift+S / PrintScreen!)
+  // Global Clipboard Image Paste (Ctrl+V from Windows Snipping Tool / PrintScreen)
   document.addEventListener('paste', (e) => {
     if (state.recording || document.querySelector('dialog[open]')) return;
     if (state.view !== 'editor' || state.editingOverview) return;
@@ -4055,7 +4512,7 @@ function wireEvents() {
     reader.readAsDataURL(file);
   });
 
-  // Global Keyboard Shortcuts (Ctrl+Z / Ctrl+Y now work reliably across the entire editor!)
+  // Global Keyboard Shortcuts (respects native text undo inside inputs/textareas!)
   document.addEventListener('keydown', (e) => {
     if (state.recording) return;
     if (document.querySelector('dialog[open]')) return;
@@ -4063,8 +4520,12 @@ function wireEvents() {
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
     const activeEl = document.activeElement;
-    const inIsolatedInput = Boolean(
-      activeEl && (activeEl.closest('#aiPopover') || activeEl.id === 'libSearch')
+    const inEditableField = Boolean(
+      activeEl &&
+        (activeEl.tagName === 'TEXTAREA' ||
+          (activeEl.tagName === 'INPUT' &&
+            !['checkbox', 'radio', 'range', 'button', 'color'].includes(activeEl.type)) ||
+          activeEl.isContentEditable)
     );
 
     if (mod && key === 's') {
@@ -4073,12 +4534,12 @@ function wireEvents() {
       setSaveChipState(false);
       sendIpc('save_now');
     } else if (mod && key === 'z' && !e.shiftKey) {
-      if (!inIsolatedInput && state.view === 'editor' && (state.canUndo || pendingStepSaves.size > 0 || pendingMetaDirty)) {
+      if (!inEditableField && state.view === 'editor' && (state.canUndo || pendingStepSaves.size > 0 || pendingMetaDirty)) {
         e.preventDefault();
         performUndo();
       }
     } else if ((mod && key === 'y') || (mod && e.shiftKey && key === 'z')) {
-      if (!inIsolatedInput && state.view === 'editor' && state.canRedo) {
+      if (!inEditableField && state.view === 'editor' && state.canRedo) {
         e.preventDefault();
         performRedo();
       }
@@ -4101,8 +4562,18 @@ function stepBy(delta) {
   const steps = state.project?.steps || [];
   if (!steps.length) return;
 
+  if (state.editorMode === 'document') {
+    const sel = getSelectedStep();
+    const nextIdx = Math.min(steps.length - 1, Math.max(0, (sel ? sel.idx : 0) + delta));
+    state.selectedStepId = steps[nextIdx].id;
+    syncActiveStepIdToBackend();
+    syncOutlineSelection();
+    const card = document.getElementById(`doc-step-${steps[nextIdx].id}`);
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+
   if (state.editingOverview) {
-    // Pressing Alt+Left on the Cover page stays cleanly on the Cover page; Alt+Right jumps to Step 1
     if (delta < 0) return;
     flushAllPendingSaves();
     state.selectedStepId = steps[0].id;
@@ -4133,6 +4604,6 @@ function stepBy(delta) {
 document.addEventListener('DOMContentLoaded', () => {
   wireEvents();
   // Safety net: never leave the boot overlay stuck even if an image fails on startup
-  setTimeout(dismissBootOverlay, 1800);
+  setTimeout(dismissBootOverlay, 1600);
   sendIpc('init');
 });

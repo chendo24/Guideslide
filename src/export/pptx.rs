@@ -222,33 +222,25 @@ fn export_pptx_to_file(
         opts,
     )?;
 
-    // 7. Slide 1: Cover Slide (with optional company logo)
-    let mut cover_logo_dim: Option<(u32, u32)> = None;
-    if let Some(ref lp) = project.branding.logo_path {
-        if let Ok(dyn_img) = image::open(lp) {
-            let rgba = dyn_img.to_rgba8();
-            let mut png_bytes = Vec::new();
-            let enc = PngEncoder::new(Cursor::new(&mut png_bytes));
-            if enc
-                .write_image(
-                    rgba.as_raw(),
-                    rgba.width(),
-                    rgba.height(),
-                    image::ExtendedColorType::Rgba8,
-                )
-                .is_ok()
-            {
-                zip.start_file("ppt/media/company_logo.png", opts)
-                    .map_err(|e| e.to_string())?;
-                zip.write_all(&png_bytes).map_err(|e| e.to_string())?;
-                cover_logo_dim = Some((rgba.width(), rgba.height()));
-            }
+    // 7. Slide 1: Cover Slide (with auto-trimmed, contrast-safe company logo reused across deck!)
+    let mut logo_meta: Option<(u32, u32, bool, bool)> = None;
+    if let Some(prep_logo) = crate::export::prepare_brand_logo(project.branding.logo_path.as_deref()) {
+        if let Some(png_bytes) = crate::export::encode_rgba_png(&prep_logo.image) {
+            zip.start_file("ppt/media/company_logo.png", opts_stored)
+                .map_err(|e| e.to_string())?;
+            zip.write_all(&png_bytes).map_err(|e| e.to_string())?;
+            logo_meta = Some((
+                prep_logo.image.width(),
+                prep_logo.image.height(),
+                prep_logo.needs_light_plate,
+                prep_logo.needs_dark_plate_on_light,
+            ));
         }
     }
 
-    let cover_xml = build_cover_slide_xml(project, &accent_hex, cover_logo_dim);
+    let cover_xml = build_cover_slide_xml(project, &accent_hex, logo_meta);
     write_zip_str(&mut zip, "ppt/slides/slide1.xml", &cover_xml, opts)?;
-    let cover_rels = if cover_logo_dim.is_some() {
+    let cover_rels = if logo_meta.is_some() {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
@@ -374,6 +366,7 @@ fn export_pptx_to_file(
             project.steps.len(),
             &accent_hex,
             img_info,
+            logo_meta,
         );
         write_zip_str(
             &mut zip,
@@ -382,38 +375,55 @@ fn export_pptx_to_file(
             opts,
         )?;
 
-        let rels_xml = if img_info.is_some() {
-            format!(
-                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        let mut step_rels = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/step_{step_num}.png"/>
-</Relationships>"#
-            )
-        } else {
-            SLIDE_BASE_RELS_XML.to_string()
-        };
+"#,
+        );
+        if img_info.is_some() {
+            step_rels.push_str(&format!(
+                r#"  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/step_{step_num}.png"/>
+"#
+            ));
+        }
+        if logo_meta.is_some() {
+            step_rels.push_str(
+                r#"  <Relationship Id="rIdLogo" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/company_logo.png"/>
+"#,
+            );
+        }
+        step_rels.push_str("</Relationships>");
         write_zip_str(
             &mut zip,
             &format!("ppt/slides/_rels/slide{slide_num}.xml.rels"),
-            &rels_xml,
+            &step_rels,
             opts,
         )?;
     }
 
     // 9. Final Outro Slide
     let outro_num = total_slides;
-    let outro_xml = build_outro_slide_xml(project, &accent_hex);
+    let outro_xml = build_outro_slide_xml(project, &accent_hex, logo_meta);
     write_zip_str(
         &mut zip,
         &format!("ppt/slides/slide{outro_num}.xml"),
         &outro_xml,
         opts,
     )?;
+    let outro_rels = if logo_meta.is_some() {
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rIdLogo" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/company_logo.png"/>
+</Relationships>"#
+    } else {
+        SLIDE_BASE_RELS_XML
+    };
     write_zip_str(
         &mut zip,
         &format!("ppt/slides/_rels/slide{outro_num}.xml.rels"),
-        SLIDE_BASE_RELS_XML,
+        outro_rels,
         opts,
     )?;
 
@@ -424,7 +434,7 @@ fn export_pptx_to_file(
 fn build_cover_slide_xml(
     project: &Project,
     accent: &str,
-    logo_dim: Option<(u32, u32)>,
+    logo_meta: Option<(u32, u32, bool, bool)>,
 ) -> String {
     let es = project.export_strings();
     let date_str = project.updated_at.format("%d-%m-%Y").to_string();
@@ -509,18 +519,43 @@ fn build_cover_slide_xml(
         "64748B",
         "l",
     ));
-    if let Some((lw, lh)) = logo_dim {
-        let max_w = 2_400_000f64;
-        let max_h = 820_000f64;
+    if let Some((lw, lh, needs_light_plate, _)) = logo_meta {
+        let max_w = 2_300_000f64;
+        let max_h = 740_000f64;
         let aspect = lw as f64 / lh.max(1) as f64;
         let (dw, dh) = if max_h * aspect <= max_w {
             ((max_h * aspect).round() as i64, max_h.round() as i64)
         } else {
             (max_w.round() as i64, (max_w / aspect).round() as i64)
         };
-        let lx = SLIDE_W_EMU - 720_000 - dw;
-        let ly = 820_000 + (820_000 - dh) / 2;
-        shapes.push_str(&picture_shape(9, "CompanyLogo", "rId2", lx, ly, dw, dh));
+        let pad_x = if needs_light_plate { 180_000i64 } else { 0 };
+        let pad_y = if needs_light_plate { 115_000i64 } else { 0 };
+        let plate_w = dw + pad_x * 2;
+        let plate_h = dh + pad_y * 2;
+        let px = SLIDE_W_EMU - 720_000 - plate_w;
+        let py = 820_000 + (820_000 - plate_h) / 2;
+        if needs_light_plate {
+            shapes.push_str(&round_rect_shape(
+                9,
+                "CompanyLogoPlate",
+                px,
+                py,
+                plate_w,
+                plate_h,
+                "FFFFFF",
+                Some("E2E8F0"),
+                12_700,
+            ));
+        }
+        shapes.push_str(&picture_shape(
+            10,
+            "CompanyLogo",
+            "rId2",
+            px + pad_x,
+            py + pad_y,
+            dw,
+            dh,
+        ));
     }
 
     wrap_slide_xml(&shapes, &project.branding.font_name, project.export_strings().office_locale)
@@ -533,6 +568,7 @@ fn build_step_slide_xml(
     total_steps: usize,
     accent: &str,
     img_info: Option<(u32, u32, Option<(f32, f32)>, Option<crate::model::NormRect>)>,
+    logo_meta: Option<(u32, u32, bool, bool)>,
 ) -> String {
     let mut shapes = String::new();
     let mut next_id = 2u32;
@@ -577,32 +613,36 @@ fn build_step_slide_xml(
     ));
     next_id += 1;
 
-    // Step pill
+    // Step pill (width scales cleanly for localized labels & 3-digit step numbers like "SCHRITT 100")
     let es = project.export_strings();
     let lang = project.effective_language();
+    let pill_label = format!("{} {step_num}", es.step_upper);
+    let pill_w = (360_000 + (pill_label.chars().count() as i64) * 145_000).clamp(1_380_000, 2_350_000);
     shapes.push_str(&round_rect_text(
         next_id,
         "StepPill",
         380_000,
         215_000,
-        1_380_000,
+        pill_w,
         460_000,
         accent,
         "FFFFFF",
-        &format!("{} {step_num}", es.step_upper),
+        &pill_label,
         1350,
         true,
         "ctr",
     ));
     next_id += 1;
 
-    // Step title
+    // Step title (starts smoothly after pill with consistent breathing room)
+    let title_x = 380_000 + pill_w + 160_000;
+    let title_w = (10_290_000 - title_x).max(5_200_000);
     shapes.push_str(&text_box_centered_v(
         next_id,
         "StepTitle",
-        1_840_000,
+        title_x,
         160_000,
-        8_450_000,
+        title_w,
         580_000,
         &step.title,
         2100,
@@ -842,18 +882,21 @@ fn build_step_slide_xml(
     ));
     next_id += 1;
 
-    // Action badge
+    // Action badge (width scales cleanly for localized labels like "Doppelklick", "Clic derecho", "Double-click")
     let kind_hex = rgb_hex(step.kind.badge_color());
+    let action_label = step.kind.label_localized(lang);
+    let badge_w = (360_000 + (action_label.chars().count() as i64) * 118_000)
+        .clamp(1_350_000, (card_w - 440_000).max(1_350_000));
     shapes.push_str(&round_rect_text(
         next_id,
         "ActionBadge",
         card_x + 220_000,
         card_y + 240_000,
-        1_350_000,
+        badge_w,
         350_000,
         &kind_hex,
         "FFFFFF",
-        step.kind.label_localized(lang),
+        action_label,
         1100,
         true,
         "ctr",
@@ -922,15 +965,26 @@ fn build_step_slide_xml(
     }
 
     if !step.ui_info.app_name.is_empty() || !step.ui_info.name.is_empty() {
+        let base_lang = lang.to_ascii_lowercase();
+        let base_lang = base_lang.split(['-', '_']).next().unwrap_or("en");
+        let (app_lbl, elem_lbl) = match base_lang {
+            "de" => ("App", "Element"),
+            "fr" => ("Application", "Élément"),
+            "es" => ("Aplicación", "Elemento"),
+            "pt" => ("Aplicativo", "Elemento"),
+            "it" => ("App", "Elemento"),
+            "pl" => ("Aplikacja", "Element"),
+            _ => ("App", "Element"),
+        };
         let mut meta = String::new();
         if !step.ui_info.app_name.is_empty() {
-            meta.push_str(&format!("App: {}", step.ui_info.app_name));
+            meta.push_str(&format!("{app_lbl}: {}", step.ui_info.app_name));
         }
         if !step.ui_info.name.is_empty() {
             if !meta.is_empty() {
                 meta.push('\n');
             }
-            meta.push_str(&format!("Element: {}", step.ui_info.name));
+            meta.push_str(&format!("{elem_lbl}: {}", step.ui_info.name));
         }
         shapes.push_str(&text_box(
             next_id,
@@ -953,12 +1007,13 @@ fn build_step_slide_xml(
     } else {
         format!("{}  •  {}", project.title, project.branding.company_name.trim())
     };
+    let footer_w = if logo_meta.is_some() { 9_600_000 } else { 11_430_000 };
     shapes.push_str(&text_box(
         next_id,
         "Footer",
         380_000,
         6_460_000,
-        11_430_000,
+        footer_w,
         300_000,
         &footer_text,
         1050,
@@ -966,11 +1021,56 @@ fn build_step_slide_xml(
         "94A3B8",
         "l",
     ));
+    next_id += 1;
+
+    if let Some((lw, lh, _, needs_dark_plate_on_light)) = logo_meta {
+        let max_w = 1_360_000f64;
+        let max_h = 280_000f64;
+        let aspect = lw as f64 / lh.max(1) as f64;
+        let (dw, dh) = if max_h * aspect <= max_w {
+            ((max_h * aspect).round() as i64, max_h.round() as i64)
+        } else {
+            (max_w.round() as i64, (max_w / aspect).round() as i64)
+        };
+        let pad_x = if needs_dark_plate_on_light { 90_000i64 } else { 0 };
+        let pad_y = if needs_dark_plate_on_light { 45_000i64 } else { 0 };
+        let plate_w = dw + pad_x * 2;
+        let plate_h = dh + pad_y * 2;
+        let px = 11_810_000 - plate_w;
+        let py = 6_410_000 + (370_000 - plate_h) / 2;
+        if needs_dark_plate_on_light {
+            shapes.push_str(&round_rect_shape(
+                next_id,
+                "FooterLogoPlate",
+                px,
+                py,
+                plate_w,
+                plate_h,
+                "191715",
+                None,
+                0,
+            ));
+            next_id += 1;
+        }
+        shapes.push_str(&picture_shape(
+            next_id,
+            "FooterLogo",
+            "rIdLogo",
+            px + pad_x,
+            py + pad_y,
+            dw,
+            dh,
+        ));
+    }
 
     wrap_slide_xml(&shapes, &project.branding.font_name, project.export_strings().office_locale)
 }
 
-fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
+fn build_outro_slide_xml(
+    project: &Project,
+    accent: &str,
+    logo_meta: Option<(u32, u32, bool, bool)>,
+) -> String {
     let es = project.export_strings();
     let mut shapes = String::new();
     shapes.push_str(&rect_shape(2, "BG", 0, 0, SLIDE_W_EMU, SLIDE_H_EMU, "090B12", None, 0));
@@ -1001,18 +1101,56 @@ fn build_outro_slide_xml(project: &Project, accent: &str) -> String {
         "CBD5E1",
         "ctr",
     ));
+    if let Some((lw, lh, needs_light_plate, _)) = logo_meta {
+        let max_w = 2_100_000f64;
+        let max_h = 620_000f64;
+        let aspect = lw as f64 / lh.max(1) as f64;
+        let (dw, dh) = if max_h * aspect <= max_w {
+            ((max_h * aspect).round() as i64, max_h.round() as i64)
+        } else {
+            (max_w.round() as i64, (max_w / aspect).round() as i64)
+        };
+        let pad_x = if needs_light_plate { 160_000i64 } else { 0 };
+        let pad_y = if needs_light_plate { 95_000i64 } else { 0 };
+        let plate_w = dw + pad_x * 2;
+        let plate_h = dh + pad_y * 2;
+        let px = (SLIDE_W_EMU - plate_w) / 2;
+        let py = 4_640_000i64;
+        if needs_light_plate {
+            shapes.push_str(&round_rect_shape(
+                7,
+                "OutroLogoPlate",
+                px,
+                py,
+                plate_w,
+                plate_h,
+                "FFFFFF",
+                Some("E2E8F0"),
+                12_700,
+            ));
+        }
+        shapes.push_str(&picture_shape(
+            8,
+            "OutroLogo",
+            "rIdLogo",
+            px + pad_x,
+            py + pad_y,
+            dw,
+            dh,
+        ));
+    }
     if !project.branding.company_name.trim().is_empty() {
         shapes.push_str(&text_box(
             6,
             "Brand",
             1_600_000,
-            5_620_000,
+            5_720_000,
             9_000_000,
             450_000,
             project.branding.company_name.trim(),
             1300,
             false,
-            "64748B",
+            "94A3B8",
             "ctr",
         ));
     }

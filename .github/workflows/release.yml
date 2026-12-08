@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to publish (e.g. v0.7.9)"
+        description: "Release tag to publish (e.g. v0.9.0)"
         required: true
-        default: "v0.7.9"
+        default: "v0.9.0"
 
 permissions:
   contents: write
@@ -370,7 +370,7 @@ jobs:
             "version": "${VER}",
             "tag": "${TAG}",
             "published_at": "${PUBLISHED_AT}",
-            "notes": "GuideSlide ${TAG} voor Windows 10/11: grote upgrade voor opnamebetrouwbaarheid (tijdgestempelde FrameRing, zelfherstellende Windows-hooks & 0.2ms DXGI-freeze), drastisch verbeterde AI-herschrijving & taakbalk/OCR-filters (geen losse icoonruis meer zoals 'C QI'), overal één uniform blauw GuideSlide-logo, plus tientallen bugfixes in UI, Word/PDF/PPTX/HTML/MP4-exports en updater.",
+            "notes": "GuideSlide ${TAG} voor Windows 10/11: volledig gestroomlijnd op het snelle Windows klikmodel + ingebouwde Windows OCR (0 MB AI-downloads, direct opnemen zonder extra toestemmingspopup), flitsloos opstarten & direct afsluiten, grote UI/UX- & vloeiendheidsupgrade (incl. 1-klik Knop herkennen, directe logo-feedback in Instellingen en schone lege bibliotheek), professionele bedrijfslogo-weergave op alle exports (MP4, PDF, PPTX, Word & 2027-ready Craft HTML-export) en tientallen bugfixes.",
             "release_url": "https://github.com/${REPO}/releases/tag/${TAG}",
             "msix": {
               "name": "${MSIX_FILE}",
@@ -416,15 +416,17 @@ jobs:
           - **Windows Portable:** \`Guideslide.exe\` — losse single-file executable zonder installatie
 
           ### Nieuw in ${TAG}
-          - **Enorme stap vooruit in opname-betrouwbaarheid (geen overgeslagen kliks of mislukte screenshots meer)**:
-            - **Tijdgestempelde Pre-Click `FrameRing`** (geïnspireerd door open-source step-recorders): kiest strikt alleen frames van vóór het klikmoment (`started_at <= click_time`), zodat snelle pagina-overgangen nooit de verkeerde dia fotograferen.
-            - **Zelfherstellende Windows-hooks & snellere DXGI-freeze**: automatische herinstallatie als Windows een hook vertraagt, kortere hook-deadlines (55ms — ruim 5× onder de Windows 300ms-grens) en directe GPU-freeze (`0ms` poll) voor razendsnel doorklikken zonder haperingen.
-            - **Slimmere dubbelklik-detectie**: strakkere klikradius (10px) + schermvergelijking zodat twee snelle klikken op verschillende knoppen nooit per ongeluk samenvallen tot één dubbelklik.
-          - **Drastisch verbeterde lokale AI-herschrijving & taakbalkherkenning**:
-            - Taakbalk- en bureaubladkliks worden voortaan direct herkend als **Taakbalk** / **Bureaublad** (met opschoning van `Vastgemaakt` / `running windows` en automatische afleiding van geopende apps zoals **Microsoft Edge** uit de volgende stap).
-            - Nieuwe OCR-ruisfilters blokkeren verminkte icoon-OCR zoals `'C QI'` uit browserwerkbalken, geven echte venstertitels voorrang boven OCR-kopjes, ondersteunen echte ellipsen (`'Extract All...'`), verbeteren de LLM-herhalingsstraf en voorkomen dat eigen ondertitels of inleidingen worden overschreven.
-          - **Overal één uniform GuideSlide-logo**: Alle iconen, favicons, zijbalk-woordmerken en exportkaarten gebruiken nu exact hetzelfde blauwe GuideSlide-icoon als de titelbalk en Microsoft Store.
-          - **Volledige app-audit & bugfixes**: Verbeterde modal/progress-interactie (Annuleren werkt altijd), race-free opname/AI/export-vergrendeling, vloeiende focus & scrollpositie in editor/documentweergave, CJK/Hindi font-fallbacks voor MP4, nette weergave van notitie-dia's zonder screenshot in PDF/PPTX/MP4, geen grijze rand meer rond transparante bedrijfslogo's in Word, dynamische PPTX-taalcodes + autofit, thread-safe thumbnail-cache en begrensde OTA-downloads.
+          - **Volop op het snelle Windows klikmodel + ingebouwde Windows OCR (geen AI-downloads meer)**:
+            - Lokale LLM-modellen (`candle`/Qwen) zijn volledig verwijderd: GuideSlide is aanzienlijk lichter, sneller en vraagt nul extra downloads (oude gedownloade modellen worden bij opstarten automatisch opgeruimd).
+            - **Direct opnemen**: de extra toestemmingspopup vóór opname is verwijderd — klik op *Nieuwe opname* en leg direct je stappen vast.
+            - **1-klik Foto-controle & Knop herkennen per dia**: gebruikt de ingebouwde Windows OCR-engine om gemiste knopteksten te herkennen, dubbele klikken op te sporen en zichtbare privacygegevens te signaleren (met volledige `Ctrl+Z` ondersteuning).
+          - **2027-ready Craft HTML-export & professioneel bedrijfslogo in ALLE exports**:
+            - Volledig vernieuwde **HTML-export** die aansluit bij het warme Craft-papierontwerp van GuideSlide zelf: interactieve zijbalk met dia-overzicht, klik-om-te-zoomen lightbox, zoekfilter, donkere/lichte modus, adaptieve logo-badge en printstijl met behoud van logo.
+            - **Professioneel logo in MP4, PDF, PowerPoint & Word**: automatische uitsnede van lege randen + slim contrast-badge (lichte of donkere glasplaat op basis van logo-helderheid), zichtbaar op MP4 intro, elke stap-balk & outro, op PPTX voorblad, dia-voettekst & outro, op de PDF-omslag én in eigen Word-sjablonen.
+            - **Directe feedback in Instellingen**: logo's en sjablonen tonen direct een live voorbeeld en bevestigingsmelding binnen Instellingen zonder eerst het venster te hoeven sluiten.
+          - **Snelheid, vloeiendheid & grote UI/bugfix-audit**:
+            - Flitsloos opstarten met directe donkere/lichte Windows-titelbalk, ~0 ms voelbaar afsluiten, begrensde geheugencaches, achtergrond-autosave, luie CJK-fontloading en parallelle MP4 lookahead-decoding.
+            - Schone lege Bibliotheek zonder spook-kaart wanneer alle handleidingen zijn verwijderd, rAF-vloeiend canvas met WAI-ARIA toolbar/tabs, plus fixes voor HDR-monitoren, DragDrop-zoom, TypeText-pannen, Ctrl+Z in tekstvelden en race-vrije PNG-opschoning.
           EOF
           )
 

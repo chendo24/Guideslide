@@ -850,15 +850,15 @@ impl PreCommitCaptureGate {
                 let mut dxgi_backoff_until: Option<Instant> = None;
                 let mut dxgi_dirty = true;
                 let mut last_ring_push_at: Option<Instant> = None;
-                let mut last_target_mon = foreground_monitor_rect();
 
                 let (lock, cvar) = &*worker_inner;
                 if enable_live_pump {
-                    let init_status = crate::capture::dxgi::pump_monitor_gpu_status(last_target_mon, 16);
+                    let init_mon = foreground_monitor_rect();
+                    let init_status = crate::capture::dxgi::pump_monitor_gpu_status(init_mon, 16);
                     let init_ts = Instant::now();
                     let init_frame = if init_status == DxgiPumpStatus::Unavailable {
                         dxgi_backoff_until = Some(Instant::now() + Duration::from_secs(30));
-                        capture_rect_raw_bgra_gdi_only(last_target_mon).ok().map(Arc::new)
+                        capture_rect_raw_bgra_gdi_only(init_mon).ok().map(Arc::new)
                     } else {
                         capture_fn(GateTarget::Foreground, Box::new(|| {})).map(Arc::new)
                     };
@@ -909,8 +909,9 @@ impl PreCommitCaptureGate {
                                 if wait_res.timed_out() {
                                     let ring_empty = st.frame_ring.is_empty();
                                     drop(st);
+                                    let target_mon = foreground_monitor_rect();
                                     match crate::capture::dxgi::pump_monitor_gpu_status(
-                                        last_target_mon,
+                                        target_mon,
                                         0,
                                     ) {
                                         DxgiPumpStatus::DesktopUpdated => {
@@ -923,7 +924,7 @@ impl PreCommitCaptureGate {
                                             // FrameRing entry's `last_seen_at` fresh with 0 CPU / 0 RAM cost!
                                             if let Ok(mut g) = lock.lock() {
                                                 if let Some(back) = g.frame_ring.back_mut() {
-                                                    if same_monitor(back.frame.monitor, last_target_mon) {
+                                                    if same_monitor(back.frame.monitor, target_mon) {
                                                         back.last_seen_at = Instant::now();
                                                     }
                                                 }
@@ -940,12 +941,24 @@ impl PreCommitCaptureGate {
                                             t.elapsed() >= Duration::from_millis(180)
                                         })
                                     {
-                                        last_target_mon = foreground_monitor_rect();
-                                        let ts = Instant::now();
-                                        if let Some(f) =
-                                            capture_fn(GateTarget::Foreground, Box::new(|| {}))
-                                                .map(Arc::new)
+                                        let frozen_ts: Arc<Mutex<Option<Instant>>> =
+                                            Arc::new(Mutex::new(None));
+                                        let frozen_ts_c = Arc::clone(&frozen_ts);
+                                        if let Some(f) = capture_fn(
+                                            GateTarget::Foreground,
+                                            Box::new(move || {
+                                                if let Ok(mut g) = frozen_ts_c.lock() {
+                                                    *g = Some(Instant::now());
+                                                }
+                                            }),
+                                        )
+                                        .map(Arc::new)
                                         {
+                                            let ts = frozen_ts
+                                                .lock()
+                                                .ok()
+                                                .and_then(|g| *g)
+                                                .unwrap_or_else(Instant::now);
                                             st = match lock.lock() {
                                                 Ok(g) => g,
                                                 Err(_) => return,
@@ -981,7 +994,6 @@ impl PreCommitCaptureGate {
                                 if wait_res.timed_out() && !HOOK_PAUSED.load(Ordering::Relaxed) {
                                     drop(st);
                                     let mon = foreground_monitor_rect();
-                                    last_target_mon = mon;
                                     let gdi_frame =
                                         capture_rect_raw_bgra_gdi_only(mon).ok().map(Arc::new);
                                     // Stamp with post-BitBlt `frozen_at` so a slow capture spanning a click
@@ -1048,12 +1060,6 @@ impl PreCommitCaptureGate {
                     // Atomically claim execution; if hook timed out & cancelled during settle, abort now!
                     if !req.pending.begin_capture() {
                         continue;
-                    }
-                    if enable_live_pump {
-                        last_target_mon = match req.target {
-                            GateTarget::Foreground => foreground_monitor_rect(),
-                            GateTarget::Point(x, y) => get_monitor_rect_at(x, y),
-                        };
                     }
                     let pending_freeze = req.pending.clone();
                     let frozen_at_cell = Arc::new(Mutex::new(None::<Instant>));
@@ -2197,6 +2203,7 @@ fn save_fast_png(img: &image::RgbaImage, path: &std::path::Path) -> Result<(), S
 /// backs up the capture worker or delays typing focus inspection!
 struct ImageSaverPool {
     tx: Option<mpsc::SyncSender<(Arc<RawBgraFrame>, PathBuf)>>,
+    cancelled: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     handles: Vec<thread::JoinHandle<()>>,
 }
 
@@ -2205,9 +2212,11 @@ impl ImageSaverPool {
         let count = workers.clamp(1, 4);
         let (tx, rx) = mpsc::sync_channel::<(Arc<RawBgraFrame>, PathBuf)>(24);
         let shared_rx = Arc::new(Mutex::new(rx));
+        let cancelled = Arc::new(Mutex::new(std::collections::HashSet::<PathBuf>::new()));
         let mut handles = Vec::with_capacity(count);
         for idx in 0..count {
             let rx_c = Arc::clone(&shared_rx);
+            let cancel_c = Arc::clone(&cancelled);
             if let Ok(h) = thread::Builder::new()
                 .name(format!("guideslide-img-saver-{idx}"))
                 .spawn(move || loop {
@@ -2216,12 +2225,27 @@ impl ImageSaverPool {
                         guard.recv().ok()
                     };
                     let Some((frame, path)) = job else { break };
+                    let skip_before = cancel_c
+                        .lock()
+                        .map(|mut set| set.remove(&path))
+                        .unwrap_or(false);
+                    if skip_before {
+                        continue;
+                    }
                     let img_opt = match Arc::try_unwrap(frame) {
                         Ok(owned) => owned.into_captured_screen().ok().map(|c| c.image),
                         Err(shared) => shared.to_rgba_image(),
                     };
                     if let Some(img) = img_opt {
                         let _ = save_fast_png(&img, &path);
+                        let cancelled_mid_encode = cancel_c
+                            .lock()
+                            .map(|mut set| set.remove(&path))
+                            .unwrap_or(false);
+                        if cancelled_mid_encode {
+                            let _ = std::fs::remove_file(&path);
+                            crate::library::remove_thumbnails_for_shot(&path);
+                        }
                     }
                 })
             {
@@ -2230,13 +2254,29 @@ impl ImageSaverPool {
         }
         Self {
             tx: Some(tx),
+            cancelled,
             handles,
         }
     }
 
     fn enqueue(&self, frame: Arc<RawBgraFrame>, path: PathBuf) {
+        if let Ok(mut set) = self.cancelled.lock() {
+            set.remove(&path);
+        }
         if let Some(ref tx) = self.tx {
             let _ = tx.send((frame, path));
+        }
+    }
+
+    /// Cancels a superseded queued PNG (avoiding wasted 4K encode & orphaned files on disk)
+    /// and removes the file + thumbnails immediately if it was already written.
+    fn cancel(&self, path: &std::path::Path) {
+        if let Ok(mut set) = self.cancelled.lock() {
+            set.insert(path.to_path_buf());
+        }
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            crate::library::remove_thumbnails_for_shot(path);
         }
     }
 
@@ -2479,6 +2519,7 @@ impl TypingBuffer {
 
 struct LastClickState {
     step_id: String,
+    shot_path: Option<PathBuf>,
     x: i32,
     y: i32,
     time: Instant,
@@ -2491,6 +2532,7 @@ struct LastClickState {
 
 struct LastTypedState {
     step_id: String,
+    shot_path: Option<PathBuf>,
     text: String,
     ui_info: UiElementInfo,
     fg_hwnd: usize,
@@ -3516,6 +3558,7 @@ fn run_capture_worker(
                 let mut ui_info = prev.ui_info.clone();
                 ui_info.app_name = localize_app_name(&ui_info.app_name, &config.language);
                 let mut new_shot: Option<(String, u32, u32)> = None;
+                let mut next_shot_path = prev.shot_path.clone();
                 if let Some(cap) = cap_opt {
                     let focused_ui = resolve_focus_ui(cap.monitor);
                     ui_info.is_password = ui_info.is_password || focused_ui.is_password;
@@ -3529,7 +3572,11 @@ fn run_capture_worker(
                     );
                     let full_path = config.project_dir.join(&rel_path);
                     let (w, h) = (cap.width, cap.height);
-                    image_saver.enqueue(cap, full_path);
+                    if let Some(ref old_p) = prev.shot_path {
+                        image_saver.cancel(old_p);
+                    }
+                    image_saver.enqueue(cap, full_path.clone());
+                    next_shot_path = Some(full_path);
                     new_shot = Some((rel_path, w, h));
                 }
                 let mask = is_pw || ui_info.is_password;
@@ -3574,6 +3621,7 @@ fn run_capture_worker(
                 if from_idle_flush && !mask {
                     typing.last_typed = Some(LastTypedState {
                         step_id: prev.step_id,
+                        shot_path: next_shot_path,
                         text: merged_text,
                         ui_info,
                         fg_hwnd: cur_fg_hwnd,
@@ -3621,6 +3669,7 @@ fn run_capture_worker(
                 let mut ui_info = lc.ui_info.clone();
                 ui_info.app_name = localize_app_name(&ui_info.app_name, &config.language);
                 let mut new_shot: Option<(String, u32, u32)> = None;
+                let mut merged_shot_path = lc.shot_path.clone();
                 let click_pos: Option<(f32, f32)>;
 
                 if let Some(cap) = cap_opt {
@@ -3661,7 +3710,11 @@ fn run_capture_worker(
                     let rel_path = format!("screenshots/step_{}_typed.png", &lc.step_id[..8]);
                     let full_path = config.project_dir.join(&rel_path);
                     let (w, h) = (cap.width, cap.height);
-                    image_saver.enqueue(cap, full_path);
+                    if let Some(ref old_p) = lc.shot_path {
+                        image_saver.cancel(old_p);
+                    }
+                    image_saver.enqueue(cap, full_path.clone());
+                    merged_shot_path = Some(full_path);
                     new_shot = Some((rel_path, w, h));
                 } else {
                     click_pos = ui_info.element_rect.map(typing_focus_point);
@@ -3693,6 +3746,7 @@ fn run_capture_worker(
                 if from_idle_flush && !mask {
                     typing.last_typed = Some(LastTypedState {
                         step_id,
+                        shot_path: merged_shot_path,
                         text: entered,
                         ui_info,
                         fg_hwnd: cur_fg_hwnd,
@@ -3740,7 +3794,7 @@ fn run_capture_worker(
             let rel_path = format!("screenshots/step_{}.png", &step_id[..8]);
             let full_path = config.project_dir.join(&rel_path);
             let (w, h) = (cap.width, cap.height);
-            image_saver.enqueue(cap, full_path);
+            image_saver.enqueue(cap, full_path.clone());
 
             let mut blur_rects = Vec::new();
             if mask {
@@ -3777,6 +3831,7 @@ fn run_capture_worker(
             if from_idle_flush && !mask {
                 typing.last_typed = Some(LastTypedState {
                     step_id,
+                    shot_path: Some(full_path),
                     text: entered,
                     ui_info,
                     fg_hwnd: cur_fg_hwnd,
@@ -4169,6 +4224,7 @@ fn run_capture_worker(
                 }
                 typing.last_typed = None;
 
+                let keys = localize_shortcut_keys(&keys, &config.language);
                 let k_low = keys.trim().to_lowercase();
                 let is_copy = k_low == "ctrl + c";
                 let is_cut = k_low == "ctrl + x";
@@ -4592,6 +4648,9 @@ fn run_capture_worker(
                     let rel_path = format!("screenshots/step_{}_drag.png", &prev.step_id[..8]);
                     let full_path = config.project_dir.join(&rel_path);
                     let (w, h) = (raw.width, raw.height);
+                    if let Some(ref old_p) = prev.shot_path {
+                        image_saver.cancel(old_p);
+                    }
                     image_saver.enqueue(raw, full_path);
                     Some((rel_path, w, h))
                 } else if decision.same_window {
@@ -4601,6 +4660,9 @@ fn run_capture_worker(
                     let rel_path = format!("screenshots/step_{}_drag.png", &prev.step_id[..8]);
                     let full_path = config.project_dir.join(&rel_path);
                     let (w, h) = (cap.width, cap.height);
+                    if let Some(ref old_p) = prev.shot_path {
+                        image_saver.cancel(old_p);
+                    }
                     image_saver.enqueue(cap, full_path);
                     Some((rel_path, w, h))
                 } else {
@@ -4858,10 +4920,15 @@ fn run_capture_worker(
                         "paste" | "plakken" | "plak" | "einfügen" | "coller" | "pegar"
                     );
                     let in_explorer = is_explorer_app(&ui_info.app_name)
-                        || last_click.as_ref().is_some_and(|lc| {
-                            lc.time.elapsed() < Duration::from_secs(15)
-                                && is_explorer_app(&lc.ui_info.app_name)
-                        });
+                        || matches!(
+                            ui_info.app_name.trim().to_ascii_lowercase().as_str(),
+                            "bureaublad"
+                                | "desktop"
+                                | "bureau"
+                                | "escritorio"
+                                | "área de trabalho"
+                                | "pulpit"
+                        );
                     if in_explorer && (is_copy_btn || is_cut_btn) {
                         if let Some(ref prev) = last_click {
                             if prev.time.elapsed() < Duration::from_secs(20)
@@ -4966,7 +5033,7 @@ fn run_capture_worker(
                 let full_path = config.project_dir.join(&rel_path);
                 let (w, h, mon) = (raw.width, raw.height, raw.monitor);
                 // Hand off PNG compression + `.thumbs/` JPEG generation to background saver pool (~0.05ms!)
-                image_saver.enqueue(raw, full_path);
+                image_saver.enqueue(raw, full_path.clone());
 
                 let mut blur_rects = Vec::new();
                 if ui_info.is_password {
@@ -5003,6 +5070,7 @@ fn run_capture_worker(
 
                 last_click = Some(LastClickState {
                     step_id: step_id.clone(),
+                    shot_path: Some(full_path),
                     x,
                     y,
                     time,
@@ -5851,10 +5919,29 @@ fn vk_to_shortcut_name(vk: u16) -> Option<&'static str> {
         0x7A => Some("F11"),
         0x7B => Some("F12"),
         0x0D => Some("Enter"),
-        0x20 => Some("Spatie"),
+        0x20 => Some("Space"),
         0x2E => Some("Delete"),
         _ => None,
     }
+}
+
+fn localize_shortcut_keys(keys: &str, lang: &str) -> String {
+    if !keys.contains("Space") {
+        return keys.to_string();
+    }
+    let base = lang.to_ascii_lowercase();
+    let base = base.split(['-', '_']).next().unwrap_or("en");
+    let space_word = match base {
+        "nl" => "Spatie",
+        "de" => "Leertaste",
+        "fr" => "Espace",
+        "es" => "Espacio",
+        "pt" => "Espaço",
+        "it" => "Spazio",
+        "pl" => "Spacja",
+        _ => "Space",
+    };
+    keys.replace("Space", space_word)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

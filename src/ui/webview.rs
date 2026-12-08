@@ -1,4 +1,4 @@
-use crate::ai::{self, AiPolishResult};
+use crate::ai::{self, AiPolishResult, AiStepVisionResult};
 use crate::brand_import;
 use crate::capture::elevation;
 use crate::capture::hooks::{RecorderConfig, RecorderEvent, RecorderSession};
@@ -7,8 +7,8 @@ use crate::i18n;
 use crate::library::{self, LibraryEntry};
 use crate::manual_bundle;
 use crate::model::{
-    AppSettings, BrandingConfig, BuiltInModelPreset, CropMode, Mp4Quality, NormRect, Project, Step,
-    StepKind, StyleProfile, VideoPace,
+    AppSettings, BrandingConfig, CropMode, Mp4Quality, NormRect, Project, Step, StepKind,
+    StyleProfile, VideoPace,
 };
 use crate::render::apply_privacy_blur;
 use crate::sample;
@@ -59,13 +59,242 @@ fn load_window_icon() -> Option<Icon> {
 
 const MAX_UNDO_HISTORY: usize = 50;
 
+/// Simple bounded LRU cache avoiding `.clear()` thrashing cliffs when scrolling slides/covers.
+struct LruMap<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+    cap: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if self.map.contains_key(key) {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+            self.map.get(key)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        } else if self.map.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+
+    fn remove(&mut self, key: &K) {
+        if self.map.remove(key).is_some() {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+struct AutoSaveState {
+    pending: Option<(Project, PathBuf)>,
+    writing: bool,
+    shutdown: bool,
+}
+
+/// Coalesced background `project.json` writer so typing, dragging markers, and live clicks
+/// NEVER stall the Windows UI thread on synchronous `File::sync_all()` disk barriers!
+struct AutoSaver {
+    inner: Arc<(Mutex<AutoSaveState>, Condvar)>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl AutoSaver {
+    fn start() -> Self {
+        let inner = Arc::new((
+            Mutex::new(AutoSaveState {
+                pending: None,
+                writing: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let st_arc = Arc::clone(&inner);
+        let handle = thread::Builder::new()
+            .name("guideslide-autosave".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*st_arc;
+                loop {
+                    let job = {
+                        let Ok(mut st) = lock.lock() else { return };
+                        while st.pending.is_none() && !st.shutdown {
+                            st = match cvar.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if let Some(j) = st.pending.take() {
+                            st.writing = true;
+                            j
+                        } else if st.shutdown {
+                            return;
+                        } else {
+                            continue;
+                        }
+                    };
+                    let (mut proj, dir) = job;
+                    let _ = proj.save_to_dir(&dir);
+                    if let Ok(mut st) = lock.lock() {
+                        st.writing = false;
+                        cvar.notify_all();
+                    }
+                }
+            })
+            .ok();
+        Self {
+            inner,
+            worker: Mutex::new(handle),
+        }
+    }
+
+    fn schedule(&self, project: Project, dir: PathBuf) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            st.pending = Some((project, dir));
+            cvar.notify_one();
+        }
+    }
+
+    fn flush(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            while st.pending.is_some() || st.writing {
+                st = match cvar.wait(st) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        self.flush();
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            st.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Ok(mut h) = self.worker.lock() {
+            if let Some(join) = h.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+/// Watches the named Win32 event `GuideSlidePendingOpenEvent` so double-clicking `.guideslide`
+/// or `.gsconfig` files in Explorer is received instantaneously even when GuideSlide is already
+/// focused or Windows blocks `SetForegroundWindow`!
+struct PendingOpenWatcher {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl PendingOpenWatcher {
+    fn start(proxy: EventLoopProxy<UserEvent>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("guideslide-open-watcher".to_string())
+            .spawn(move || {
+                #[cfg(windows)]
+                {
+                    use windows::core::w;
+                    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+                    use windows::Win32::System::Threading::{
+                        CreateEventW, WaitForSingleObject, INFINITE,
+                    };
+                    let Ok(ev) = (unsafe {
+                        CreateEventW(None, false, false, w!("GuideSlidePendingOpenEvent"))
+                    }) else {
+                        return;
+                    };
+                    loop {
+                        let res = unsafe { WaitForSingleObject(ev, INFINITE) };
+                        if stop_c.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if res == WAIT_OBJECT_0 {
+                            if proxy.send_event(UserEvent::PendingOpenFiles).is_err() {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    unsafe {
+                        let _ = CloseHandle(ev);
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (stop_c, proxy);
+                }
+            })
+            .ok();
+        Self { stop, handle }
+    }
+
+    fn shutdown(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            use windows::core::w;
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Threading::{
+                OpenEventW, SetEvent, EVENT_MODIFY_STATE,
+            };
+            unsafe {
+                if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, w!("GuideSlidePendingOpenEvent")) {
+                    let _ = SetEvent(ev);
+                    let _ = CloseHandle(ev);
+                }
+            }
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 struct SharedState {
     project: Project,
     project_dir: PathBuf,
     settings: AppSettings,
-    raw_cache: HashMap<PathBuf, Arc<RgbaImage>>,
-    encoded_shot_cache: HashMap<String, (Vec<u8>, &'static str)>,
-    cover_cache: HashMap<String, Vec<u8>>,
+    project_dirty: bool,
+    settings_dirty: bool,
+    raw_cache: LruMap<PathBuf, Arc<RgbaImage>>,
+    encoded_shot_cache: LruMap<String, (Vec<u8>, &'static str)>,
+    cover_cache: LruMap<String, Vec<u8>>,
     cached_library: Vec<LibraryEntry>,
     active_step_id: Option<String>,
     undo_stack: Vec<Project>,
@@ -77,6 +306,46 @@ struct SharedState {
 }
 
 impl SharedState {
+    /// Incrementally updates the active project's entry in `cached_library` in O(N) microseconds
+    /// so we NEVER stall the UI thread scanning `Documents/GuideSlide` on every edit or step click!
+    fn sync_active_in_cached_library(&mut self) {
+        let dir_name = self
+            .project_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("project")
+            .to_string();
+        let has_cover = self
+            .project
+            .steps
+            .iter()
+            .any(|s| Project::has_screenshot_fast(&self.project_dir, s));
+        let now = chrono::Local::now();
+        self.project.updated_at = now;
+        let updated_label = now.format("%d-%m-%Y %H:%M").to_string();
+        let language = self.project.effective_language().to_string();
+        let entry = LibraryEntry {
+            dir_name: dir_name.clone(),
+            path: self.project_dir.to_string_lossy().to_string(),
+            id: self.project.id.clone(),
+            title: self.project.title.clone(),
+            subtitle: self.project.subtitle.clone(),
+            language,
+            step_count: self.project.steps.len(),
+            updated_at: now,
+            updated_label,
+            has_cover,
+        };
+        if let Some(pos) = self
+            .cached_library
+            .iter()
+            .position(|e| e.dir_name == dir_name)
+        {
+            self.cached_library.remove(pos);
+        }
+        self.cached_library.insert(0, entry);
+    }
+
     fn record_undo(&mut self) {
         self.last_undo_coalesce = None;
         self.undo_stack.push(self.project.clone());
@@ -215,12 +484,15 @@ impl ActiveRecorder {
 #[derive(Debug)]
 enum UserEvent {
     Ipc(String),
+    EnsureWindowVisible,
+    PendingOpenFiles,
     RecorderWake,
     RecordingStopped {
         drained: Vec<RecorderEvent>,
     },
     DragHover(bool),
     ExternalFiles(Vec<PathBuf>),
+    BgLibraryRefreshed(Vec<LibraryEntry>),
     BgProgress {
         task: String,
         progress: f32,
@@ -231,10 +503,10 @@ enum UserEvent {
         path: PathBuf,
     },
     BgAiPolishDone(AiPolishResult),
-    BgAiTranslateDone(ai::AiTranslateResult),
-    BgAiInstallDone {
-        preset: BuiltInModelPreset,
-        message: String,
+    BgRecognizeStepDone {
+        project_id: String,
+        step_id: String,
+        result: Result<AiStepVisionResult, String>,
     },
     BgAiCancelled(String),
     BgUpdateChecked {
@@ -254,8 +526,6 @@ struct FullAppSnapshot {
     library: Vec<LibraryEntry>,
     recording: bool,
     paused: bool,
-    ai_installed: bool,
-    ai_installed_presets: Vec<BuiltInModelPreset>,
     can_undo: bool,
     can_redo: bool,
     app_version: String,
@@ -277,10 +547,13 @@ struct IpcMessage {
 }
 
 pub fn run_app() -> Result<(), String> {
-    // Clean up any legacy external llama-server.exe / ggml-*.dll binaries and old OTA update files
-    ai::cleanup_legacy_llama_binaries();
-    updater::cleanup_old_update_files();
+    // Clean up legacy local-ai models/binaries and old OTA temp files off the startup critical path!
+    thread::spawn(|| {
+        ai::cleanup_legacy_llama_binaries();
+        updater::cleanup_old_update_files();
+    });
 
+    let settings_existed = AppSettings::settings_file_exists();
     let mut settings = AppSettings::load();
     let mut startup_toast: Option<(String, String, String)> = None;
     let mut imported_startup_guide: Option<(Project, PathBuf)> = None;
@@ -335,22 +608,36 @@ pub fn run_app() -> Result<(), String> {
         }
     }
 
-    // Load imported guide, or newest guide from library, or create the built-in Dutch demo guide on first launch
+    // Load imported guide, or newest guide from library; only seed demo guide on truly fresh first launch!
+    // If the user already used GuideSlide and intentionally deleted all guides, keep the library cleanly empty.
     let lib = library::list_library();
     let (project, project_dir) = if let Some((proj, dir)) = imported_startup_guide {
         (proj, dir)
     } else if let Some(first) = lib.first() {
         library::load_guide_by_dir_name(&first.dir_name).unwrap_or_else(|_| {
-            let demo_dir = library::library_root_dir().join("demo-factuurportaal");
-            let p = sample::create_demo_project(&demo_dir, settings.branding.clone())
-                .unwrap_or_else(|_| Project::new("Nieuwe handleiding", settings.branding.clone()));
-            (p, demo_dir)
+            let eff_lang = i18n::resolve_effective_language(&settings.language).to_string();
+            let p = Project::new_localized(
+                Step::default_new_guide_title(&eff_lang),
+                settings.branding.clone(),
+                &eff_lang,
+            );
+            let dir = library::reserve_new_guide_dir(&p);
+            (p, dir)
         })
-    } else {
+    } else if !settings_existed {
         let demo_dir = library::library_root_dir().join("demo-factuurportaal");
         let p = sample::create_demo_project(&demo_dir, settings.branding.clone())
             .unwrap_or_else(|_| Project::new("Nieuwe handleiding", settings.branding.clone()));
         (p, demo_dir)
+    } else {
+        let eff_lang = i18n::resolve_effective_language(&settings.language).to_string();
+        let p = Project::new_localized(
+            Step::default_new_guide_title(&eff_lang),
+            settings.branding.clone(),
+            &eff_lang,
+        );
+        let dir = library::reserve_new_guide_dir(&p);
+        (p, dir)
     };
 
     if startup_toast.is_none() && library::is_using_local_fallback_library() {
@@ -366,9 +653,11 @@ pub fn run_app() -> Result<(), String> {
         project,
         project_dir,
         settings,
-        raw_cache: HashMap::new(),
-        encoded_shot_cache: HashMap::new(),
-        cover_cache: HashMap::new(),
+        project_dirty: false,
+        settings_dirty: false,
+        raw_cache: LruMap::new(8),
+        encoded_shot_cache: LruMap::new(32),
+        cover_cache: LruMap::new(32),
         cached_library: lib,
         active_step_id: None,
         undo_stack: Vec::new(),
@@ -382,26 +671,35 @@ pub fn run_app() -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
+    let init_dark = shared.lock().map(|s| s.settings.dark_mode).unwrap_or(false);
     let (req_w, req_h) = parse_cli_window_size().unwrap_or((1380.0, 860.0));
+    // Flashless startup: create hidden, clamp/center & set dark titlebar + background BEFORE first reveal!
     let window = WindowBuilder::new()
         .with_title("GuideSlide — Handleiding Studio")
         .with_window_icon(load_window_icon())
         .with_inner_size(LogicalSize::new(req_w, req_h))
         .with_min_inner_size(LogicalSize::new(660.0, 480.0))
+        .with_visible(false)
         .build(&event_loop)
         .map_err(|e| format!("Kon venster niet openen: {e}"))?;
 
     let (init_w, init_h) = clamp_and_center_window(&window, req_w, req_h);
+    apply_window_dark_titlebar(&window, init_dark);
 
     let proto_shared = Arc::clone(&shared);
     let ipc_proxy = proxy.clone();
     let drop_proxy = proxy.clone();
 
-    let init_bg = if shared.lock().map(|s| s.settings.dark_mode).unwrap_or(false) {
+    let init_bg = if init_dark {
         (20, 19, 18, 255)
     } else {
         (244, 241, 234, 255)
     };
+    let init_theme_script = format!(
+        "(function(){{var d=document.documentElement;d.dataset.theme='{}';d.style.colorScheme='{}';}})();",
+        if init_dark { "dark" } else { "light" },
+        if init_dark { "dark" } else { "light" },
+    );
 
     // Store WebView2 cache inside %LOCALAPPDATA%\Guideslide\WebView2 so running Guideslide.exe
     // from Downloads or Desktop never creates a stray `Guideslide.exe.WebView2` folder next to it!
@@ -409,15 +707,15 @@ pub fn run_app() -> Result<(), String> {
     let _ = std::fs::create_dir_all(&wv_data_dir);
     let mut web_context = WebContext::new(Some(wv_data_dir));
 
-    // Bounded 2-lane async protocol worker pool:
-    // - High-priority lane: hero stage screenshots & brand logos ALWAYS jump ahead of thumbnails!
-    // - Background lane: sidebar thumbnails & library covers decode across multiple CPU cores
-    //   without EVER freezing the Windows WebView2 UI thread!
+    // Bounded 2-lane async protocol worker pool + background coalesced project autosaver + Explorer handoff watcher
     let proto_pool = Arc::new(ProtocolWorkerPool::start(Arc::clone(&proto_shared)));
     let proto_pool_cb = Arc::clone(&proto_pool);
+    let auto_saver = Arc::new(AutoSaver::start());
+    let mut pending_open_watcher = Some(PendingOpenWatcher::start(proxy.clone()));
 
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color(init_bg)
+        .with_initialization_script(&init_theme_script)
         .with_devtools(cfg!(debug_assertions))
         .with_asynchronous_custom_protocol("guideslide".into(), move |_wid, request, responder| {
             let path = request.uri().path();
@@ -464,8 +762,21 @@ pub fn run_app() -> Result<(), String> {
 
     let mut recorder: Option<ActiveRecorder> = None;
     let mut stopping_recording = false;
+    let mut rec_stop_join: Option<thread::JoinHandle<()>> = None;
+    let rec_stop_drained: Arc<Mutex<Option<Vec<RecorderEvent>>>> = Arc::new(Mutex::new(None));
     let mut pre_record_size = LogicalSize::new(init_w, init_h);
+    let mut pre_record_pos: Option<PhysicalPosition<i32>> = None;
     let mut pre_record_maximized = false;
+    let mut window_shown = false;
+
+    // Safety fallback: guarantee the window becomes visible after 450ms even if WebView2 init is slow!
+    {
+        let vis_proxy = proxy.clone();
+        thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(450));
+            let _ = vis_proxy.send_event(UserEvent::EnsureWindowVisible);
+        });
+    }
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -479,7 +790,8 @@ pub fn run_app() -> Result<(), String> {
                 if recorder.is_none() && !stopping_recording {
                     let pending = library::take_pending_open_files();
                     if !pending.is_empty() {
-                        handle_external_files(&pending, &shared, &webview, recorder.as_ref());
+                        auto_saver.flush();
+                        handle_external_files(&pending, &shared, &window, &webview, recorder.as_ref());
                     }
                 }
             }
@@ -487,25 +799,76 @@ pub fn run_app() -> Result<(), String> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                // Instant ~0ms perceived close: hide the HWND immediately before flushing any pending I/O!
+                window.set_visible(false);
                 if let Some(rec) = recorder.take() {
                     let drained = rec.stop_and_drain();
                     if let Ok(mut st) = shared.lock() {
                         for evt in drained {
-                            let _ = apply_recorder_event_locked(&mut st, evt);
+                            let _ = apply_recorder_event_locked(&mut st, evt, None);
                         }
+                        st.project_dirty = true;
                         st.cover_cache.clear();
                     }
+                } else if stopping_recording {
+                    if let Some(h) = rec_stop_join.take() {
+                        let _ = h.join();
+                    }
+                    stopping_recording = false;
+                    if let Some(drained) = rec_stop_drained.lock().ok().and_then(|mut g| g.take()) {
+                        if let Ok(mut st) = shared.lock() {
+                            for evt in drained {
+                                let _ = apply_recorder_event_locked(&mut st, evt, None);
+                            }
+                            st.project_dirty = true;
+                            st.cover_cache.clear();
+                        }
+                    }
                 }
+                auto_saver.shutdown();
                 if let Ok(mut st) = shared.lock() {
-                    let dir = st.project_dir.clone();
-                    let _ = st.project.save_to_dir(&dir);
-                    let _ = st.settings.save();
+                    if st.project_dirty {
+                        let dir = st.project_dir.clone();
+                        let _ = st.project.save_to_dir(&dir);
+                        st.project_dirty = false;
+                    }
+                    if st.settings_dirty {
+                        let _ = st.settings.save();
+                        st.settings_dirty = false;
+                    }
                 }
-                ai::shutdown_builtin_ai();
+                ai::cancel_active_ai_task();
+                updater::request_cancel();
+                if let Some(w) = pending_open_watcher.take() {
+                    w.shutdown();
+                }
                 proto_pool.shutdown();
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(user_evt) => match user_evt {
+                UserEvent::EnsureWindowVisible => {
+                    if !window_shown {
+                        window.set_visible(true);
+                        window_shown = true;
+                    }
+                }
+                UserEvent::PendingOpenFiles => {
+                    if recorder.is_none() && !stopping_recording {
+                        let pending = library::take_pending_open_files();
+                        if !pending.is_empty() {
+                            auto_saver.flush();
+                            handle_external_files(&pending, &shared, &window, &webview, recorder.as_ref());
+                        }
+                    }
+                }
+                UserEvent::BgLibraryRefreshed(fresh) => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.cached_library = fresh.clone();
+                    }
+                    if let Ok(val) = serde_json::to_value(fresh) {
+                        push_js(&webview, "library", val);
+                    }
+                }
                 UserEvent::DragHover(active) => {
                     if recorder.is_none() && !stopping_recording {
                         push_js(&webview, "drag_hover", json!({ "active": active }));
@@ -514,13 +877,18 @@ pub fn run_app() -> Result<(), String> {
                 UserEvent::ExternalFiles(paths) => {
                     push_js(&webview, "drag_hover", json!({ "active": false }));
                     if recorder.is_none() && !stopping_recording {
-                        handle_external_files(&paths, &shared, &webview, recorder.as_ref());
+                        auto_saver.flush();
+                        handle_external_files(&paths, &shared, &window, &webview, recorder.as_ref());
                     }
                 }
                 UserEvent::Ipc(raw_json) => {
                     let Ok(msg) = serde_json::from_str::<IpcMessage>(&raw_json) else {
                         return;
                     };
+                    if msg.cmd == "init" && !window_shown {
+                        window.set_visible(true);
+                        window_shown = true;
+                    }
                     let mut should_exit = false;
                     handle_ipc(
                         msg,
@@ -528,13 +896,22 @@ pub fn run_app() -> Result<(), String> {
                         &window,
                         &webview,
                         &proxy,
+                        &auto_saver,
                         &mut recorder,
                         &mut stopping_recording,
+                        &mut rec_stop_join,
+                        &rec_stop_drained,
                         &mut pre_record_size,
+                        &mut pre_record_pos,
                         &mut pre_record_maximized,
                         &mut should_exit,
                     );
                     if should_exit {
+                        window.set_visible(false);
+                        auto_saver.shutdown();
+                        if let Some(w) = pending_open_watcher.take() {
+                            w.shutdown();
+                        }
                         proto_pool.shutdown();
                         *control_flow = ControlFlow::Exit;
                     }
@@ -543,23 +920,46 @@ pub fn run_app() -> Result<(), String> {
                     if let Some(ref rec) = recorder {
                         let events = rec.drain_live_events();
                         if !events.is_empty() {
-                            handle_recorder_events(events, &shared, &webview, recorder.as_ref());
+                            handle_recorder_events(
+                                events,
+                                &shared,
+                                &auto_saver,
+                                &webview,
+                                recorder.as_ref(),
+                            );
                         }
                     }
                 }
                 UserEvent::RecordingStopped { drained } => {
                     stopping_recording = false;
-                    exit_floating_bar_mode(&window, pre_record_size, pre_record_maximized);
+                    if let Some(h) = rec_stop_join.take() {
+                        let _ = h.join();
+                    }
+                    // Consume the shared slot if still present (prevents double-application vs exit path)
+                    let final_drained = rec_stop_drained
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                        .unwrap_or(drained);
+                    exit_floating_bar_mode(
+                        &window,
+                        pre_record_size,
+                        pre_record_pos,
+                        pre_record_maximized,
+                    );
+                    auto_saver.flush();
 
                     let (count, save_err, elev_app) = {
                         let Ok(mut st) = shared.lock() else { return };
-                        for evt in drained {
-                            let _ = apply_recorder_event_locked(&mut st, evt);
+                        for evt in final_drained {
+                            let _ = apply_recorder_event_locked(&mut st, evt, None);
                         }
                         let elev = st.encountered_elevated_app.take();
                         st.cover_cache.clear();
                         let dir = st.project_dir.clone();
                         let err = st.project.save_to_dir(&dir).err();
+                        st.project_dirty = false;
+                        st.sync_active_in_cached_library();
                         (st.project.steps.len(), err, elev)
                     };
                     push_snapshot_with_sync(&shared, &webview, recorder.as_ref(), true);
@@ -591,7 +991,7 @@ pub fn run_app() -> Result<(), String> {
                     }
                     let pending = library::take_pending_open_files();
                     if !pending.is_empty() {
-                        handle_external_files(&pending, &shared, &webview, recorder.as_ref());
+                        handle_external_files(&pending, &shared, &window, &webview, recorder.as_ref());
                     }
                 }
                 UserEvent::BgProgress {
@@ -599,10 +999,7 @@ pub fn run_app() -> Result<(), String> {
                     progress,
                     text,
                 } => {
-                    let cancellable = task == "ai_polish"
-                        || task == "ai_translate"
-                        || task == "ai_install"
-                        || task == "ota_update";
+                    let cancellable = task == "photo_check" || task == "ota_update";
                     push_js(
                         &webview,
                         "progress",
@@ -639,9 +1036,12 @@ pub fn run_app() -> Result<(), String> {
                                 }
                                 st.redo_stack.clear();
                                 st.cover_cache.clear();
+                                st.sync_active_in_cached_library();
                                 let dir = st.project_dir.clone();
                                 if let Err(e) = st.project.save_to_dir(&dir) {
                                     save_err = Some(e);
+                                } else {
+                                    st.project_dirty = false;
                                 }
                             }
                             Some(stats)
@@ -673,122 +1073,78 @@ pub fn run_app() -> Result<(), String> {
                             "toast",
                             json!({
                                 "kind": "info",
-                                "title": "Schrijfhulp afgerond",
+                                "title": "Foto-controle afgerond",
                                 "message": "Je was intussen overgestapt naar een andere handleiding; er is niets overschreven.",
                                 "clear_progress": true
                             }),
                         );
                     }
                 }
-                UserEvent::BgAiTranslateDone(res) => {
-                    let meta = i18n::language_meta(&res.target_lang);
-                    let outcome: Result<(bool, String), String> = {
-                        let Ok(mut st) = shared.lock() else { return };
-                        if !res.project_id.is_empty() && st.project.id != res.project_id {
-                            Ok((false, String::new()))
-                        } else if res.create_copy {
-                            match library::duplicate_project_as_translation(
-                                &st.project,
-                                &st.project_dir,
-                                meta.code,
-                            ) {
-                                Ok((mut copy, copy_dir)) => {
-                                    ai::apply_ai_translation(&mut copy, &res);
-                                    if let Err(e) = copy.save_to_dir(&copy_dir) {
-                                        Err(format!("Opslaan van vertaalde kopie mislukt: {e}"))
-                                    } else {
-                                        let new_title = copy.title.clone();
-                                        st.project = copy;
-                                        st.project_dir = copy_dir;
-                                        st.clear_caches_and_history();
-                                        Ok((true, new_title))
+                UserEvent::BgRecognizeStepDone {
+                    project_id,
+                    step_id,
+                    result,
+                } => match result {
+                    Ok(ocr) => {
+                        let applied = if let Ok(mut st) = shared.lock() {
+                            if st.project.id == project_id {
+                                if let Some(idx) =
+                                    st.project.steps.iter().position(|s| s.id == step_id)
+                                {
+                                    st.record_undo();
+                                    let s = &mut st.project.steps[idx];
+                                    if let Some(ref lbl) = ocr.detected_label {
+                                        s.ui_info.name = lbl.clone();
                                     }
+                                    if s.ui_info.control_type.is_empty() {
+                                        s.ui_info.control_type = "Button".to_string();
+                                    }
+                                    if let Some(rect) = ocr.detected_rect {
+                                        s.ui_info.element_rect = Some(rect);
+                                    }
+                                    s.title = ocr.title.clone();
+                                    s.description = ocr.description.clone();
+                                    st.sync_active_in_cached_library();
+                                    st.project_dirty = false;
+                                    let dir = st.project_dir.clone();
+                                    let _ = st.project.save_to_dir(&dir);
+                                    Some(ocr.detected_label.unwrap_or_default())
+                                } else {
+                                    None
                                 }
-                                Err(e) => Err(format!("Kon geen vertaalde kopie maken: {e}")),
+                            } else {
+                                None
                             }
                         } else {
-                            let prev_snapshot = st.project.clone();
-                            ai::apply_ai_translation(&mut st.project, &res);
-                            st.last_undo_coalesce = None;
-                            st.undo_stack.push(prev_snapshot);
-                            if st.undo_stack.len() > MAX_UNDO_HISTORY {
-                                st.undo_stack.remove(0);
-                            }
-                            st.redo_stack.clear();
-                            st.cover_cache.clear();
-                            let dir = st.project_dir.clone();
-                            let title = st.project.title.clone();
-                            match st.project.save_to_dir(&dir) {
-                                Ok(_) => Ok((true, title)),
-                                Err(e) => Err(format!("Opslaan mislukt: {e}")),
-                            }
-                        }
-                    };
-                    match outcome {
-                        Ok((true, new_title)) => {
+                            None
+                        };
+                        if let Some(lbl) = applied {
                             push_snapshot_with_sync(&shared, &webview, recorder.as_ref(), true);
-                            let mut msg = if res.create_copy {
-                                format!(
-                                    "Opgeslagen als '{}' in je Bibliotheek ({} van {} dia's vertaald).",
-                                    new_title,
-                                    res.translated_steps,
-                                    res.steps.len()
-                                )
-                            } else {
-                                format!(
-                                    "{} van {} dia's vertaald naar {}. Met Ctrl+Z kun je dit altijd ongedaan maken.",
-                                    res.translated_steps,
-                                    res.steps.len(),
-                                    meta.native_name
-                                )
-                            };
-                            if res.timed_out_steps > 0 {
-                                msg.push_str(&format!(
-                                    " Let op: {} {} duurde(n) te lang en gebruikte(n) de snelle omzetting.",
-                                    res.timed_out_steps,
-                                    if res.timed_out_steps == 1 { "dia" } else { "dia's" }
-                                ));
-                            }
                             push_js(
                                 &webview,
                                 "toast",
                                 json!({
-                                    "kind": if res.timed_out_steps > 0 { "info" } else { "success" },
-                                    "title": format!("Vertaald naar {}", meta.native_name),
-                                    "message": msg,
+                                    "kind": "success",
+                                    "title": "Knop herkend via Windows OCR",
+                                    "message": format!("Herkend: '{}'. Met Ctrl+Z maak je dit ongedaan.", lbl),
                                     "clear_progress": true
                                 }),
                             );
                         }
-                        Ok((false, _)) => {
-                            push_js(
-                                &webview,
-                                "toast",
-                                json!({
-                                    "kind": "info",
-                                    "title": "Vertalen afgerond",
-                                    "message": "Je was intussen overgestapt naar een andere handleiding; er is niets overschreven.",
-                                    "clear_progress": true
-                                }),
-                            );
-                        }
-                        Err(e) => {
-                            push_js(&webview, "error", json!({ "message": e }));
-                        }
                     }
-                }
-                UserEvent::BgAiInstallDone { preset, message } => {
-                    if let Ok(mut st) = shared.lock() {
-                        st.settings.ai.builtin_preset = preset;
-                        let _ = st.settings.save();
+                    Err(e) => {
+                        push_js(
+                            &webview,
+                            "toast",
+                            json!({
+                                "kind": "info",
+                                "title": "Geen knoptekst gevonden",
+                                "message": e,
+                                "clear_progress": true
+                            }),
+                        );
                     }
-                    push_snapshot(&shared, &webview, recorder.as_ref());
-                    push_js(
-                        &webview,
-                        "ai_install_done",
-                        json!({ "message": message }),
-                    );
-                }
+                },
                 UserEvent::BgAiCancelled(msg) => {
                     push_snapshot(&shared, &webview, recorder.as_ref());
                     push_js(
@@ -859,27 +1215,62 @@ pub fn run_app() -> Result<(), String> {
                     }
                 },
                 UserEvent::BgUpdateReady(prepared) => {
+                    window.set_visible(false);
                     if let Some(rec) = recorder.take() {
                         let drained = rec.stop_and_drain();
-                        exit_floating_bar_mode(&window, pre_record_size, pre_record_maximized);
+                        exit_floating_bar_mode(
+                            &window,
+                            pre_record_size,
+                            pre_record_pos,
+                            pre_record_maximized,
+                        );
                         if let Ok(mut st) = shared.lock() {
                             for evt in drained {
-                                let _ = apply_recorder_event_locked(&mut st, evt);
+                                let _ = apply_recorder_event_locked(&mut st, evt, None);
                             }
+                            st.project_dirty = true;
                             st.cover_cache.clear();
                         }
+                    } else if stopping_recording {
+                        if let Some(h) = rec_stop_join.take() {
+                            let _ = h.join();
+                        }
+                        stopping_recording = false;
+                        if let Some(drained) =
+                            rec_stop_drained.lock().ok().and_then(|mut g| g.take())
+                        {
+                            if let Ok(mut st) = shared.lock() {
+                                for evt in drained {
+                                    let _ = apply_recorder_event_locked(&mut st, evt, None);
+                                }
+                                st.project_dirty = true;
+                                st.cover_cache.clear();
+                            }
+                        }
                     }
+                    auto_saver.flush();
                     if let Ok(mut st) = shared.lock() {
-                        let dir = st.project_dir.clone();
-                        let _ = st.project.save_to_dir(&dir);
-                        let _ = st.settings.save();
+                        if st.project_dirty {
+                            let dir = st.project_dir.clone();
+                            let _ = st.project.save_to_dir(&dir);
+                            st.project_dirty = false;
+                        }
+                        if st.settings_dirty {
+                            let _ = st.settings.save();
+                            st.settings_dirty = false;
+                        }
                     }
-                    ai::shutdown_builtin_ai();
                     match updater::launch_prepared_update(&prepared) {
                         Ok(()) => {
+                            auto_saver.shutdown();
+                            if let Some(w) = pending_open_watcher.take() {
+                                w.shutdown();
+                            }
+                            proto_pool.shutdown();
                             *control_flow = ControlFlow::Exit;
                         }
                         Err(e) => {
+                            window.set_visible(true);
                             push_js(
                                 &webview,
                                 "error",
@@ -1022,9 +1413,24 @@ impl ProtocolWorkerPool {
 
     fn shutdown(&self) {
         let (lock, cvar) = &*self.inner;
-        if let Ok(mut st) = lock.lock() {
+        let cancelled: Vec<ProtocolJob> = if let Ok(mut st) = lock.lock() {
             st.shutdown = true;
+            let mut dropped = Vec::with_capacity(st.high.len() + st.bg.len());
+            dropped.extend(st.high.drain(..));
+            dropped.extend(st.bg.drain(..));
             cvar.notify_all();
+            dropped
+        } else {
+            Vec::new()
+        };
+        // Immediately drop queued thumbnail/cover requests on shutdown so exit never stalls!
+        for job in cancelled {
+            job.responder.respond(
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Cow::Borrowed(&b"Shutting down"[..]))
+                    .unwrap(),
+            );
         }
         if let Ok(mut ws) = self.workers.lock() {
             for h in ws.drain(..) {
@@ -1080,7 +1486,7 @@ fn handle_protocol(
 
             let bytes_opt = (|| -> Option<(Vec<u8>, &'static str)> {
                 let (shot_path, blur_rects, cache_key) = {
-                    let st = shared.lock().ok()?;
+                    let mut st = shared.lock().ok()?;
                     let step = st.project.steps.iter().find(|s| s.id == step_id)?.clone();
                     let shot_path = Project::resolve_screenshot_path(&st.project_dir, &step)?;
                     if !shot_path.exists() {
@@ -1128,15 +1534,12 @@ fn handle_protocol(
                     let cached_arc = shared
                         .lock()
                         .ok()
-                        .and_then(|st| st.raw_cache.get(&shot_path).cloned());
+                        .and_then(|mut st| st.raw_cache.get(&shot_path).cloned());
                     let img_arc = match cached_arc {
                         Some(a) => a,
                         None => {
                             let decoded = Arc::new(image::open(&shot_path).ok()?.to_rgba8());
                             if let Ok(mut st) = shared.lock() {
-                                if st.raw_cache.len() >= 16 {
-                                    st.raw_cache.clear();
-                                }
                                 st.raw_cache.insert(shot_path.clone(), Arc::clone(&decoded));
                             }
                             decoded
@@ -1194,9 +1597,6 @@ fn handle_protocol(
                 };
 
                 if let Ok(mut st) = shared.lock() {
-                    if st.encoded_shot_cache.len() >= 64 {
-                        st.encoded_shot_cache.clear();
-                    }
                     st.encoded_shot_cache.insert(cache_key, result.clone());
                 }
                 Some(result)
@@ -1267,7 +1667,7 @@ fn handle_protocol(
             let cached = shared
                 .lock()
                 .ok()
-                .and_then(|st| st.cover_cache.get(&cache_key).cloned());
+                .and_then(|mut st| st.cover_cache.get(&cache_key).cloned());
             let bytes_opt = cached.or_else(|| {
                 let cover_path = library::find_cover_image_path(&decoded)?;
                 let out = library::load_or_generate_thumbnail_jpg(
@@ -1278,9 +1678,6 @@ fn handle_protocol(
                     82,
                 )?;
                 if let Ok(mut st) = shared.lock() {
-                    if st.cover_cache.len() >= 40 {
-                        st.cover_cache.clear();
-                    }
                     st.cover_cache.insert(cache_key, out.clone());
                 }
                 Some(out)
@@ -1313,9 +1710,13 @@ fn handle_ipc(
     window: &Window,
     webview: &wry::WebView,
     proxy: &EventLoopProxy<UserEvent>,
+    auto_saver: &Arc<AutoSaver>,
     recorder: &mut Option<ActiveRecorder>,
     stopping_recording: &mut bool,
+    rec_stop_join: &mut Option<thread::JoinHandle<()>>,
+    rec_stop_drained: &Arc<Mutex<Option<Vec<RecorderEvent>>>>,
     pre_record_size: &mut LogicalSize<f64>,
+    pre_record_pos: &mut Option<PhysicalPosition<i32>>,
     pre_record_maximized: &mut bool,
     should_exit: &mut bool,
 ) {
@@ -1338,19 +1739,20 @@ fn handle_ipc(
                     match target {
                         "library" => push_js(webview, "switch_view", json!({ "view": "library" })),
                         "document" => push_js(webview, "switch_view", json!({ "view": "editor", "mode": "document" })),
-                        "ai-menu" => push_js(webview, "switch_view", json!({ "view": "editor", "popover": "ai" })),
                         "select" => push_js(webview, "switch_view", json!({ "view": "editor", "open_select": "inspKind" })),
                         "typing" => push_js(webview, "switch_view", json!({ "view": "editor", "step_index": 1 })),
-                        "progress" => push_js(webview, "progress", json!({ "task": "ai_polish", "progress": 0.48, "text": "Tekst van dia 2 van 4 herschrijven…", "cancellable": true })),
+                        "progress" => push_js(webview, "progress", json!({ "task": "photo_check", "progress": 0.48, "text": "Foto 2 van 4 controleren…", "cancellable": true })),
                         "export" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "export" })),
                         "settings" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "branding" })),
-                        "settings-ai" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "ai" })),
                         "settings-rec" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "recording" })),
                         "settings-updates" => push_js(webview, "switch_view", json!({ "view": "editor", "modal": "settings", "stab": "updates" })),
-                        "dark" => push_js(webview, "force_theme", json!({ "dark": true })),
+                        "dark" => {
+                            apply_window_dark_titlebar(window, true);
+                            push_js(webview, "force_theme", json!({ "dark": true }));
+                        }
                         "recording" => {
-                            enter_floating_bar_mode(window, pre_record_size, pre_record_maximized);
                             push_js(webview, "preview_recording_bar", json!({ "active": true }));
+                            enter_floating_bar_mode(window, pre_record_size, pre_record_pos, pre_record_maximized);
                         }
                         _ => {}
                     }
@@ -1377,33 +1779,15 @@ fn handle_ipc(
         "drag_window" => {
             let _ = window.drag_window();
         }
-        "grant_recording_consent" => {
-            let capture_typing = msg.payload["capture_typing"].as_bool().unwrap_or(true);
-            let new_guide = msg.payload["new_guide"].as_bool().unwrap_or(false);
-            if let Ok(mut st) = shared.lock() {
-                st.settings.recording_consent_given = true;
-                st.settings.capture_typing = capture_typing;
-                let _ = st.settings.save();
+        "refresh_library" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
             }
-            push_snapshot(shared, webview, recorder.as_ref());
-            if msg.payload["start_immediately"].as_bool().unwrap_or(true) {
-                let start_msg = IpcMessage {
-                    cmd: "start_recording".to_string(),
-                    payload: json!({ "new_guide": new_guide }),
-                };
-                handle_ipc(
-                    start_msg,
-                    shared,
-                    window,
-                    webview,
-                    proxy,
-                    recorder,
-                    stopping_recording,
-                    pre_record_size,
-                    pre_record_maximized,
-                    should_exit,
-                );
-            }
+            let p = proxy.clone();
+            thread::spawn(move || {
+                let fresh = library::list_library();
+                let _ = p.send_event(UserEvent::BgLibraryRefreshed(fresh));
+            });
         }
         "start_recording" => {
             if recorder.is_some() || *stopping_recording {
@@ -1419,24 +1803,13 @@ fn handle_ipc(
                     json!({
                         "kind": "info",
                         "title": "Even geduld",
-                        "message": "Er loopt nog een achtergrondtaak (AI, export of update). Wacht even tot deze klaar is of klik op Annuleren."
+                        "message": "Er loopt nog een achtergrondtaak (foto-controle, export of update). Wacht even tot deze klaar is of klik op Annuleren."
                     }),
                 );
                 return;
             }
+            auto_saver.flush();
             let force_new = msg.payload["new_guide"].as_bool().unwrap_or(false);
-            let consent_ok = shared
-                .lock()
-                .map(|st| st.settings.recording_consent_given)
-                .unwrap_or(false);
-            if !consent_ok {
-                push_js(
-                    webview,
-                    "require_recording_consent",
-                    json!({ "new_guide": force_new }),
-                );
-                return;
-            }
             // Prepare any new project on disk WITHOUT mutating live AppState yet so a failed
             // ActiveRecorder::start never destroys Undo history or leaves UI/backend desynced!
             let staged: Result<(RecorderConfig, Option<(Project, PathBuf)>), String> = {
@@ -1446,8 +1819,9 @@ fn handle_ipc(
                     .file_name()
                     .and_then(|s| s.to_str())
                     == Some("demo-factuurportaal");
+                let is_unsaved_scratch = !st.project_dir.join("project.json").exists();
                 let eff_lang = i18n::resolve_effective_language(&st.settings.language).to_string();
-                if force_new || is_demo {
+                if force_new || is_demo || is_unsaved_scratch {
                     let branding = st.settings.branding.clone();
                     let default_title = Step::default_new_recording_title(&eff_lang);
                     match library::create_new_guide_localized(default_title, branding, &eff_lang) {
@@ -1499,6 +1873,7 @@ fn handle_ipc(
                             st.project = proj;
                             st.project_dir = dir;
                             st.clear_caches_and_history();
+                            st.sync_active_in_cached_library();
                         } else {
                             if st.project.language.trim().is_empty() && st.project.steps.is_empty() {
                                 st.project.language = rec_lang;
@@ -1508,10 +1883,9 @@ fn handle_ipc(
                     }
                     *recorder = Some(active);
 
-                    // Transform smoothly into a compact, always-on-top bar docked at the TOP CENTER of the screen!
-                    enter_floating_bar_mode(window, pre_record_size, pre_record_maximized);
-
+                    // Notify WebView BEFORE resizing so CSS immediately enters floating-bar layout (zero full-editor squish frame!)
                     push_snapshot_with_sync(shared, webview, recorder.as_ref(), created_new);
+                    enter_floating_bar_mode(window, pre_record_size, pre_record_pos, pre_record_maximized);
                 }
                 Err(e) => {
                     if let Some((_, orphan_dir)) = staged_new {
@@ -1538,20 +1912,32 @@ fn handle_ipc(
             }
             if let Some(rec) = recorder.take() {
                 *stopping_recording = true;
+                if let Ok(mut slot) = rec_stop_drained.lock() {
+                    *slot = None;
+                }
                 // Offload hook teardown + last PNG flush onto a background thread so the
                 // floating top bar stays 100% responsive and smoothly animates its spinner!
                 let p = proxy.clone();
-                if thread::Builder::new()
+                let slot_c = Arc::clone(rec_stop_drained);
+                match thread::Builder::new()
                     .name("guideslide-rec-stop".to_string())
                     .spawn(move || {
                         let drained = rec.stop_and_drain();
-                        let _ = p.send_event(UserEvent::RecordingStopped { drained });
-                    })
-                    .is_err()
-                {
-                    let _ = proxy.send_event(UserEvent::RecordingStopped {
-                        drained: Vec::new(),
-                    });
+                        if let Ok(mut slot) = slot_c.lock() {
+                            *slot = Some(drained);
+                        }
+                        let _ = p.send_event(UserEvent::RecordingStopped {
+                            drained: Vec::new(),
+                        });
+                    }) {
+                    Ok(h) => {
+                        *rec_stop_join = Some(h);
+                    }
+                    Err(_) => {
+                        let _ = proxy.send_event(UserEvent::RecordingStopped {
+                            drained: Vec::new(),
+                        });
+                    }
                 }
             } else {
                 // Already stopped — ignore duplicate stop_recording IPC so we don't fire a spurious toast!
@@ -1559,47 +1945,45 @@ fn handle_ipc(
             }
         }
         "undo" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
-            let (changed, save_err) = if let Ok(mut st) = shared.lock() {
+            let changed = if let Ok(mut st) = shared.lock() {
                 if st.undo() {
                     st.cover_cache.clear();
-                    let dir = st.project_dir.clone();
-                    (true, st.project.save_to_dir(&dir).err())
+                    st.project_dirty = true;
+                    st.sync_active_in_cached_library();
+                    auto_saver.schedule(st.project.clone(), st.project_dir.clone());
+                    true
                 } else {
-                    (false, None)
+                    false
                 }
             } else {
-                (false, None)
+                false
             };
             if changed {
                 push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
-                if let Some(e) = save_err {
-                    push_js(webview, "error", json!({ "message": format!("Opslaan mislukt: {e}") }));
-                }
             }
         }
         "redo" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
-            let (changed, save_err) = if let Ok(mut st) = shared.lock() {
+            let changed = if let Ok(mut st) = shared.lock() {
                 if st.redo() {
                     st.cover_cache.clear();
-                    let dir = st.project_dir.clone();
-                    (true, st.project.save_to_dir(&dir).err())
+                    st.project_dirty = true;
+                    st.sync_active_in_cached_library();
+                    auto_saver.schedule(st.project.clone(), st.project_dir.clone());
+                    true
                 } else {
-                    (false, None)
+                    false
                 }
             } else {
-                (false, None)
+                false
             };
             if changed {
                 push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
-                if let Some(e) = save_err {
-                    push_js(webview, "error", json!({ "message": format!("Opslaan mislukt: {e}") }));
-                }
             }
         }
         "cancel_ai" | "cancel_task" => {
@@ -1607,6 +1991,9 @@ fn handle_ipc(
             updater::request_cancel();
         }
         "update_project_meta" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
             if let Ok(mut st) = shared.lock() {
                 let mut changed = false;
                 if let Some(t) = msg.payload["title"].as_str() {
@@ -1624,11 +2011,6 @@ fn handle_ipc(
                         changed = true;
                     }
                 }
-                if let Some(c) = msg.payload["ai_context"].as_str() {
-                    if st.project.ai_context != c {
-                        changed = true;
-                    }
-                }
                 if !changed {
                     return;
                 }
@@ -1642,11 +2024,9 @@ fn handle_ipc(
                 if let Some(i) = msg.payload["introduction"].as_str() {
                     st.project.introduction = i.to_string();
                 }
-                if let Some(c) = msg.payload["ai_context"].as_str() {
-                    st.project.ai_context = c.to_string();
-                }
-                let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
+                st.project_dirty = true;
+                st.sync_active_in_cached_library();
+                auto_saver.schedule(st.project.clone(), st.project_dir.clone());
             }
             push_library_only(shared, webview);
             push_history_only(shared, webview);
@@ -1657,6 +2037,9 @@ fn handle_ipc(
             }
         }
         "update_step" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
             let Some(step_id) = msg.payload["id"].as_str() else { return };
             let mut needs_snapshot = false;
             if let Ok(mut st) = shared.lock() {
@@ -1689,10 +2072,14 @@ fn handle_ipc(
                     }
                 }
                 if let Some(v) = msg.payload["zoom_level"].as_f64() {
-                    mutated_step.zoom_level = (v as f32).clamp(1.0, 5.0);
+                    if v.is_finite() {
+                        mutated_step.zoom_level = (v as f32).clamp(1.0, 5.0);
+                    }
                 }
                 if let Some(v) = msg.payload["duration_secs"].as_f64() {
-                    mutated_step.duration_secs = (v as f32).clamp(1.5, 15.0);
+                    if v.is_finite() {
+                        mutated_step.duration_secs = (v as f32).clamp(1.5, 15.0);
+                    }
                 }
                 if let Some(v) = msg.payload["show_click_indicator"].as_bool() {
                     mutated_step.show_click_indicator = v;
@@ -1726,7 +2113,9 @@ fn handle_ipc(
                 if let Some(arr) = msg.payload["click_pos"].as_array() {
                     if arr.len() == 2 {
                         if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
-                            mutated_step.click_pos = Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
+                            if x.is_finite() && y.is_finite() {
+                                mutated_step.click_pos = Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
+                            }
                         }
                     }
                 }
@@ -1736,7 +2125,9 @@ fn handle_ipc(
                     } else if let Some(arr) = dp_val.as_array() {
                         if arr.len() == 2 {
                             if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
-                                mutated_step.drag_to_pos = Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
+                                if x.is_finite() && y.is_finite() {
+                                    mutated_step.drag_to_pos = Some(((x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)));
+                                }
                             }
                         }
                     }
@@ -1745,13 +2136,17 @@ fn handle_ipc(
                     if er_val.is_null() {
                         mutated_step.ui_info.element_rect = None;
                     } else if let Ok(rect) = serde_json::from_value::<NormRect>(er_val.clone()) {
-                        mutated_step.ui_info.element_rect = Some(rect);
+                        if let Some(clean) = sanitize_norm_rect(rect) {
+                            mutated_step.ui_info.element_rect = Some(clean);
+                        }
                     }
                 }
                 if let Some(rects_val) = msg.payload.get("blur_rects") {
                     if let Ok(rects) = serde_json::from_value::<Vec<NormRect>>(rects_val.clone()) {
-                        if mutated_step.blur_rects != rects {
-                            mutated_step.blur_rects = rects;
+                        let clean_rects: Vec<NormRect> =
+                            rects.into_iter().filter_map(sanitize_norm_rect).collect();
+                        if mutated_step.blur_rects != clean_rects {
+                            mutated_step.blur_rects = clean_rects;
                             needs_snapshot = true;
                         }
                     }
@@ -1780,8 +2175,8 @@ fn handle_ipc(
                     st.record_undo();
                 }
                 st.project.steps[step_idx] = mutated_step;
-                let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
+                st.project_dirty = true;
+                auto_saver.schedule(st.project.clone(), st.project_dir.clone());
             }
             if needs_snapshot {
                 push_snapshot(shared, webview, recorder.as_ref());
@@ -1790,7 +2185,7 @@ fn handle_ipc(
             }
         }
         "replace_step_image" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
             let step_id = msg.payload["id"].as_str().map(str::to_string);
@@ -1824,7 +2219,7 @@ fn handle_ipc(
             }
         }
         "paste_step_image" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
             let step_id = msg.payload["id"].as_str().map(str::to_string);
@@ -1851,7 +2246,7 @@ fn handle_ipc(
             }
         }
         "add_note_step" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
             let (new_id, save_err) = {
@@ -1864,6 +2259,8 @@ fn handle_ipc(
                 let id = step.id.clone();
                 st.project.steps.push(step);
                 st.cover_cache.clear();
+                st.sync_active_in_cached_library();
+                st.project_dirty = false;
                 let dir = st.project_dir.clone();
                 (id, st.project.save_to_dir(&dir).err())
             };
@@ -1874,7 +2271,7 @@ fn handle_ipc(
             }
         }
         "duplicate_step" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
             let Some(step_id) = msg.payload["id"].as_str() else { return };
@@ -1888,6 +2285,8 @@ fn handle_ipc(
                 let id = copy.id.clone();
                 st.project.steps.insert(idx + 1, copy);
                 st.cover_cache.clear();
+                st.sync_active_in_cached_library();
+                st.project_dirty = false;
                 let dir = st.project_dir.clone();
                 (id, st.project.save_to_dir(&dir).err())
             };
@@ -1898,7 +2297,7 @@ fn handle_ipc(
             }
         }
         "delete_step" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
             let Some(step_id) = msg.payload["id"].as_str() else { return };
@@ -1907,6 +2306,8 @@ fn handle_ipc(
                     st.record_undo();
                     st.project.steps.retain(|s| s.id != step_id);
                     st.cover_cache.clear();
+                    st.sync_active_in_cached_library();
+                    st.project_dirty = false;
                     let dir = st.project_dir.clone();
                     (true, st.project.save_to_dir(&dir).err())
                 } else {
@@ -1923,7 +2324,7 @@ fn handle_ipc(
             }
         }
         "reorder_steps" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
             let Ok(ids) = serde_json::from_value::<Vec<String>>(msg.payload["ids"].clone()) else {
@@ -1979,7 +2380,7 @@ fn handle_ipc(
             }
         }
         "clear_all_steps" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
             let (cleared, save_err) = if let Ok(mut st) = shared.lock() {
@@ -1991,6 +2392,8 @@ fn handle_ipc(
                     st.raw_cache.clear();
                     st.encoded_shot_cache.clear();
                     st.cover_cache.clear();
+                    st.sync_active_in_cached_library();
+                    st.project_dirty = false;
                     let dir = st.project_dir.clone();
                     (true, st.project.save_to_dir(&dir).err())
                 }
@@ -2017,11 +2420,17 @@ fn handle_ipc(
         }
         // --- Library & Project Management ---
         "save_now" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
+            auto_saver.flush();
             if let Ok(mut st) = shared.lock() {
                 st.project.branding = st.settings.branding.clone();
                 let dir = st.project_dir.clone();
                 match st.project.save_to_dir(&dir) {
                     Ok(_) => {
+                        st.project_dirty = false;
+                        st.sync_active_in_cached_library();
                         drop(st);
                         push_snapshot(shared, webview, recorder.as_ref());
                         push_js(
@@ -2041,9 +2450,10 @@ fn handle_ipc(
             }
         }
         "create_new_guide" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
+            auto_saver.flush();
             let custom_title = msg.payload["title"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
@@ -2058,7 +2468,9 @@ fn handle_ipc(
                     Ok((proj, dir)) => {
                         st.project = proj;
                         st.project_dir = dir;
+                        st.project_dirty = false;
                         st.clear_caches_and_history();
+                        st.sync_active_in_cached_library();
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -2073,9 +2485,10 @@ fn handle_ipc(
             }
         }
         "open_library_guide" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
+            auto_saver.flush();
             let Some(dir_name) = msg.payload["dir_name"].as_str() else { return };
             let res = library::load_guide_by_dir_name(dir_name);
             match res {
@@ -2083,6 +2496,7 @@ fn handle_ipc(
                     if let Ok(mut st) = shared.lock() {
                         st.project = proj;
                         st.project_dir = dir;
+                        st.project_dirty = false;
                         st.clear_caches_and_history();
                     }
                     push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
@@ -2092,16 +2506,19 @@ fn handle_ipc(
             }
         }
         "duplicate_library_guide" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
+            auto_saver.flush();
             let Some(dir_name) = msg.payload["dir_name"].as_str() else { return };
             match library::duplicate_guide(dir_name) {
                 Ok((proj, dir)) => {
                     if let Ok(mut st) = shared.lock() {
                         st.project = proj;
                         st.project_dir = dir;
+                        st.project_dirty = false;
                         st.clear_caches_and_history();
+                        st.sync_active_in_cached_library();
                     }
                     push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
                     push_js(
@@ -2114,9 +2531,10 @@ fn handle_ipc(
             }
         }
         "delete_library_guide" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
+            auto_saver.flush();
             let Some(dir_name) = msg.payload["dir_name"].as_str() else { return };
             let deleting_current = {
                 let Ok(st) = shared.lock() else { return };
@@ -2130,27 +2548,33 @@ fn handle_ipc(
                     if deleting_current {
                         let lib = library::list_library();
                         if let Ok(mut st) = shared.lock() {
+                            st.cached_library = lib.clone();
                             if let Some(next) = lib.first() {
                                 if let Ok((p, d)) = library::load_guide_by_dir_name(&next.dir_name) {
                                     st.project = p;
                                     st.project_dir = d;
+                                    st.project_dirty = false;
                                     st.clear_caches_and_history();
                                 }
                             } else {
+                                // Keep the library genuinely empty (0 guides) instead of spawning a ghost empty card on disk!
                                 let eff_lang = i18n::resolve_effective_language(&st.settings.language).to_string();
                                 let branding = st.settings.branding.clone();
-                                if let Ok((p, d)) = library::create_new_guide_localized(
+                                let p = Project::new_localized(
                                     Step::default_new_guide_title(&eff_lang),
                                     branding,
                                     &eff_lang,
-                                ) {
-                                    st.project = p;
-                                    st.project_dir = d;
-                                    st.clear_caches_and_history();
-                                }
+                                );
+                                let d = library::reserve_new_guide_dir(&p);
+                                st.project = p;
+                                st.project_dir = d;
+                                st.project_dirty = false;
+                                st.clear_caches_and_history();
+                                st.cached_library.clear();
                             }
                         }
                     } else if let Ok(mut st) = shared.lock() {
+                        st.cached_library.retain(|e| e.dir_name != dir_name);
                         st.cover_cache.clear();
                     }
                     push_snapshot_with_sync(shared, webview, recorder.as_ref(), deleting_current);
@@ -2164,9 +2588,10 @@ fn handle_ipc(
             }
         }
         "load_demo_guide" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
+            auto_saver.flush();
             let ok = {
                 let Ok(mut st) = shared.lock() else { return };
                 let demo_dir = library::library_root_dir().join("demo-factuurportaal");
@@ -2174,7 +2599,9 @@ fn handle_ipc(
                     Ok(p) => {
                         st.project = p;
                         st.project_dir = demo_dir;
+                        st.project_dirty = false;
                         st.clear_caches_and_history();
+                        st.sync_active_in_cached_library();
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -2194,9 +2621,10 @@ fn handle_ipc(
             }
         }
         "open_project_file" => {
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
+            auto_saver.flush();
             if let Some(p) = parented_dialog(window)
                 .add_filter("GuideSlide Handleiding (*.guideslide)", &["guideslide", "json"])
                 .add_filter("GuideSlide Instellingen (*.gsconfig)", &["gsconfig"])
@@ -2217,7 +2645,9 @@ fn handle_ipc(
                             if let Ok(mut st) = shared.lock() {
                                 st.project = proj;
                                 st.project_dir = dir;
+                                st.project_dirty = false;
                                 st.clear_caches_and_history();
+                                st.sync_active_in_cached_library();
                             }
                             push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
                             push_js(webview, "switch_view", json!({ "view": "editor" }));
@@ -2236,13 +2666,17 @@ fn handle_ipc(
                 } else if ext == "gsconfig" {
                     match settings_bundle::import_settings_bundle(&p) {
                         Ok((imported, summary)) => {
+                            let new_dark = imported.dark_mode;
                             if let Ok(mut st) = shared.lock() {
                                 st.project.branding = imported.branding.clone();
                                 st.settings = imported;
                                 let _ = st.settings.save();
+                                st.settings_dirty = false;
                                 let dir = st.project_dir.clone();
                                 let _ = st.project.save_to_dir(&dir);
+                                st.project_dirty = false;
                             }
+                            apply_window_dark_titlebar(window, new_dark);
                             push_snapshot(shared, webview, recorder.as_ref());
                             push_js(
                                 webview,
@@ -2262,7 +2696,9 @@ fn handle_ipc(
                             if let Ok(mut st) = shared.lock() {
                                 st.project = proj;
                                 st.project_dir = dir;
+                                st.project_dirty = false;
                                 st.clear_caches_and_history();
+                                st.sync_active_in_cached_library();
                             }
                             push_snapshot_with_sync(shared, webview, recorder.as_ref(), true);
                             push_js(webview, "switch_view", json!({ "view": "editor" }));
@@ -2280,13 +2716,18 @@ fn handle_ipc(
                     sanitize_branding_paths(&mut prof.branding);
                 }
                 new_settings.ensure_profiles_consistent();
+                let new_dark = new_settings.dark_mode;
                 if let Ok(mut st) = shared.lock() {
                     st.project.branding = new_settings.branding.clone();
                     st.settings = new_settings;
                     let _ = st.settings.save();
-                    let dir = st.project_dir.clone();
-                    let _ = st.project.save_to_dir(&dir);
+                    st.settings_dirty = false;
+                    if st.project_dir.join("project.json").exists() {
+                        st.project_dirty = true;
+                        auto_saver.schedule(st.project.clone(), st.project_dir.clone());
+                    }
                 }
+                apply_window_dark_titlebar(window, new_dark);
                 push_snapshot(shared, webview, recorder.as_ref());
             }
         }
@@ -2312,8 +2753,10 @@ fn handle_ipc(
                 st.settings.ensure_profiles_consistent();
                 st.project.branding = st.settings.branding.clone();
                 let _ = st.settings.save();
-                let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
+                if st.project_dir.join("project.json").exists() {
+                    let dir = st.project_dir.clone();
+                    let _ = st.project.save_to_dir(&dir);
+                }
                 name
             };
             push_snapshot(shared, webview, recorder.as_ref());
@@ -2427,21 +2870,26 @@ fn handle_ipc(
             }
         }
         "import_settings_bundle" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
             if let Some(src) = parented_dialog(window)
                 .add_filter("GuideSlide Instellingen", &["gsconfig"])
                 .pick_file()
             {
                 match settings_bundle::import_settings_bundle(&src) {
                     Ok((imported, summary)) => {
-                        let preset = imported.ai.builtin_preset;
-                        let preset_ready = ai::is_builtin_ai_installed(preset);
+                        let new_dark = imported.dark_mode;
                         if let Ok(mut st) = shared.lock() {
                             st.project.branding = imported.branding.clone();
                             st.settings = imported;
                             let _ = st.settings.save();
+                            st.settings_dirty = false;
                             let dir = st.project_dir.clone();
                             let _ = st.project.save_to_dir(&dir);
+                            st.project_dirty = false;
                         }
+                        apply_window_dark_titlebar(window, new_dark);
                         push_snapshot(shared, webview, recorder.as_ref());
                         let filename = src
                             .file_name()
@@ -2456,7 +2904,6 @@ fn handle_ipc(
                                 "ok": true,
                                 "filename": filename,
                                 "summary": summary.summary_nl(),
-                                "ai_preset_installed": preset_ready,
                             }),
                         );
                     }
@@ -2470,8 +2917,11 @@ fn handle_ipc(
                 }
             }
         }
-        // --- AI Actions ---
+        // --- 100% Local Windows OCR & Screenshot Inspection (zero AI models) ---
         "smart_offline_polish" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
             if EXPORT_TASK_RUNNING.load(Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt nog een export. Wacht even tot deze klaar is." }));
                 return;
@@ -2480,10 +2930,11 @@ fn handle_ipc(
                 push_js(
                     webview,
                     "toast",
-                    json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp is al bezig. Klik op Annuleren om eerst te stoppen." }),
+                    json!({ "kind": "info", "title": "Even geduld", "message": "De foto-controle loopt al. Klik op Annuleren om eerst te stoppen." }),
                 );
                 return;
             }
+            auto_saver.flush();
             let (proj, pdir) = {
                 let Ok(st) = shared.lock() else {
                     AI_TASK_RUNNING.store(false, Ordering::SeqCst);
@@ -2503,7 +2954,7 @@ fn handle_ipc(
             ai::reset_cancel_flag();
             let p = proxy.clone();
             let _ = p.send_event(UserEvent::BgProgress {
-                task: "ai_polish".to_string(),
+                task: "photo_check".to_string(),
                 progress: 0.05,
                 text: "Foto's bekijken en controleren…".to_string(),
             });
@@ -2512,7 +2963,7 @@ fn handle_ipc(
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     ai::smart_offline_polish_with_progress(&proj, &pdir, move |frac, text| {
                         let _ = p_prog.send_event(UserEvent::BgProgress {
-                            task: "ai_polish".to_string(),
+                            task: "photo_check".to_string(),
                             progress: frac,
                             text,
                         });
@@ -2525,7 +2976,7 @@ fn handle_ipc(
                     }
                     Ok(Err(e)) if e == ai::CANCELLED_ERR => {
                         let _ = p.send_event(UserEvent::BgAiCancelled(
-                            "De controle is gestopt. Je originele teksten zijn ongewijzigd gebleven.".to_string(),
+                            "De foto-controle is gestopt. Je originele teksten zijn ongewijzigd gebleven.".to_string(),
                         ));
                     }
                     Ok(Err(e)) => {
@@ -2539,287 +2990,56 @@ fn handle_ipc(
                 }
             });
         }
-        "delete_builtin_ai" => {
-            if AI_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(
-                    webview,
-                    "toast",
-                    json!({ "kind": "info", "title": "Even geduld", "message": "Stop eerst de lopende schrijfhulp-taak voordat je een taalbestand verwijdert." }),
-                );
+        "recognize_step_button" => {
+            if recorder.is_some() || *stopping_recording {
                 return;
             }
-            let Some(preset) = msg.payload["preset"]
-                .as_str()
-                .and_then(|s| serde_json::from_value::<BuiltInModelPreset>(json!(s)).ok())
-            else {
+            let Some(step_id) = msg.payload["id"].as_str().map(str::to_string) else {
                 return;
             };
-            match ai::delete_builtin_ai(preset) {
-                Ok(()) => {
-                    push_snapshot(shared, webview, recorder.as_ref());
-                    push_js(
-                        webview,
-                        "toast",
-                        json!({
-                            "kind": "info",
-                            "title": "Taalbestand verwijderd",
-                            "message": format!("'{}' is verwijderd om schijfruimte vrij te maken.", preset.label())
-                        }),
-                    );
-                }
-                Err(e) => push_js(webview, "error", json!({ "message": e })),
-            }
-        }
-        "install_builtin_ai" => {
-            if EXPORT_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt nog een export. Wacht even tot deze klaar is." }));
-                return;
-            }
             if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
-                push_js(
-                    webview,
-                    "toast",
-                    json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp is al bezig. Klik op Annuleren om eerst te stoppen." }),
-                );
                 return;
             }
-            let preset = msg.payload["preset"]
-                .as_str()
-                .and_then(|s| serde_json::from_value::<BuiltInModelPreset>(json!(s)).ok())
-                .unwrap_or_else(|| {
-                    shared
-                        .lock()
-                        .map(|s| s.settings.ai.builtin_preset)
-                        .unwrap_or(BuiltInModelPreset::Qwen15B)
+            auto_saver.flush();
+            let req = {
+                let Ok(st) = shared.lock() else {
+                    AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let step = st.project.steps.iter().find(|s| s.id == step_id).cloned();
+                let lang = if !st.project.language.trim().is_empty() {
+                    st.project.effective_language().to_string()
+                } else {
+                    i18n::resolve_effective_language(&st.settings.language).to_string()
+                };
+                step.map(|s| (st.project.id.clone(), s, st.project_dir.clone(), lang))
+            };
+            let Some((project_id, step, pdir, lang)) = req else {
+                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                return;
+            };
+            let p = proxy.clone();
+            thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ai::analyze_step_vision_for_lang(&step, &pdir, &lang)
+                }));
+                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
+                let result = match outcome {
+                    Ok(r) => r,
+                    Err(_) => Err("Windows OCR liep onverwacht vast bij deze dia.".to_string()),
+                };
+                let _ = p.send_event(UserEvent::BgRecognizeStepDone {
+                    project_id,
+                    step_id,
+                    result,
                 });
-
-            ai::reset_cancel_flag();
-            let p = proxy.clone();
-            let _ = p.send_event(UserEvent::BgProgress {
-                task: "ai_install".to_string(),
-                progress: 0.03,
-                text: "Download voorbereiden…".to_string(),
-            });
-            thread::spawn(move || {
-                let p_prog = p.clone();
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ai::install_builtin_ai(preset, move |frac, text| {
-                        let _ = p_prog.send_event(UserEvent::BgProgress {
-                            task: "ai_install".to_string(),
-                            progress: frac,
-                            text,
-                        });
-                    })
-                }));
-                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
-                match outcome {
-                    Ok(Ok(())) => {
-                        let _ = p.send_event(UserEvent::BgAiInstallDone {
-                            preset,
-                            message: "De schrijfhulp is klaar voor gebruik!".to_string(),
-                        });
-                    }
-                    Ok(Err(e)) if e == ai::CANCELLED_ERR => {
-                        let _ = p.send_event(UserEvent::BgAiCancelled(
-                            "Het downloaden van de schrijfhulp is gestopt.".to_string(),
-                        ));
-                    }
-                    Ok(Err(e)) => {
-                        let _ = p.send_event(UserEvent::BgError(e));
-                    }
-                    Err(_) => {
-                        let _ = p.send_event(UserEvent::BgError(
-                            "Er ging iets onverwachts mis tijdens het downloaden. Probeer het nog een keer.".to_string(),
-                        ));
-                    }
-                }
-            });
-        }
-        "polish_ai" => {
-            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
-                return;
-            }
-            if EXPORT_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt nog een export. Wacht even tot deze klaar is." }));
-                return;
-            }
-            if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
-                push_js(
-                    webview,
-                    "toast",
-                    json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp is al bezig. Klik op Annuleren om te stoppen." }),
-                );
-                return;
-            }
-            let req_ctx = msg.payload["ai_context"].as_str().map(str::to_string);
-            let (proj, pdir, cfg, eff_lang) = {
-                let Ok(mut st) = shared.lock() else {
-                    AI_TASK_RUNNING.store(false, Ordering::SeqCst);
-                    return;
-                };
-                if let Some(ctx) = req_ctx {
-                    if st.project.ai_context != ctx {
-                        st.project.ai_context = ctx;
-                        let dir = st.project_dir.clone();
-                        let _ = st.project.save_to_dir(&dir);
-                    }
-                }
-                let lang = if !st.project.language.trim().is_empty() {
-                    st.project.effective_language().to_string()
-                } else {
-                    i18n::resolve_effective_language(&st.settings.language).to_string()
-                };
-                (
-                    st.project.clone(),
-                    st.project_dir.clone(),
-                    st.settings.ai.clone(),
-                    lang,
-                )
-            };
-            if proj.steps.is_empty() {
-                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
-                push_js(
-                    webview,
-                    "error",
-                    json!({ "message": "Voeg eerst een paar dia's toe voordat je de teksten laat verbeteren." }),
-                );
-                return;
-            }
-            ai::reset_cancel_flag();
-            let p = proxy.clone();
-            let _ = p.send_event(UserEvent::BgProgress {
-                task: "ai_polish".to_string(),
-                progress: 0.03,
-                text: "Foto's bekijken en schrijfhulp opstarten…".to_string(),
-            });
-            thread::spawn(move || {
-                let p_prog = p.clone();
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ai::polish_project_with_ai_with_progress(&proj, &pdir, &cfg, &eff_lang, move |frac, text| {
-                        let _ = p_prog.send_event(UserEvent::BgProgress {
-                            task: "ai_polish".to_string(),
-                            progress: frac,
-                            text,
-                        });
-                    })
-                }));
-                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
-                match outcome {
-                    Ok(Ok(res)) => {
-                        let _ = p.send_event(UserEvent::BgAiPolishDone(res));
-                    }
-                    Ok(Err(e)) if e == ai::CANCELLED_ERR => {
-                        let _ = p.send_event(UserEvent::BgAiCancelled(
-                            "De schrijfhulp is gestopt. Je originele teksten zijn ongewijzigd gebleven.".to_string(),
-                        ));
-                    }
-                    Ok(Err(e)) => {
-                        let _ = p.send_event(UserEvent::BgError(e));
-                    }
-                    Err(_) => {
-                        let _ = p.send_event(UserEvent::BgError(
-                            "De schrijfhulp liep onverwacht vast. Probeer 'Foto's controleren & snel netjes maken' of kies een snellere schrijfhulp.".to_string(),
-                        ));
-                    }
-                }
-            });
-        }
-        "polish_single_step_ai" => {
-            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
-                return;
-            }
-            let Some(step_id) = msg.payload["step_id"].as_str().map(str::to_string) else {
-                return;
-            };
-            if EXPORT_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt nog een export. Wacht even tot deze klaar is." }));
-                return;
-            }
-            if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
-                push_js(
-                    webview,
-                    "toast",
-                    json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp is al bezig. Klik op Annuleren om te stoppen." }),
-                );
-                return;
-            }
-            let req_ctx = msg.payload["ai_context"].as_str().map(str::to_string);
-            let (proj, pdir, cfg, eff_lang) = {
-                let Ok(mut st) = shared.lock() else {
-                    AI_TASK_RUNNING.store(false, Ordering::SeqCst);
-                    return;
-                };
-                if let Some(ctx) = req_ctx {
-                    if st.project.ai_context != ctx {
-                        st.project.ai_context = ctx;
-                        let dir = st.project_dir.clone();
-                        let _ = st.project.save_to_dir(&dir);
-                    }
-                }
-                let lang = if !st.project.language.trim().is_empty() {
-                    st.project.effective_language().to_string()
-                } else {
-                    i18n::resolve_effective_language(&st.settings.language).to_string()
-                };
-                (
-                    st.project.clone(),
-                    st.project_dir.clone(),
-                    st.settings.ai.clone(),
-                    lang,
-                )
-            };
-            ai::reset_cancel_flag();
-            let p = proxy.clone();
-            let _ = p.send_event(UserEvent::BgProgress {
-                task: "ai_polish".to_string(),
-                progress: 0.08,
-                text: "Deze dia herschrijven met schrijfhulp…".to_string(),
-            });
-            thread::spawn(move || {
-                let p_prog = p.clone();
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ai::polish_single_step_with_ai_with_progress(
-                        &proj,
-                        &step_id,
-                        &pdir,
-                        &cfg,
-                        &eff_lang,
-                        move |frac, text| {
-                            let _ = p_prog.send_event(UserEvent::BgProgress {
-                                task: "ai_polish".to_string(),
-                                progress: frac,
-                                text,
-                            });
-                        },
-                    )
-                }));
-                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
-                match outcome {
-                    Ok(Ok(res)) => {
-                        let _ = p.send_event(UserEvent::BgAiPolishDone(res));
-                    }
-                    Ok(Err(e)) if e == ai::CANCELLED_ERR => {
-                        let _ = p.send_event(UserEvent::BgAiCancelled(
-                            "Het herschrijven van deze dia is gestopt.".to_string(),
-                        ));
-                    }
-                    Ok(Err(e)) => {
-                        let _ = p.send_event(UserEvent::BgError(e));
-                    }
-                    Err(_) => {
-                        let _ = p.send_event(UserEvent::BgError(
-                            "De schrijfhulp liep onverwacht vast bij deze dia.".to_string(),
-                        ));
-                    }
-                }
             });
         }
         "set_guide_language" => {
             if recorder.is_some() || *stopping_recording {
                 return;
             }
+            auto_saver.flush();
             let raw_lang = msg.payload["language"].as_str().unwrap_or("en");
             let meta = i18n::language_meta(raw_lang);
             let convert_steps = msg.payload["convert_steps"].as_bool().unwrap_or(true);
@@ -2843,7 +3063,9 @@ fn handle_ipc(
                                     let new_title = copy.title.clone();
                                     st.project = copy;
                                     st.project_dir = copy_dir;
+                                    st.project_dirty = false;
                                     st.clear_caches_and_history();
+                                    st.sync_active_in_cached_library();
                                     Ok((changed, new_title, true))
                                 }
                                 Err(e) => Err(format!("Kon de vertaalde kopie niet opslaan: {e}")),
@@ -2855,10 +3077,14 @@ fn handle_ipc(
                     st.record_undo();
                     let changed = st.project.convert_language_quick(meta.code, convert_steps);
                     st.cover_cache.clear();
+                    st.sync_active_in_cached_library();
                     let dir = st.project_dir.clone();
                     let title = st.project.title.clone();
                     match st.project.save_to_dir(&dir) {
-                        Ok(_) => Ok((changed, title, false)),
+                        Ok(_) => {
+                            st.project_dirty = false;
+                            Ok((changed, title, false))
+                        }
                         Err(e) => Err(format!("Kon taalwijziging niet opslaan: {e}")),
                     }
                 }
@@ -2903,96 +3129,6 @@ fn handle_ipc(
                 Err(e) => push_js(webview, "error", json!({ "message": e })),
             }
         }
-        "translate_guide_ai" => {
-            if recorder.is_some() || *stopping_recording {
-                return;
-            }
-            if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
-                return;
-            }
-            if EXPORT_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt nog een export. Wacht even tot deze klaar is." }));
-                return;
-            }
-            if AI_TASK_RUNNING.swap(true, Ordering::SeqCst) {
-                push_js(
-                    webview,
-                    "toast",
-                    json!({ "kind": "info", "title": "Even geduld", "message": "De lokale AI is al bezig. Klik op Annuleren om eerst te stoppen." }),
-                );
-                return;
-            }
-            let raw_lang = msg.payload["language"].as_str().unwrap_or("en");
-            let meta = i18n::language_meta(raw_lang);
-            let target_lang = meta.code.to_string();
-            let create_copy = msg.payload["create_copy"].as_bool().unwrap_or(false);
-
-            let (proj, cfg) = {
-                let Ok(st) = shared.lock() else {
-                    AI_TASK_RUNNING.store(false, Ordering::SeqCst);
-                    return;
-                };
-                (st.project.clone(), st.settings.ai.clone())
-            };
-
-            if !ai::is_builtin_ai_installed(cfg.builtin_preset) {
-                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
-                push_js(
-                    webview,
-                    "error",
-                    json!({ "message": "Download eerst eenmalig de lokale schrijfhulp (of kies 'Snel omzetten zonder AI')." }),
-                );
-                return;
-            }
-
-            ai::reset_cancel_flag();
-            let p = proxy.clone();
-            let _ = p.send_event(UserEvent::BgProgress {
-                task: "ai_translate".to_string(),
-                progress: 0.04,
-                text: format!("Handleiding vertalen naar {}…", meta.native_name),
-            });
-            thread::spawn(move || {
-                let p_prog = p.clone();
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ai::translate_project_with_ai_with_progress(
-                        &proj,
-                        &cfg,
-                        &target_lang,
-                        create_copy,
-                        move |frac, text| {
-                            let _ = p_prog.send_event(UserEvent::BgProgress {
-                                task: "ai_translate".to_string(),
-                                progress: frac,
-                                text,
-                            });
-                        },
-                    )
-                }));
-                AI_TASK_RUNNING.store(false, Ordering::SeqCst);
-                match outcome {
-                    Ok(Ok(res)) => {
-                        let _ = p.send_event(UserEvent::BgAiTranslateDone(res));
-                    }
-                    Ok(Err(e)) if e == ai::CANCELLED_ERR => {
-                        let _ = p.send_event(UserEvent::BgAiCancelled(
-                            "Het vertalen is gestopt. Je originele handleiding is ongewijzigd gebleven."
-                                .to_string(),
-                        ));
-                    }
-                    Ok(Err(e)) => {
-                        let _ = p.send_event(UserEvent::BgError(e));
-                    }
-                    Err(_) => {
-                        let _ = p.send_event(UserEvent::BgError(
-                            "Er ging iets onverwachts mis tijdens het vertalen. Probeer 'Snel omzetten zonder AI' of probeer het opnieuw."
-                                .to_string(),
-                        ));
-                    }
-                }
-            });
-        }
         // --- OTA Updates (disabled in Microsoft Store MSIX builds per Store Policy 10.2.5) ---
         "check_updates" => {
             if updater::is_running_as_msix() {
@@ -3034,7 +3170,7 @@ fn handle_ipc(
                 );
                 return;
             }
-            if recorder.is_some() {
+            if recorder.is_some() || *stopping_recording {
                 push_js(
                     webview,
                     "error",
@@ -3049,7 +3185,7 @@ fn handle_ipc(
                     json!({
                         "kind": "info",
                         "title": "Even geduld",
-                        "message": "Wacht eerst tot de schrijfhulp klaar is of klik op Annuleren."
+                        "message": "Wacht eerst tot de foto-controle klaar is of klik op Annuleren."
                     }),
                 );
                 return;
@@ -3184,8 +3320,10 @@ fn handle_ipc(
                     st.settings.ensure_profiles_consistent();
                     st.project.branding = st.settings.branding.clone();
                     let _ = st.settings.save();
-                    let dir = st.project_dir.clone();
-                    let _ = st.project.save_to_dir(&dir);
+                    if st.project_dir.join("project.json").exists() {
+                        let dir = st.project_dir.clone();
+                        let _ = st.project.save_to_dir(&dir);
+                    }
                 }
                 r
             };
@@ -3195,16 +3333,28 @@ fn handle_ipc(
                     push_snapshot(shared, webview, recorder.as_ref());
                     push_js(
                         webview,
-                        "toast",
+                        "brand_action_done",
                         json!({
-                            "kind": "success",
+                            "ok": true,
+                            "action": "import",
+                            "target": target,
                             "title": "Sjabloon bijgewerkt",
                             "message": info.summary
                         }),
                     );
                 }
                 Err(e) => {
-                    push_js(webview, "error", json!({ "message": e }));
+                    push_js(
+                        webview,
+                        "brand_action_done",
+                        json!({
+                            "ok": false,
+                            "action": "import",
+                            "target": target,
+                            "title": "Kon bestand niet laden",
+                            "message": e
+                        }),
+                    );
                 }
             }
         }
@@ -3224,8 +3374,10 @@ fn handle_ipc(
                 st.settings.ensure_profiles_consistent();
                 st.project.branding = st.settings.branding.clone();
                 let _ = st.settings.save();
-                let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
+                if st.project_dir.join("project.json").exists() {
+                    let dir = st.project_dir.clone();
+                    let _ = st.project.save_to_dir(&dir);
+                }
             }
             let (title, message) = match target {
                 "word" => (
@@ -3248,9 +3400,11 @@ fn handle_ipc(
             push_snapshot(shared, webview, recorder.as_ref());
             push_js(
                 webview,
-                "toast",
+                "brand_action_done",
                 json!({
-                    "kind": "info",
+                    "ok": true,
+                    "action": "clear",
+                    "target": target,
                     "title": title,
                     "message": message
                 }),
@@ -3258,26 +3412,25 @@ fn handle_ipc(
         }
         // --- Exports ---
         "export_docx" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
             if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
                 return;
             }
             if AI_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De foto-controle is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
                 return;
             }
+            auto_saver.flush();
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
             }
-            let (mut proj, pdir) = {
-                let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
-                let mut pr = st.project.clone();
-                pr.branding = st.settings.branding.clone();
-                if pr.language.trim().is_empty() {
-                    pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
-                }
-                (pr, st.project_dir.clone())
+            let Some((mut proj, pdir)) = resolve_export_project(shared, &msg.payload) else {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
+                return;
             };
             if proj.steps.is_empty() {
                 EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
@@ -3328,26 +3481,25 @@ fn handle_ipc(
             });
         }
         "export_pdf" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
             if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
                 return;
             }
             if AI_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De foto-controle is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
                 return;
             }
+            auto_saver.flush();
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
             }
-            let (mut proj, pdir) = {
-                let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
-                let mut pr = st.project.clone();
-                pr.branding = st.settings.branding.clone();
-                if pr.language.trim().is_empty() {
-                    pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
-                }
-                (pr, st.project_dir.clone())
+            let Some((mut proj, pdir)) = resolve_export_project(shared, &msg.payload) else {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
+                return;
             };
             if proj.steps.is_empty() {
                 EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
@@ -3393,26 +3545,25 @@ fn handle_ipc(
             });
         }
         "export_pptx" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
             if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
                 return;
             }
             if AI_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De foto-controle is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
                 return;
             }
+            auto_saver.flush();
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
             }
-            let (mut proj, pdir) = {
-                let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
-                let mut pr = st.project.clone();
-                pr.branding = st.settings.branding.clone();
-                if pr.language.trim().is_empty() {
-                    pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
-                }
-                (pr, st.project_dir.clone())
+            let Some((mut proj, pdir)) = resolve_export_project(shared, &msg.payload) else {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
+                return;
             };
             if proj.steps.is_empty() {
                 EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
@@ -3458,14 +3609,18 @@ fn handle_ipc(
             });
         }
         "export_mp4" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
             if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
                 return;
             }
             if AI_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De foto-controle is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
                 return;
             }
+            auto_saver.flush();
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
@@ -3480,6 +3635,12 @@ fn handle_ipc(
                     .as_str()
                     .and_then(|s| serde_json::from_value::<VideoPace>(json!(s)).ok())
                     .unwrap_or(st.settings.video_pace);
+                if let Some(req_pid) = msg.payload["profile_id"].as_str() {
+                    if st.settings.profiles.iter().any(|p| p.id == req_pid) {
+                        st.settings.active_profile_id = req_pid.to_string();
+                    }
+                }
+                st.settings.ensure_profiles_consistent();
                 st.settings.mp4_quality = q;
                 st.settings.video_pace = pace;
                 let _ = st.settings.save();
@@ -3548,26 +3709,25 @@ fn handle_ipc(
             });
         }
         "export_html" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
             if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
                 return;
             }
             if AI_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De foto-controle is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
                 return;
             }
+            auto_saver.flush();
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
             }
-            let (mut proj, pdir) = {
-                let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
-                let mut pr = st.project.clone();
-                pr.branding = st.settings.branding.clone();
-                if pr.language.trim().is_empty() {
-                    pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
-                }
-                (pr, st.project_dir.clone())
+            let Some((mut proj, pdir)) = resolve_export_project(shared, &msg.payload) else {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
+                return;
             };
             if proj.steps.is_empty() {
                 EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
@@ -3613,26 +3773,25 @@ fn handle_ipc(
             });
         }
         "export_guideslide" => {
+            if recorder.is_some() || *stopping_recording {
+                return;
+            }
             if UPDATE_TASK_RUNNING.load(Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er wordt een update gedownload. Wacht even tot deze klaar is." }));
                 return;
             }
             if AI_TASK_RUNNING.load(Ordering::SeqCst) {
-                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De schrijfhulp of vertaling is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
+                push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "De foto-controle is nog bezig. Wacht even tot deze klaar is of klik op Annuleren." }));
                 return;
             }
+            auto_saver.flush();
             if EXPORT_TASK_RUNNING.swap(true, Ordering::SeqCst) {
                 push_js(webview, "toast", json!({ "kind": "info", "title": "Even geduld", "message": "Er loopt al een export. Wacht even tot deze klaar is." }));
                 return;
             }
-            let (mut proj, pdir) = {
-                let Ok(st) = shared.lock() else { EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst); return };
-                let mut pr = st.project.clone();
-                pr.branding = st.settings.branding.clone();
-                if pr.language.trim().is_empty() {
-                    pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
-                }
-                (pr, st.project_dir.clone())
+            let Some((mut proj, pdir)) = resolve_export_project(shared, &msg.payload) else {
+                EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
+                return;
             };
             if proj.steps.is_empty() {
                 EXPORT_TASK_RUNNING.store(false, Ordering::SeqCst);
@@ -3713,22 +3872,43 @@ fn handle_ipc(
             }
             if let Some(rec) = recorder.take() {
                 let drained = rec.stop_and_drain();
-                exit_floating_bar_mode(window, *pre_record_size, *pre_record_maximized);
+                exit_floating_bar_mode(window, *pre_record_size, *pre_record_pos, *pre_record_maximized);
                 if let Ok(mut st) = shared.lock() {
                     for evt in drained {
-                        let _ = apply_recorder_event_locked(&mut st, evt);
+                        let _ = apply_recorder_event_locked(&mut st, evt, None);
                     }
+                    st.project_dirty = true;
                     st.cover_cache.clear();
                 }
+            } else if *stopping_recording {
+                if let Some(h) = rec_stop_join.take() {
+                    let _ = h.join();
+                }
+                *stopping_recording = false;
+                if let Some(drained) = rec_stop_drained.lock().ok().and_then(|mut g| g.take()) {
+                    if let Ok(mut st) = shared.lock() {
+                        for evt in drained {
+                            let _ = apply_recorder_event_locked(&mut st, evt, None);
+                        }
+                        st.project_dirty = true;
+                        st.cover_cache.clear();
+                    }
+                }
             }
+            auto_saver.flush();
             if let Ok(mut st) = shared.lock() {
-                let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
-                let _ = st.settings.save();
+                if st.project_dirty {
+                    let dir = st.project_dir.clone();
+                    let _ = st.project.save_to_dir(&dir);
+                    st.project_dirty = false;
+                }
+                if st.settings_dirty {
+                    let _ = st.settings.save();
+                    st.settings_dirty = false;
+                }
             }
             match elevation::relaunch_as_administrator(std::process::id()) {
                 Ok(()) => {
-                    ai::shutdown_builtin_ai();
                     *should_exit = true;
                 }
                 Err(e) if e == elevation::UAC_CANCELLED_ERR => {
@@ -3763,6 +3943,31 @@ fn ensure_extension(path: PathBuf, ext: &str) -> PathBuf {
     os.push(".");
     os.push(ext);
     PathBuf::from(os)
+}
+
+/// Ensures the active (or explicitly requested) template profile is synchronized onto
+/// a cloned `Project` before running any export so logo, accent, company name & templates
+/// are ALWAYS 100% respected with zero race conditions!
+fn resolve_export_project(
+    shared: &Arc<Mutex<SharedState>>,
+    payload: &Value,
+) -> Option<(Project, PathBuf)> {
+    let mut st = shared.lock().ok()?;
+    if let Some(req_pid) = payload["profile_id"].as_str() {
+        if st.settings.profiles.iter().any(|p| p.id == req_pid)
+            && st.settings.active_profile_id != req_pid
+        {
+            st.settings.active_profile_id = req_pid.to_string();
+            let _ = st.settings.save();
+        }
+    }
+    st.settings.ensure_profiles_consistent();
+    let mut pr = st.project.clone();
+    pr.branding = st.settings.branding.clone();
+    if pr.language.trim().is_empty() {
+        pr.language = i18n::resolve_effective_language(&st.settings.language).to_string();
+    }
+    Some((pr, st.project_dir.clone()))
 }
 
 fn sanitize_branding_paths(branding: &mut BrandingConfig) {
@@ -3867,14 +4072,68 @@ fn apply_image_bytes_to_step(
     }
     st.encoded_shot_cache.clear();
     st.cover_cache.clear();
+    st.sync_active_in_cached_library();
+    st.project_dirty = false;
     st.project.save_to_dir(&pdir)?;
     Ok(target_id)
+}
+
+/// Validates and clamps a `NormRect` coming from JS IPC, rejecting NaN/Inf or empty rects.
+fn sanitize_norm_rect(r: NormRect) -> Option<NormRect> {
+    if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() {
+        return None;
+    }
+    let x0 = r.x.clamp(0.0, 1.0);
+    let y0 = r.y.clamp(0.0, 1.0);
+    let x1 = (r.x + r.w).clamp(0.0, 1.0);
+    let y1 = (r.y + r.h).clamp(0.0, 1.0);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 0.001 || h <= 0.001 {
+        return None;
+    }
+    Some(NormRect { x: x0, y: y0, w, h })
+}
+
+/// Applies Windows 10/11 dark/light DWM title bar (`DWMWA_USE_IMMERSIVE_DARK_MODE`) so the native
+/// window chrome matches the active theme from the very first frame (zero bright white titlebar flash!).
+fn apply_window_dark_titlebar(window: &Window, dark: bool) {
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+        let hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
+        let val: i32 = if dark { 1 } else { 0 };
+        unsafe {
+            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 2004+ / Win11), fallback 19 (older Win10)
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(20),
+                &val as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+            .or_else(|_| {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(19),
+                    &val as *const i32 as *const core::ffi::c_void,
+                    std::mem::size_of::<i32>() as u32,
+                )
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, dark);
+    }
 }
 
 /// Unified handler for files opened via Explorer double-click handoff OR native Drag & Drop!
 fn handle_external_files(
     paths: &[PathBuf],
     shared: &Arc<Mutex<SharedState>>,
+    window: &Window,
     webview: &wry::WebView,
     recorder: Option<&ActiveRecorder>,
 ) {
@@ -3894,6 +4153,7 @@ fn handle_external_files(
         .count();
     let append_each_image = image_count > 1;
     let mut added_images = 0usize;
+    let mut unsupported_count = 0usize;
     let mut last_image_step_id: Option<String> = None;
 
     for p in paths {
@@ -3915,7 +4175,9 @@ fn handle_external_files(
                     if let Ok(mut st) = shared.lock() {
                         st.project = proj;
                         st.project_dir = dir;
+                        st.project_dirty = false;
                         st.clear_caches_and_history();
+                        st.sync_active_in_cached_library();
                     }
                     push_snapshot_with_sync(shared, webview, recorder, true);
                     push_js(webview, "switch_view", json!({ "view": "editor" }));
@@ -3934,15 +4196,17 @@ fn handle_external_files(
         } else if ext == "gsconfig" {
             match settings_bundle::import_settings_bundle(p) {
                 Ok((imported, summary)) => {
-                    let preset = imported.ai.builtin_preset;
-                    let preset_ready = ai::is_builtin_ai_installed(preset);
+                    let new_dark = imported.dark_mode;
                     if let Ok(mut st) = shared.lock() {
                         st.project.branding = imported.branding.clone();
                         st.settings = imported;
                         let _ = st.settings.save();
+                        st.settings_dirty = false;
                         let dir = st.project_dir.clone();
                         let _ = st.project.save_to_dir(&dir);
+                        st.project_dirty = false;
                     }
+                    apply_window_dark_titlebar(window, new_dark);
                     push_snapshot(shared, webview, recorder);
                     let filename = p
                         .file_name()
@@ -3957,7 +4221,6 @@ fn handle_external_files(
                             "ok": true,
                             "filename": filename,
                             "summary": summary.summary_nl(),
-                            "ai_preset_installed": preset_ready,
                         }),
                     );
                 }
@@ -3974,6 +4237,8 @@ fn handle_external_files(
                 },
                 Err(e) => push_js(webview, "error", json!({ "message": e })),
             }
+        } else {
+            unsupported_count += 1;
         }
     }
 
@@ -3996,6 +4261,16 @@ fn handle_external_files(
                 "message": msg
             }),
         );
+    } else if unsupported_count > 0 {
+        push_js(
+            webview,
+            "toast",
+            json!({
+                "kind": "info",
+                "title": "Bestandstype niet ondersteund",
+                "message": "Sleep een afbeelding (.png, .jpg, .webp, .bmp), .guideslide of .gsconfig bestand."
+            }),
+        );
     }
 }
 
@@ -4003,14 +4278,18 @@ fn parented_dialog(window: &Window) -> rfd::FileDialog {
     rfd::FileDialog::new().set_parent(window)
 }
 
-fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Result<Option<String>, String> {
+fn apply_recorder_event_locked(
+    st: &mut SharedState,
+    evt: RecorderEvent,
+    auto_saver: Option<&AutoSaver>,
+) -> Result<Option<String>, String> {
     let mut last_label = None;
+    let mut mutated = false;
     match evt {
         RecorderEvent::NewStep(step) => {
             last_label = Some(step.title.clone());
             st.project.steps.push(step);
-            let dir = st.project_dir.clone();
-            let _ = st.project.save_to_dir(&dir);
+            mutated = true;
         }
         RecorderEvent::UpgradeLastToDoubleClick {
             step_id,
@@ -4022,8 +4301,7 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
                 s.title = title.clone();
                 s.description = description;
                 last_label = Some(title);
-                let dir = st.project_dir.clone();
-                let _ = st.project.save_to_dir(&dir);
+                mutated = true;
             }
         }
         RecorderEvent::UpgradeLastToTypedText {
@@ -4050,16 +4328,15 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
                 if let Some(cp) = click_pos {
                     s.click_pos = Some(cp);
                 }
-                // Show clean rounded field outline (`Kader`) instead of a blocking click circle
                 s.show_click_indicator = false;
                 s.show_field_highlight = Some(true);
 
-                // Replace the pre-typing empty-field screenshot with the fresh pre-Enter/post-typing shot
                 if let Some(new_rel) = screenshot_file {
                     if let Some(old_rel) = s.screenshot_file.as_ref() {
                         if old_rel != &new_rel {
                             let old_abs = pdir.join(old_rel);
                             let _ = std::fs::remove_file(&old_abs);
+                            library::remove_thumbnails_for_shot(&old_abs);
                             invalidated_old_shot = Some(old_abs);
                         }
                     }
@@ -4072,7 +4349,6 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
                     }
                 }
 
-                // Always auto-blur password fields for privacy safety
                 if mask_typed {
                     if let Some(er) = s.ui_info.element_rect {
                         if !s.blur_rects.contains(&er) {
@@ -4081,13 +4357,12 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
                     }
                 }
                 last_label = Some(title);
+                mutated = true;
             }
             if let Some(old_abs) = invalidated_old_shot {
                 st.raw_cache.remove(&old_abs);
                 st.encoded_shot_cache.clear();
             }
-            let dir = st.project_dir.clone();
-            let _ = st.project.save_to_dir(&dir);
         }
         RecorderEvent::UpgradeLastToDragDrop {
             step_id,
@@ -4121,6 +4396,7 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
                         if old_rel != &new_rel {
                             let old_abs = pdir.join(old_rel);
                             let _ = std::fs::remove_file(&old_abs);
+                            library::remove_thumbnails_for_shot(&old_abs);
                             invalidated_old_shot = Some(old_abs);
                         }
                     }
@@ -4133,13 +4409,12 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
                     }
                 }
                 last_label = Some(title);
+                mutated = true;
             }
             if let Some(old_abs) = invalidated_old_shot {
                 st.raw_cache.remove(&old_abs);
                 st.encoded_shot_cache.clear();
             }
-            let dir = st.project_dir.clone();
-            let _ = st.project.save_to_dir(&dir);
         }
         RecorderEvent::EnrichStepLabel {
             step_id,
@@ -4150,8 +4425,6 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
             description,
         } => {
             if let Some(s) = st.project.steps.iter_mut().find(|s| s.id == step_id) {
-                // Only enrich unmodified click steps whose UIA name was empty (never overwrite
-                // a step upgraded to TypeText/DragDrop or edited by the user!)
                 let is_click = matches!(
                     s.kind,
                     StepKind::LeftClick | StepKind::RightClick | StepKind::DoubleClick
@@ -4165,8 +4438,7 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
                     s.title = title.clone();
                     s.description = description;
                     last_label = Some(title);
-                    let dir = st.project_dir.clone();
-                    let _ = st.project.save_to_dir(&dir);
+                    mutated = true;
                 }
             }
         }
@@ -4179,12 +4451,19 @@ fn apply_recorder_event_locked(st: &mut SharedState, evt: RecorderEvent) -> Resu
             }
         }
     }
+    if mutated {
+        st.project_dirty = true;
+        if let Some(saver) = auto_saver {
+            saver.schedule(st.project.clone(), st.project_dir.clone());
+        }
+    }
     Ok(last_label)
 }
 
 fn handle_recorder_events(
     events: Vec<RecorderEvent>,
     shared: &Arc<Mutex<SharedState>>,
+    auto_saver: &Arc<AutoSaver>,
     webview: &wry::WebView,
     recorder: Option<&ActiveRecorder>,
 ) {
@@ -4201,7 +4480,7 @@ fn handle_recorder_events(
                     }
                     elev_update = Some(app_opt);
                 }
-                other => match apply_recorder_event_locked(&mut st, other) {
+                other => match apply_recorder_event_locked(&mut st, other, Some(auto_saver.as_ref())) {
                     Ok(lbl) => {
                         any_applied = true;
                         if lbl.is_some() {
@@ -4244,8 +4523,8 @@ fn push_snapshot_with_sync(
     recorder: Option<&ActiveRecorder>,
     force_sync_inputs: bool,
 ) {
-    // Extract state under brief lock, then drop lock BEFORE filesystem scans (`list_library` / GGUF checks)!
-    let (project, dir_name, settings, can_undo, can_redo, latest_update, cached_lib) = {
+    // Serve in-memory `cached_library` directly (zero blocking filesystem scans on the UI thread!).
+    let (project, dir_name, settings, can_undo, can_redo, latest_update, library) = {
         let Ok(st) = shared.lock() else { return };
         let dir_name = st
             .project_dir
@@ -4264,28 +4543,6 @@ fn push_snapshot_with_sync(
         )
     };
 
-    // During live recording, skip rescanning Documents on every click!
-    let library = if recorder.is_some() {
-        cached_lib
-    } else {
-        let fresh = library::list_library();
-        if let Ok(mut st) = shared.lock() {
-            st.cached_library = fresh.clone();
-        }
-        fresh
-    };
-
-    let mut installed_presets = Vec::new();
-    for p in [
-        BuiltInModelPreset::Qwen05B,
-        BuiltInModelPreset::Qwen15B,
-        BuiltInModelPreset::Qwen3B,
-    ] {
-        if ai::is_builtin_ai_installed(p) {
-            installed_presets.push(p);
-        }
-    }
-    let ai_installed = installed_presets.contains(&settings.ai.builtin_preset);
     let detected_system_language = i18n::detect_system_language().to_string();
     let effective_language = i18n::resolve_effective_language(&settings.language).to_string();
 
@@ -4296,8 +4553,6 @@ fn push_snapshot_with_sync(
         library,
         recording: recorder.is_some(),
         paused: recorder.is_some_and(|r| r.is_paused()),
-        ai_installed,
-        ai_installed_presets: installed_presets,
         can_undo,
         can_redo,
         app_version: updater::CURRENT_VERSION.to_string(),
@@ -4329,8 +4584,11 @@ fn push_history_only(shared: &Arc<Mutex<SharedState>>, webview: &wry::WebView) {
     }
 }
 
-fn push_library_only(_shared: &Arc<Mutex<SharedState>>, webview: &wry::WebView) {
-    let lib = library::list_library();
+fn push_library_only(shared: &Arc<Mutex<SharedState>>, webview: &wry::WebView) {
+    let lib = shared
+        .lock()
+        .map(|st| st.cached_library.clone())
+        .unwrap_or_default();
     if let Ok(val) = serde_json::to_value(lib) {
         push_js(webview, "library", val);
     }
@@ -4433,30 +4691,8 @@ fn format_polish_toast(res: &AiPolishResult, stats: &PolishApplyStats) -> (&'sta
     }
 
     let mut parts: Vec<String> = Vec::new();
-    let is_single_step_rewrite = res.steps.len() == 1 && stats.total_steps > 1;
     let total_noun = if stats.total_steps == 1 { "dia" } else { "dia's" };
-    if res.used_llm {
-        let verb = if is_single_step_rewrite && stats.steps_changed == 1 {
-            "Dia herschreven".to_string()
-        } else if stats.steps_changed == 1 {
-            format!("1 van {} {} herschreven", stats.total_steps, total_noun)
-        } else if stats.steps_changed > 0 {
-            format!(
-                "{} van {} {} herschreven",
-                stats.steps_changed, stats.total_steps, total_noun
-            )
-        } else {
-            "Voorblad en inleiding herschreven".to_string()
-        };
-        if !res.tone_label.trim().is_empty() {
-            parts.push(format!("{verb} ({})", res.tone_label.trim()));
-        } else {
-            parts.push(verb);
-        }
-        if res.llm_rewritten_steps == 0 && stats.steps_changed > 0 {
-            parts.push("aangevuld via foto-controle".to_string());
-        }
-    } else if stats.steps_changed > 0 {
+    if stats.steps_changed > 0 {
         parts.push(format!(
             "{} van {} {} opgeschoond",
             stats.steps_changed, stats.total_steps, total_noun
@@ -4481,23 +4717,10 @@ fn format_polish_toast(res: &AiPolishResult, stats: &PolishApplyStats) -> (&'sta
         };
         parts.push(lbl);
     }
-    if res.timed_out_steps > 0 {
-        let lbl = if res.timed_out_steps == 1 {
-            "1 dia snel aangevuld".to_string()
-        } else {
-            format!("{} dia's snel aangevuld", res.timed_out_steps)
-        };
-        parts.push(lbl);
-    }
 
-    let title = if res.used_llm {
-        "Herschreven met Schrijfhulp"
-    } else {
-        "Foto's gecontroleerd & opgeschoond"
-    };
     (
         "success",
-        title,
+        "Foto's gecontroleerd & opgeschoond",
         format!(
             "{}. Met Ctrl+Z kun je dit ongedaan maken.",
             parts.join(" • ")
@@ -4537,10 +4760,12 @@ fn parse_cli_window_size() -> Option<(f64, f64)> {
 fn enter_floating_bar_mode(
     window: &Window,
     pre_record_size: &mut LogicalSize<f64>,
+    pre_record_pos: &mut Option<PhysicalPosition<i32>>,
     pre_record_maximized: &mut bool,
 ) {
     *pre_record_maximized = window.is_maximized();
     if *pre_record_maximized {
+        *pre_record_pos = None;
         window.set_maximized(false);
     } else {
         let scale = window.scale_factor();
@@ -4548,6 +4773,7 @@ fn enter_floating_bar_mode(
         if cur.width >= 660.0 && cur.height >= 420.0 {
             *pre_record_size = cur;
         }
+        *pre_record_pos = window.outer_position().ok();
     }
 
     let mon = window.current_monitor().or_else(|| window.primary_monitor());
@@ -4611,6 +4837,7 @@ fn enter_floating_bar_mode(
 fn exit_floating_bar_mode(
     window: &Window,
     pre_record_size: LogicalSize<f64>,
+    pre_record_pos: Option<PhysicalPosition<i32>>,
     pre_record_maximized: bool,
 ) {
     #[cfg(windows)]
@@ -4627,7 +4854,11 @@ fn exit_floating_bar_mode(
     window.set_decorations(true);
     window.set_min_inner_size(Some(LogicalSize::new(660.0, 480.0)));
     window.set_inner_size(pre_record_size);
-    center_window_on_monitor(window, pre_record_size.width, pre_record_size.height);
+    if let Some(pos) = pre_record_pos {
+        window.set_outer_position(pos);
+    } else {
+        center_window_on_monitor(window, pre_record_size.width, pre_record_size.height);
+    }
     if pre_record_maximized {
         window.set_maximized(true);
     }
@@ -4779,9 +5010,11 @@ mod tests {
             project: proj,
             project_dir: PathBuf::new(),
             settings: AppSettings::default(),
-            raw_cache: HashMap::new(),
-            encoded_shot_cache: HashMap::new(),
-            cover_cache: HashMap::new(),
+            project_dirty: false,
+            settings_dirty: false,
+            raw_cache: LruMap::new(8),
+            encoded_shot_cache: LruMap::new(32),
+            cover_cache: LruMap::new(32),
             cached_library: Vec::new(),
             active_step_id: None,
             undo_stack: Vec::new(),

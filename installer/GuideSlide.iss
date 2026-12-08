@@ -1,11 +1,11 @@
 ﻿; GuideSlide Windows Installer & Clean Uninstaller (Inno Setup 6)
 ; - Installs cleanly into a single user-selectable folder (default: %LOCALAPPDATA%\Programs\GuideSlide)
 ; - Registers in Windows Instellingen -> Apps for 1-click uninstall
-; - Automatically removes ALL leftover data on uninstall (AI models, WebView2 cache, brand templates, settings)
+; - Automatically removes ALL leftover app data on uninstall (WebView2 cache, brand templates, settings, legacy local-ai)
 ; - Gives the user an explicit, crystal-clear Dutch choice to KEEP or DELETE their saved manuals
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.8.1"
+  #define MyAppVersion "0.9.0"
 #endif
 
 #ifndef AppExePath
@@ -57,7 +57,7 @@ ChangesAssociations=yes
 Name: "nl"; MessagesFile: "compiler:Languages\Dutch.isl"
 
 [Messages]
-nl.ConfirmUninstall=Weet je zeker dat je %1 volledig wilt verwijderen?%n%nAlle gedownloade AI-taalmodellen (LLM's), instellingen, updates, cache en opgeslagen sjablonen worden ook direct verwijderd. Daarna kun je zelf kiezen of je je gemaakte handleidingen wilt bewaren of verwijderen.
+nl.ConfirmUninstall=Weet je zeker dat je %1 volledig wilt verwijderen?%n%nAlle instellingen, updates, cache en opgeslagen sjablonen worden ook direct verwijderd. Daarna kun je zelf kiezen of je je gemaakte handleidingen wilt bewaren of verwijderen.
 
 [Tasks]
 Name: "desktopicon"; Description: "Snelkoppeling op het bureaublad plaatsen"; GroupDescription: "Snelkoppelingen:"; Flags: checkedonce
@@ -284,7 +284,7 @@ begin
           CountLine := 'In je map Documenten staan nog bestanden in je handleidingenmap:';
 
         BodyText :=
-          'GuideSlide, alle gedownloade AI-taalmodellen (LLM''s), instellingen, updates, cache en sjablonen zijn volledig verwijderd.' + #13#10 + #13#10 +
+          'GuideSlide, alle instellingen, updates, cache en sjablonen zijn volledig verwijderd.' + #13#10 + #13#10 +
           CountLine + #13#10 +
           ManualsDir;
 

@@ -1,9 +1,6 @@
 //! GuideSlide internationalization (i18n) — automatic OS language detection
 //! plus metadata for the 20 most popular languages worldwide.
 
-/// Embedded 20-language UI translation table for Windows WebView2.
-pub const TRANSLATIONS_JSON: &str = include_str!("i18n_translations.json");
-
 #[derive(Debug, Clone, Copy)]
 pub struct LanguageMeta {
     pub code: &'static str,

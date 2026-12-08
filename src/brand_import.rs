@@ -690,13 +690,19 @@ fn extract_header_or_master_logo(archive: &mut zip::ZipArchive<File>, is_word: b
                         let target_dec = percent_decode_simple(&unescape_xml_basic(target));
                         let lower = target_dec.to_lowercase();
                         if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-                            let clean = target_dec
-                                .replace('\\', "/")
-                                .trim_start_matches('/')
-                                .trim_start_matches("./")
-                                .trim_start_matches("../")
-                                .trim_start_matches("./")
-                                .to_string();
+                            let mut clean_s = target_dec.replace('\\', "/");
+                            loop {
+                                if let Some(s) = clean_s.strip_prefix('/') {
+                                    clean_s = s.to_string();
+                                } else if let Some(s) = clean_s.strip_prefix("./") {
+                                    clean_s = s.to_string();
+                                } else if let Some(s) = clean_s.strip_prefix("../") {
+                                    clean_s = s.to_string();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let clean = clean_s;
                             let prefix = if is_word { "word/" } else { "ppt/" };
                             let resolved = if clean.to_ascii_lowercase().starts_with(prefix) {
                                 clean

@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub use guideslide_core::{
-    ai, brand_import, export, i18n, library, local_llm, local_ocr, manual_bundle, model, render,
-    sample, settings_bundle, updater,
+    ai, brand_import, export, i18n, library, local_ocr, manual_bundle, model, render, sample,
+    settings_bundle, updater,
 };
 
 #[cfg(windows)]
@@ -81,6 +81,7 @@ fn main() {
                         .collect();
                     if !handoff_paths.is_empty() {
                         library::enqueue_pending_open_files(&handoff_paths);
+                        signal_pending_open_event();
                     }
                     focus_existing_window();
                     return;
@@ -160,6 +161,21 @@ fn acquire_app_running_mutex() -> SingleInstanceResult {
                     SingleInstanceResult::Unavailable
                 }
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn signal_pending_open_event() {
+    use windows::core::w;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenEventW, SetEvent, EVENT_MODIFY_STATE,
+    };
+    unsafe {
+        if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, w!("GuideSlidePendingOpenEvent")) {
+            let _ = SetEvent(ev);
+            let _ = CloseHandle(ev);
         }
     }
 }

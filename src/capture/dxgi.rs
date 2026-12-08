@@ -68,8 +68,10 @@ fn f16_scrgb_to_srgb_lut() -> &'static [u8; 65536] {
         let mut table = vec![0u8; 65536].into_boxed_slice();
         for i in 0..65536usize {
             let v = f16_bits_to_f32(i as u16);
-            let u = if !v.is_finite() || v <= 0.0 {
+            let u = if v.is_nan() || v <= 0.0 {
                 0u8
+            } else if !v.is_finite() {
+                255u8
             } else {
                 let lin = v.clamp(0.0, 1.0);
                 let srgb = if lin <= 0.0031308 {
@@ -859,6 +861,15 @@ mod tests {
         assert!((120..=135).contains(&bgra_hdr[1]), "expected ~127 got {}", bgra_hdr[1]);
         assert_eq!(bgra_hdr[2], 255);
         assert_eq!(bgra_hdr[3], 255);
+
+        // 4. HDR +Inf (0x7C00) saturates to white (255), -Inf (0xFC00) and NaN (0x7E00) stay 0
+        let mut hdr_edge = Vec::new();
+        hdr_edge.extend_from_slice(&0x7C00u16.to_le_bytes()); // R = +Inf -> 255
+        hdr_edge.extend_from_slice(&0xFC00u16.to_le_bytes()); // G = -Inf -> 0
+        hdr_edge.extend_from_slice(&0x7E00u16.to_le_bytes()); // B = NaN  -> 0
+        hdr_edge.extend_from_slice(&0x3C00u16.to_le_bytes()); // A = 1.0  -> 255
+        let bgra_edge = convert_rgba16f_to_bgra8(&hdr_edge, 1, 1, 8);
+        assert_eq!(bgra_edge, vec![0, 0, 255, 255]);
     }
 
     #[test]

@@ -188,9 +188,23 @@ pub fn recognize_clicked_button_local(
     shot: &RgbaImage,
     step: &Step,
 ) -> Result<LocalOcrButtonResult, String> {
+    recognize_clicked_button_local_for_lang(shot, step, "nl")
+}
+
+#[cfg(windows)]
+pub fn recognize_clicked_button_local_for_lang(
+    shot: &RgbaImage,
+    step: &Step,
+    lang: &str,
+) -> Result<LocalOcrButtonResult, String> {
+    let is_nl = lang.eq_ignore_ascii_case("nl") || lang.to_ascii_lowercase().starts_with("nl");
     let (img_w, img_h) = shot.dimensions();
     if img_w < 8 || img_h < 8 {
-        return Err("Screenshot is te klein voor lokale tekstherkenning.".to_string());
+        return Err(if is_nl {
+            "Screenshot is te klein voor lokale tekstherkenning.".to_string()
+        } else {
+            "Screenshot is too small for local text recognition.".to_string()
+        });
     }
 
     let engine = create_ocr_engine()?;
@@ -229,10 +243,13 @@ pub fn recognize_clicked_button_local(
         140.0 * eff_scale,
         None,
     ) else {
-        return Err(
+        return Err(if is_nl {
             "Geen leesbare tekst gevonden op of naast het klikpunt. Verplaats eventueel het klikpunt direct op het tekstlabel van de knop."
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            "No readable text found at or near the click point. Try moving the click marker directly onto the button label."
+                .to_string()
+        });
     };
 
     // Map detected OCR bounding box back to full screenshot normalized coordinates with light button padding
@@ -257,7 +274,8 @@ pub fn recognize_clicked_button_local(
     if ui_preview.control_type.is_empty() {
         ui_preview.control_type = "Button".to_string();
     }
-    let (title, description) = Step::build_auto_text_nl(
+    let (title, description) = Step::build_auto_text_localized(
+        lang,
         step.kind,
         &ui_preview,
         step.typed_text.as_deref(),
@@ -278,7 +296,16 @@ pub fn recognize_clicked_button_local(
     _shot: &RgbaImage,
     _step: &Step,
 ) -> Result<LocalOcrButtonResult, String> {
-    Err("Windows OCR is alleen beschikbaar op Windows.".to_string())
+    recognize_clicked_button_local_for_lang(_shot, _step, "nl")
+}
+
+#[cfg(not(windows))]
+pub fn recognize_clicked_button_local_for_lang(
+    _shot: &RgbaImage,
+    _step: &Step,
+    _lang: &str,
+) -> Result<LocalOcrButtonResult, String> {
+    Err("Windows OCR is only available on Windows.".to_string())
 }
 
 /// Rejects truncated paragraph/body-prose snippets (e.g. `"Rust (Word, PDF, PowerPoint, MP4,"`)
@@ -630,68 +657,120 @@ pub fn quick_ocr_label_at_bgra(
 }
 
 /// Shared finalization so both full-project and single-step analysis synthesize consistent
-/// quality flags AND always preserve privacy warnings (IBAN/e-mail/wachtwoord) without hiding them!
-fn finalize_step_analysis(step: &Step, analysis: &mut ScreenshotAnalysis, rapid_dup_click: bool) {
+/// quality flags AND always preserve privacy warnings (IBAN/e-mail/password) without hiding them!
+fn finalize_step_analysis(
+    step: &Step,
+    analysis: &mut ScreenshotAnalysis,
+    rapid_dup_click: bool,
+    lang: &str,
+) {
+    let is_nl = lang.eq_ignore_ascii_case("nl") || lang.to_ascii_lowercase().starts_with("nl");
     if step.ui_info.is_password
         && !step.mask_typed_text
         && step
             .typed_text
             .as_deref()
             .is_some_and(|t| !t.trim().is_empty())
-        && !analysis.sensitive_hits.iter().any(|h| h == "wachtwoord")
+        && !analysis
+            .sensitive_hits
+            .iter()
+            .any(|h| h == "wachtwoord" || h == "password")
     {
-        analysis.sensitive_hits.push("wachtwoord".to_string());
+        analysis.sensitive_hits.push(if is_nl {
+            "wachtwoord".to_string()
+        } else {
+            "password".to_string()
+        });
     }
 
     let mut warnings: Vec<String> = Vec::new();
     if analysis.looks_blank_screen {
         analysis.should_flag = true;
-        warnings.push(
+        warnings.push(if is_nl {
             "Deze foto lijkt leeg of volledig donker — maak de dia eventueel opnieuw of verwijder hem."
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            "This screenshot appears blank or completely dark — consider retaking or deleting this slide."
+                .to_string()
+        });
     } else if analysis.same_as_previous_screen {
         analysis.should_flag = true;
-        warnings.push(
+        warnings.push(if is_nl {
             "Het scherm op deze foto lijkt niet veranderd sinds de vorige dia — controleer of deze dia nodig is."
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            "The screen in this screenshot looks unchanged from the previous slide — check whether this slide is needed."
+                .to_string()
+        });
     } else if analysis.click_on_empty_space {
         analysis.should_flag = true;
-        warnings.push(
+        warnings.push(if is_nl {
             "Het klikpunt lijkt op een leeg deel van het scherm te staan — verplaats het klikpunt naar de knop of verwijder deze dia."
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            "The click marker appears to be on an empty area — move it onto the button or delete this slide."
+                .to_string()
+        });
     } else if analysis.typed_text_visible == Some(false) {
         analysis.should_flag = true;
-        warnings.push(
+        warnings.push(if is_nl {
             "De ingevoerde tekst is niet zichtbaar op deze foto — controleer of de juiste schermafbeelding is vastgelegd."
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            "The typed text is not visible in this screenshot — check whether the right frame was captured."
+                .to_string()
+        });
     } else if rapid_dup_click {
         analysis.should_flag = true;
-        warnings.push(
-            "Dit lijkt op een dubbele klik op vrijwel dezelfde plek vlak achter elkaar.".to_string(),
-        );
+        warnings.push(if is_nl {
+            "Dit lijkt op een dubbele klik op vrijwel dezelfde plek vlak achter elkaar.".to_string()
+        } else {
+            "This looks like a duplicate click on almost the same spot right after the previous slide."
+                .to_string()
+        });
     }
 
     // Privacy notices ALWAYS append independently of quality warnings so unblurred IBAN/email is never masked!
     if !analysis.sensitive_hits.is_empty() {
-        warnings.push(format!(
-            "Privacytip: op deze foto lijkt een {} zichtbaar. Gebruik 'Vervaag' als je dit wilt afschermen.",
-            analysis.sensitive_hits.join(" en ")
-        ));
+        let hits: Vec<String> = analysis
+            .sensitive_hits
+            .iter()
+            .map(|h| {
+                if is_nl {
+                    h.clone()
+                } else {
+                    match h.as_str() {
+                        "wachtwoord" => "password".to_string(),
+                        "e-mailadres" => "email address".to_string(),
+                        "IBAN-rekeningnummer" => "IBAN account number".to_string(),
+                        other => other.to_string(),
+                    }
+                }
+            })
+            .collect();
+        warnings.push(if is_nl {
+            format!(
+                "Privacytip: op deze foto lijkt een {} zichtbaar. Gebruik 'Vervaag' als je dit wilt afschermen.",
+                hits.join(" en ")
+            )
+        } else {
+            format!(
+                "Privacy tip: this screenshot may show a {}. Use 'Blur' to redact sensitive details.",
+                hits.join(" and ")
+            )
+        });
     }
 
     analysis.check_warning = warnings.join(" ");
 }
 
-/// Fast single-step visual + OCR inspection (used by single-dia AI rewrite!).
+/// Fast single-step visual + OCR inspection.
 pub fn analyze_single_step_screenshot(
     project: &Project,
     step_idx: usize,
     project_dir: &Path,
 ) -> ScreenshotAnalysis {
+    let lang = project.effective_language();
     let Some(step) = project.steps.get(step_idx) else {
         return ScreenshotAnalysis::default();
     };
@@ -709,7 +788,7 @@ pub fn analyze_single_step_screenshot(
     let (img_w, img_h) = shot.dimensions();
     if img_w < 16 || img_h < 16 {
         analysis.looks_blank_screen = true;
-        finalize_step_analysis(step, &mut analysis, false);
+        finalize_step_analysis(step, &mut analysis, false, lang);
         return analysis;
     }
     analysis.photo_checked = true;
@@ -737,13 +816,13 @@ pub fn analyze_single_step_screenshot(
         analysis.click_on_empty_space = true;
     }
     let rapid_dup = step_idx > 0 && is_rapid_duplicate_click(&project.steps[step_idx - 1], step);
-    finalize_step_analysis(step, &mut analysis, rapid_dup);
+    finalize_step_analysis(step, &mut analysis, rapid_dup, lang);
     analysis
 }
 
 /// Inspects and visually checks ALL screenshots in a project 100% locally:
 /// - Reads the actual button/field text right at each step's click/input point
-/// - Reads page headings & visible surrounding context for the local LLM
+/// - Reads page headings & visible surrounding context
 /// - Checks for duplicate/unchanged screenshots, blank/black captures, clicks on empty space,
 ///   typed text missing from the screenshot, and unblurred sensitive data (email/IBAN/password).
 pub fn analyze_project_screenshots(
@@ -752,6 +831,8 @@ pub fn analyze_project_screenshots(
     mut on_step: impl FnMut(usize, usize),
     is_cancelled: impl Fn() -> bool,
 ) -> Vec<ScreenshotAnalysis> {
+    let lang = project.effective_language();
+    let is_nl = lang.eq_ignore_ascii_case("nl") || lang.to_ascii_lowercase().starts_with("nl");
     let total = project.steps.len();
     let mut results = Vec::with_capacity(total);
 
@@ -778,9 +859,12 @@ pub fn analyze_project_screenshots(
         let Some(shot_path) = Project::resolve_screenshot_path(project_dir, step) else {
             if step.kind != StepKind::ManualNote {
                 analysis.should_flag = true;
-                analysis.check_warning =
+                analysis.check_warning = if is_nl {
                     "Deze dia heeft geen schermafbeelding — voeg een foto toe of verwijder de dia."
-                        .to_string();
+                        .to_string()
+                } else {
+                    "This slide has no screenshot — add an image or delete the slide.".to_string()
+                };
             }
             prev_thumb = None;
             prev_img = None;
@@ -790,8 +874,11 @@ pub fn analyze_project_screenshots(
 
         let Ok(dyn_img) = image::open(&shot_path) else {
             analysis.should_flag = true;
-            analysis.check_warning =
-                "De schermafbeelding van deze dia kon niet worden geopend.".to_string();
+            analysis.check_warning = if is_nl {
+                "De schermafbeelding van deze dia kon niet worden geopend.".to_string()
+            } else {
+                "The screenshot for this slide could not be opened.".to_string()
+            };
             prev_thumb = None;
             prev_img = None;
             results.push(analysis);
@@ -802,8 +889,11 @@ pub fn analyze_project_screenshots(
         if img_w < 16 || img_h < 16 {
             analysis.looks_blank_screen = true;
             analysis.should_flag = true;
-            analysis.check_warning =
-                "Deze foto is ongeldig of te klein — maak deze dia eventueel opnieuw.".to_string();
+            analysis.check_warning = if is_nl {
+                "Deze foto is ongeldig of te klein — maak deze dia eventueel opnieuw.".to_string()
+            } else {
+                "This screenshot is invalid or too small — consider retaking this slide.".to_string()
+            };
             prev_thumb = None;
             prev_img = None;
             results.push(analysis);
@@ -894,7 +984,7 @@ pub fn analyze_project_screenshots(
 
         // 5. Synthesize concise, jargon-free Dutch visual check verdict (and always keep privacy tips!)
         let rapid_dup_click = i > 0 && is_rapid_duplicate_click(&project.steps[i - 1], step);
-        finalize_step_analysis(step, &mut analysis, rapid_dup_click);
+        finalize_step_analysis(step, &mut analysis, rapid_dup_click, lang);
 
         prev_thumb = Some((thumb, img_w, img_h));
         prev_img = Some(shot);

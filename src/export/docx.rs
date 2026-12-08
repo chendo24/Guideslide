@@ -1,7 +1,6 @@
 use crate::model::Project;
 use crate::render::{render_step_image, FontSet};
 use image::codecs::jpeg::JpegEncoder;
-use image::GenericImageView;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -9,6 +8,51 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const IMG_MAX_W_EMU: i64 = 5_760_000; // ~6.3 in (fits A4 nicely inside standard margins)
+
+/// Prepares the template brand logo as a trimmed PNG for Word (.docx).
+/// Pure-white transparent logos automatically receive a sleek dark rounded plate so they remain
+/// crisp and legible on white Word pages!
+fn prepare_docx_logo_png(logo_path: Option<&str>) -> Option<(Vec<u8>, u32, u32)> {
+    let logo = crate::export::prepare_brand_logo(logo_path)?;
+    let (lw, lh) = logo.image.dimensions();
+    if lw == 0 || lh == 0 {
+        return None;
+    }
+    if logo.needs_dark_plate_on_light {
+        let pad_x = (lw as f32 * 0.14).round().clamp(14.0, 48.0) as u32;
+        let pad_y = (lh as f32 * 0.22).round().clamp(10.0, 36.0) as u32;
+        let cw = lw + pad_x * 2;
+        let ch = lh + pad_y * 2;
+        let radius = (ch as f32 * 0.20).clamp(8.0, 28.0);
+        let mut plated = image::RgbaImage::from_pixel(cw, ch, image::Rgba([0, 0, 0, 0]));
+        crate::render::draw_rounded_rect_filled_aa(
+            &mut plated,
+            0.0,
+            0.0,
+            cw as f32,
+            ch as f32,
+            radius,
+            image::Rgba([25, 23, 21, 255]),
+        );
+        image::imageops::overlay(&mut plated, &logo.image, pad_x as i64, pad_y as i64);
+        let bytes = crate::export::encode_rgba_png(&plated)?;
+        Some((bytes, cw, ch))
+    } else {
+        let bytes = crate::export::encode_rgba_png(&logo.image)?;
+        Some((bytes, lw, lh))
+    }
+}
+
+fn scale_docx_logo_emu(lw: u32, lh: u32) -> (i64, i64) {
+    let max_h = 480_000.0f64;
+    let max_w = 2_200_000.0f64;
+    let aspect = lw as f64 / lh.max(1) as f64;
+    if max_h * aspect <= max_w {
+        ((max_h * aspect).round() as i64, max_h as i64)
+    } else {
+        (max_w as i64, (max_w / aspect).round().max(10_000.0) as i64)
+    }
+}
 
 struct PreparedDocxStep {
     step_num: usize,
@@ -253,11 +297,57 @@ fn export_into_word_template(
             );
         }
     }
+    // Check if the template already has a logo image in any header part; if the user explicitly
+    // attached a brand logo (and the template has no header image or the logo came from a separate file),
+    // embed it cleanly at the top of the cover block!
+    let mut template_has_header_image = false;
+    for i in 0..tpl_zip.len() {
+        if let Ok(mut e) = tpl_zip.by_index(i) {
+            let n = e.name().replace('\\', "/").to_ascii_lowercase();
+            if n.starts_with("word/header") && n.ends_with(".xml") {
+                let mut hxml = String::new();
+                if e.read_to_string(&mut hxml).is_ok()
+                    && (hxml.contains("a:blip") || hxml.contains("v:imagedata"))
+                {
+                    template_has_header_image = true;
+                    break;
+                }
+            }
+        }
+    }
+    let has_separate_logo = project.branding.logo_path.is_some()
+        && (!template_has_header_image
+            || project.branding.logo_source_name != project.branding.docx_source_name);
+
+    let mut tpl_logo_info: Option<(String, i64, i64)> = None;
+    let opts_stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    if has_separate_logo {
+        if let Some((png_bytes, lw, lh)) = prepare_docx_logo_png(project.branding.logo_path.as_deref()) {
+            let ct_check = content_types_xml.to_ascii_lowercase();
+            if !ct_check.contains("extension=\"png\"") {
+                if let Some(pos) = content_types_xml.rfind("</Types>") {
+                    content_types_xml.insert_str(
+                        pos,
+                        r#"  <Default Extension="png" ContentType="image/png"/>"#,
+                    );
+                }
+            }
+            out_zip
+                .start_file("word/media/gs_company_logo.png", opts_stored)
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&png_bytes).map_err(|e| e.to_string())?;
+            let (tw, th) = scale_docx_logo_emu(lw, lh);
+            tpl_logo_info = Some(("rIdGsLogo".to_string(), tw, th));
+        }
+    }
     write_zip_str(&mut out_zip, "[Content_Types].xml", &content_types_xml, opts)?;
 
     // Strip any previously-injected Guideslide step relationships & VBA macro relationships safely (works on minified single-line Word XML!)
     if doc_rels_xml.contains("rIdGsStep") {
         doc_rels_xml = strip_self_closing_tags_containing(&doc_rels_xml, "<Relationship", "rIdGsStep");
+    }
+    if doc_rels_xml.contains("rIdGsLogo") {
+        doc_rels_xml = strip_self_closing_tags_containing(&doc_rels_xml, "<Relationship", "rIdGsLogo");
     }
     if doc_rels_xml.contains("vbaProject") {
         doc_rels_xml = strip_self_closing_tags_containing(&doc_rels_xml, "<Relationship", "vbaProject");
@@ -265,6 +355,19 @@ fn export_into_word_template(
 
     // Write step screenshots into word/media/gs_step_{N}.jpg and add non-colliding rIds
     let mut extra_rels = String::new();
+    if let Some((ref mut logo_rid, _, _)) = tpl_logo_info {
+        let mut rid = logo_rid.clone();
+        let mut bump = 1u32;
+        while doc_rels_xml.contains(&format!("Id=\"{rid}\"")) {
+            rid = format!("rIdGsLogo_{bump}");
+            bump += 1;
+        }
+        *logo_rid = rid.clone();
+        extra_rels.push_str(&format!(
+            r#"  <Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/gs_company_logo.png"/>"#
+        ));
+        extra_rels.push('\n');
+    }
     let mut step_rids: Vec<Option<String>> = Vec::with_capacity(steps.len());
     for s in steps {
         if let Some(ref bytes) = s.jpeg_bytes {
@@ -310,8 +413,8 @@ fn export_into_word_template(
     }
     write_zip_str(&mut out_zip, "word/_rels/document.xml.rels", &doc_rels_xml, opts)?;
 
-    // Build guide body XML using the template's extracted accent color & font!
-    let guide_body = build_guide_body_xml(project, steps, &step_rids, None);
+    // Build guide body XML using the template's extracted accent color, font & brand logo!
+    let guide_body = build_guide_body_xml(project, steps, &step_rids, tpl_logo_info.as_ref());
 
     // Inject cleanly into template's <w:body> while strictly preserving its <w:sectPr> (headers/footers/margins)!
     let final_doc_xml = inject_into_document_xml(&doc_xml, &guide_body);
@@ -524,47 +627,16 @@ fn export_standalone_docx(
     );
 
     let opts_stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    if let Some(ref lp) = project.branding.logo_path {
-        let p = Path::new(lp);
-        if p.exists() {
-            if let Ok(img) = image::open(p) {
-                let (lw, lh) = img.dimensions();
-                let rgba = img.to_rgba8();
-                let mut png_bytes = Vec::new();
-                let enc = image::codecs::png::PngEncoder::new_with_quality(
-                    std::io::Cursor::new(&mut png_bytes),
-                    image::codecs::png::CompressionType::Fast,
-                    image::codecs::png::FilterType::NoFilter,
-                );
-                if image::ImageEncoder::write_image(
-                    enc,
-                    rgba.as_raw(),
-                    lw,
-                    lh,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .is_ok()
-                {
-                    zip.start_file("word/media/company_logo.png", opts_stored)
-                        .map_err(|e| e.to_string())?;
-                    zip.write_all(&png_bytes).map_err(|e| e.to_string())?;
-                    doc_rels.push_str(
-                        r#"  <Relationship Id="rIdGsLogo" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/company_logo.png"/>"#,
-                    );
-                    doc_rels.push('\n');
-                    // Scale logo proportionally within max height 460k EMU & max width 2.1M EMU (never squashes wide logos!)
-                    let max_h = 460_000.0f64;
-                    let max_w = 2_100_000.0f64;
-                    let aspect = lw as f64 / lh.max(1) as f64;
-                    let (target_w, target_h) = if max_h * aspect <= max_w {
-                        ((max_h * aspect).round() as i64, max_h as i64)
-                    } else {
-                        (max_w as i64, (max_w / aspect).round().max(10_000.0) as i64)
-                    };
-                    logo_info = Some(("rIdGsLogo".to_string(), target_w, target_h));
-                }
-            }
-        }
+    if let Some((png_bytes, lw, lh)) = prepare_docx_logo_png(project.branding.logo_path.as_deref()) {
+        zip.start_file("word/media/company_logo.png", opts_stored)
+            .map_err(|e| e.to_string())?;
+        zip.write_all(&png_bytes).map_err(|e| e.to_string())?;
+        doc_rels.push_str(
+            r#"  <Relationship Id="rIdGsLogo" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/company_logo.png"/>"#,
+        );
+        doc_rels.push('\n');
+        let (target_w, target_h) = scale_docx_logo_emu(lw, lh);
+        logo_info = Some(("rIdGsLogo".to_string(), target_w, target_h));
     }
 
     let mut step_rids: Vec<Option<String>> = Vec::with_capacity(steps.len());

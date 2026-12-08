@@ -162,7 +162,7 @@ fn read_zip_entry_bounded(
     Ok(buf)
 }
 
-/// Exports an entire editable GuideSlide manual (project metadata, AI context, every dia,
+/// Exports an entire editable GuideSlide manual (project metadata, every dia,
 /// click/field highlights, privacy blurs and all screenshots) into one portable `.guideslide` file.
 pub fn export_manual_bundle(
     project: &Project,
@@ -434,7 +434,6 @@ mod tests {
         let mut proj = Project::new("Factuur versturen", BrandingConfig::default());
         proj.subtitle = "Voor nieuwe collega's".to_string();
         proj.introduction = "In deze handleiding verstuur je een factuur.".to_string();
-        proj.ai_context = "Gebruik altijd de naam FactuurPortaal.".to_string();
         proj.branding.logo_path = Some(r"C:\Users\Alice\secret_logo.png".to_string());
 
         let mut s1 = Step::new_manual("Vul klantnaam in", "Typ de naam in het veld.");
@@ -475,7 +474,6 @@ mod tests {
         assert_eq!(imp_sum.screenshots_count, 2);
         assert_ne!(imported.id, proj.id); // Fresh unique ID in Bob's library
         assert_eq!(imported.title, "Factuur versturen");
-        assert_eq!(imported.ai_context, "Gebruik altijd de naam FactuurPortaal.");
         assert_eq!(imported.branding.company_name, "Bob's Team");
         assert!(imported.branding.logo_path.is_none()); // Never leaked Alice's path
         assert_eq!(imported.steps.len(), 2);
