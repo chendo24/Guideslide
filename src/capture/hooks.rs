@@ -4061,6 +4061,7 @@ fn run_capture_worker(
                 zoom_level: 1.55,
                 show_click_indicator: false,
                 show_field_highlight: Some(true),
+                highlight_rects: ui_info.element_rect.into_iter().collect(),
                 blur_rects,
                 duration_secs: 4.0,
                 flagged_misclick: false,
@@ -4692,6 +4693,11 @@ fn run_capture_worker(
                             );
                         }
                     }
+                    let paste_highlights = if is_paste && !is_file_op {
+                        ui_info.element_rect.into_iter().collect()
+                    } else {
+                        Vec::new()
+                    };
                     image_saver.enqueue(cap, config.project_dir.join(&rel_path));
                     let step = Step {
                         id: step_id,
@@ -4717,6 +4723,7 @@ fn run_capture_worker(
                         zoom_level: if is_paste && !is_file_op { 1.55 } else { 1.0 },
                         show_click_indicator: false,
                         show_field_highlight: Some(is_paste && !is_file_op),
+                        highlight_rects: paste_highlights,
                         blur_rects,
                         duration_secs: 4.0,
                         flagged_misclick: false,
@@ -5386,6 +5393,13 @@ fn run_capture_worker(
                 image_saver.enqueue(raw, full_path.clone());
 
                 let blur_rects_for_ocr = blur_rects.clone();
+                let use_button_frame =
+                    crate::model::is_clear_click_frame_target(&ui_info, (nx, ny));
+                let highlight_rects = if use_button_frame {
+                    ui_info.element_rect.into_iter().collect()
+                } else {
+                    Vec::new()
+                };
                 let step = Step {
                     id: step_id.clone(),
                     kind,
@@ -5404,8 +5418,9 @@ fn run_capture_worker(
                     mask_typed_text: ui_info.is_password,
                     crop_mode: config.default_crop_mode,
                     zoom_level: 1.55,
-                    show_click_indicator: true,
-                    show_field_highlight: Some(false),
+                    show_click_indicator: !use_button_frame,
+                    show_field_highlight: Some(use_button_frame),
+                    highlight_rects,
                     blur_rects,
                     duration_secs: 4.0,
                     flagged_misclick: false,

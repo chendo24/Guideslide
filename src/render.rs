@@ -281,6 +281,7 @@ pub struct RenderedStepImage {
     pub click_pos: Option<(f32, f32)>,
     pub drag_to_pos: Option<(f32, f32)>,
     pub element_rect: Option<NormRect>,
+    pub highlight_rects: Vec<NormRect>,
 }
 
 /// Applies genuine privacy blur, crops according to CropMode/SmartZoom,
@@ -348,6 +349,11 @@ pub fn render_step_image(
         .ui_info
         .element_rect
         .and_then(|r| crop.map_rect(r, orig_w, orig_h));
+    let mapped_highlights: Vec<NormRect> = step
+        .effective_highlight_rects()
+        .into_iter()
+        .filter_map(|r| crop.map_rect(r, orig_w, orig_h))
+        .collect();
 
     // 4. Draw visual annotations if requested
     if include_annotations {
@@ -357,7 +363,7 @@ pub fn render_step_image(
             step_number,
             mapped_click,
             mapped_drag_to,
-            mapped_elem,
+            &mapped_highlights,
             branding,
             fonts,
             1.0,
@@ -368,7 +374,8 @@ pub fn render_step_image(
         image: out,
         click_pos: mapped_click,
         drag_to_pos: mapped_drag_to,
-        element_rect: mapped_elem,
+        element_rect: mapped_highlights.first().copied().or(mapped_elem),
+        highlight_rects: mapped_highlights,
     }
 }
 
@@ -381,7 +388,7 @@ pub fn draw_step_annotations(
     step_number: usize,
     mapped_click: Option<(f32, f32)>,
     mapped_drag_to: Option<(f32, f32)>,
-    mapped_elem: Option<NormRect>,
+    mapped_highlights: &[NormRect],
     branding: &BrandingConfig,
     fonts: &FontSet,
     ripple_phase: f32,
@@ -391,31 +398,30 @@ pub fn draw_step_annotations(
     let scale = (w.min(h) / 720.0).clamp(0.65, 2.2);
     let [ar, ag, ab] = branding.accent_color;
 
-    // 1. Rounded accent field/region outline (`Kader / Omringing`) for typing steps & marked areas!
+    // 1. Rounded accent button/field/region outlines (`Kaders`) — supports 0, 1, or multiple!
     if step.should_show_field_highlight() {
-        let effective_rect = mapped_elem.or_else(|| {
-            if step.kind == crate::model::StepKind::TypeText {
-                mapped_click.map(|(cx_n, cy_n)| {
-                    let rw = 0.26f32;
-                    let rh = 0.062f32;
-                    NormRect::new(
-                        (cx_n - rw * 0.5).clamp(0.015, 1.0 - rw - 0.015),
-                        (cy_n - rh * 0.5).clamp(0.015, 1.0 - rh - 0.015),
-                        rw,
-                        rh,
-                    )
-                })
-            } else {
-                None
+        let mut rects: Vec<NormRect> = mapped_highlights.to_vec();
+        if rects.is_empty() && step.kind == crate::model::StepKind::TypeText {
+            if let Some((cx_n, cy_n)) = mapped_click {
+                let rw = 0.26f32;
+                let rh = 0.062f32;
+                rects.push(NormRect::new(
+                    (cx_n - rw * 0.5).clamp(0.015, 1.0 - rw - 0.015),
+                    (cy_n - rh * 0.5).clamp(0.015, 1.0 - rh - 0.015),
+                    rw,
+                    rh,
+                ));
             }
-        });
+        }
 
-        if let Some(er) = effective_rect {
+        for er in rects {
             let pad = 4.0 * scale;
             let rx = (er.x * w - pad).clamp(3.0 * scale, (w - 24.0 * scale).max(3.0 * scale));
             let ry = (er.y * h - pad).clamp(3.0 * scale, (h - 20.0 * scale).max(3.0 * scale));
-            let rw = (er.w * w + pad * 2.0).clamp(24.0 * scale, (w - rx - 3.0 * scale).max(24.0 * scale));
-            let rh = (er.h * h + pad * 2.0).clamp(20.0 * scale, (h - ry - 3.0 * scale).max(20.0 * scale));
+            let rw = (er.w * w + pad * 2.0)
+                .clamp(24.0 * scale, (w - rx - 3.0 * scale).max(24.0 * scale));
+            let rh = (er.h * h + pad * 2.0)
+                .clamp(20.0 * scale, (h - ry - 3.0 * scale).max(20.0 * scale));
             let radius = (9.0 * scale).min(rw * 0.35).min(rh * 0.45);
 
             // Soft animated outer glow during MP4 (subtle static aura in static exports)
@@ -434,9 +440,9 @@ pub fn draw_step_annotations(
                 );
             }
 
-            // Very gentle interior tint so typed text remains 100% crisp and readable
+            // Very gentle interior tint so button & input text remains 100% crisp and readable
             draw_rounded_rect_filled_aa(img, rx, ry, rw, rh, radius, Rgba([ar, ag, ab, 22]));
-            // Crisp white outer contrast halo (pops equally well on dark Brave & light apps!)
+            // Crisp white outer contrast halo (pops equally well on dark & light apps!)
             draw_rounded_rect_outline_aa(
                 img,
                 rx - 1.5 * scale,
@@ -459,7 +465,7 @@ pub fn draw_step_annotations(
                 Rgba([ar, ag, ab, 255]),
             );
 
-            if branding.show_step_numbers && step_number > 0 && !step.show_click_indicator {
+            if branding.show_step_numbers && step_number > 0 {
                 let badge_r = 15.0 * scale;
                 let margin = badge_r + 6.0 * scale;
                 let bx = (rx + rw - 2.0 * scale).clamp(margin, (w - margin).max(margin));
@@ -1290,7 +1296,7 @@ mod tests {
         let branding = BrandingConfig::default();
         let fonts = FontSet::load();
 
-        draw_step_annotations(&mut img, &step, 2, Some((0.25, 0.17)), None, Some(field), &branding, &fonts, 0.0);
+        draw_step_annotations(&mut img, &step, 2, Some((0.25, 0.17)), None, &[field], &branding, &fonts, 0.0);
 
         // Top border of the rounded field outline should be bright (white halo or accent), not dark bg!
         let border_px = img.get_pixel((0.35 * 640.0) as u32, ((0.12 * 360.0) as u32).saturating_sub(4));
@@ -1391,6 +1397,45 @@ mod tests {
             // Zero-width space must be stripped cleanly
             assert!(fonts.pick_glyph(false, '\u{200B}').is_none());
         }
+    }
+
+    #[test]
+    fn multi_highlight_frames_render_independently_alongside_click_circle() {
+        let src = RgbaImage::from_pixel(1280, 720, Rgba([245, 247, 250, 255]));
+        let mut step = Step::new_manual("Meerdere kaders", "Uitleg");
+        step.kind = crate::model::StepKind::LeftClick;
+        step.crop_mode = CropMode::FullScreen;
+        step.show_click_indicator = true;
+        step.click_pos = Some((0.50, 0.50));
+        step.show_field_highlight = Some(true);
+        let r1 = NormRect::new(0.12, 0.18, 0.16, 0.07);
+        let r2 = NormRect::new(0.68, 0.72, 0.18, 0.07);
+        step.highlight_rects = vec![r1, r2];
+        let branding = BrandingConfig {
+            accent_color: [37, 99, 235],
+            show_step_numbers: true,
+            ..Default::default()
+        };
+        let fonts = FontSet::load();
+
+        let rendered = render_step_image(&src, &step, 4, &branding, &fonts, true);
+        assert_eq!(rendered.highlight_rects.len(), 2);
+
+        // Both frame regions AND the independent center click circle must show accent pixels!
+        let has_accent = |x0: u32, y0: u32, x1: u32, y1: u32| -> bool {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = rendered.image.get_pixel(x, y);
+                    if p[2] > 180 && p[0] < 120 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        assert!(has_accent(140, 115, 380, 195), "First frame must render");
+        assert!(has_accent(855, 505, 1125, 585), "Second frame must render");
+        assert!(has_accent(610, 330, 670, 390), "Independent click circle must render");
     }
 }
 

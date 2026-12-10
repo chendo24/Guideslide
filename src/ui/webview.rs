@@ -1104,6 +1104,19 @@ pub fn run_app() -> Result<(), String> {
                                     }
                                     if let Some(rect) = ocr.detected_rect {
                                         s.ui_info.element_rect = Some(rect);
+                                        if matches!(
+                                            s.kind,
+                                            StepKind::LeftClick
+                                                | StepKind::RightClick
+                                                | StepKind::DoubleClick
+                                        ) && s
+                                            .click_pos
+                                            .is_none_or(|cp| crate::model::is_clear_click_frame_rect(rect, cp))
+                                        {
+                                            s.highlight_rects = vec![rect];
+                                            s.show_field_highlight = Some(true);
+                                            s.show_click_indicator = false;
+                                        }
                                     }
                                     s.title = ocr.title.clone();
                                     s.description = ocr.description.clone();
@@ -2144,6 +2157,17 @@ fn handle_ipc(
                         }
                     }
                 }
+                if let Some(hr_val) = msg.payload.get("highlight_rects") {
+                    if let Ok(rects) = serde_json::from_value::<Vec<NormRect>>(hr_val.clone()) {
+                        let clean_rects: Vec<NormRect> =
+                            rects.into_iter().filter_map(sanitize_norm_rect).collect();
+                        mutated_step.highlight_rects = clean_rects.clone();
+                        mutated_step.ui_info.element_rect = clean_rects.first().copied();
+                        if msg.payload.get("show_field_highlight").is_none() {
+                            mutated_step.show_field_highlight = Some(!clean_rects.is_empty());
+                        }
+                    }
+                }
                 if let Some(rects_val) = msg.payload.get("blur_rects") {
                     if let Ok(rects) = serde_json::from_value::<Vec<NormRect>>(rects_val.clone()) {
                         let clean_rects: Vec<NormRect> =
@@ -2170,6 +2194,7 @@ fn handle_ipc(
                     && msg.payload.get("click_pos").is_none()
                     && msg.payload.get("drag_to_pos").is_none()
                     && msg.payload.get("element_rect").is_none()
+                    && msg.payload.get("highlight_rects").is_none()
                     && msg.payload.get("blur_rects").is_none()
                     && msg.payload.get("flagged_misclick").is_none();
                 if is_text_only {
@@ -4083,6 +4108,8 @@ fn apply_image_bytes_to_step(
         step.image_width = iw;
         step.image_height = ih;
         step.blur_rects.clear();
+        step.highlight_rects.clear();
+        step.show_field_highlight = Some(false);
         if step.click_pos.is_none() {
             step.click_pos = Some((0.5, 0.5));
         }
@@ -4348,6 +4375,7 @@ fn apply_recorder_event_locked(
                 }
                 s.show_click_indicator = false;
                 s.show_field_highlight = Some(true);
+                s.highlight_rects = s.ui_info.element_rect.into_iter().collect();
 
                 if let Some(new_rel) = screenshot_file {
                     if let Some(old_rel) = s.screenshot_file.as_ref() {
@@ -4411,6 +4439,7 @@ fn apply_recorder_event_locked(
                 s.zoom_level = zoom_level;
                 s.show_click_indicator = true;
                 s.show_field_highlight = Some(false);
+                s.highlight_rects.clear();
 
                 if let Some(new_rel) = screenshot_file {
                     if let Some(old_rel) = s.screenshot_file.as_ref() {
@@ -4455,6 +4484,22 @@ fn apply_recorder_event_locked(
                     s.ui_info.control_type = control_type;
                     if s.ui_info.element_rect.is_none() {
                         s.ui_info.element_rect = element_rect;
+                    }
+                    // If OCR discovered a crisp button bounding box on a click that fell back to
+                    // the focus circle, upgrade it automatically to a readable button frame!
+                    if s.highlight_rects.is_empty()
+                        && s.show_field_highlight != Some(true)
+                        && s.show_click_indicator
+                    {
+                        if let Some(rect) = s.ui_info.element_rect {
+                            if s.click_pos
+                                .is_none_or(|cp| crate::model::is_clear_click_frame_rect(rect, cp))
+                            {
+                                s.highlight_rects = vec![rect];
+                                s.show_field_highlight = Some(true);
+                                s.show_click_indicator = false;
+                            }
+                        }
                     }
                     s.title = title.clone();
                     s.description = description;

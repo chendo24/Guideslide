@@ -203,7 +203,7 @@ pub fn render_mp4_frames(
                 let zoom_settled = !has_zoom_anim || f >= zoom_end_frame;
                 let zoom_not_started = has_zoom_anim && f < zoom_start_frame;
 
-                let (mapped_click, mapped_drag_to, mapped_elem, ox, oy) = if zoom_settled {
+                let (mapped_click, mapped_drag_to, mapped_highlights, ox, oy) = if zoom_settled {
                     if settled_bg.is_none() {
                         settled_bg = Some(build_zoomed_stage(
                             src,
@@ -215,13 +215,13 @@ pub fn render_mp4_frames(
                             &mut zoom_scratch,
                         ));
                     }
-                    let (cached_img, mc, md, me, cox, coy) = settled_bg.as_ref().unwrap();
+                    let (cached_img, mc, md, mh, cox, coy) = settled_bg.as_ref().unwrap();
                     if stage_scratch.dimensions() != cached_img.dimensions() {
                         stage_scratch = cached_img.clone();
                     } else {
                         stage_scratch.as_mut().copy_from_slice(cached_img.as_raw());
                     }
-                    (*mc, *md, *me, *cox, *coy)
+                    (*mc, *md, mh.clone(), *cox, *coy)
                 } else if zoom_not_started {
                     if initial_bg.is_none() {
                         initial_bg = Some(build_zoomed_stage(
@@ -234,19 +234,19 @@ pub fn render_mp4_frames(
                             &mut zoom_scratch,
                         ));
                     }
-                    let (cached_img, mc, md, me, cox, coy) = initial_bg.as_ref().unwrap();
+                    let (cached_img, mc, md, mh, cox, coy) = initial_bg.as_ref().unwrap();
                     if stage_scratch.dimensions() != cached_img.dimensions() {
                         stage_scratch = cached_img.clone();
                     } else {
                         stage_scratch.as_mut().copy_from_slice(cached_img.as_raw());
                     }
-                    (*mc, *md, *me, *cox, *coy)
+                    (*mc, *md, mh.clone(), *cox, *coy)
                 } else {
                     let zoom_t = ((f - zoom_start_frame) as f32
                         / (zoom_end_frame.saturating_sub(zoom_start_frame).max(1) as f32))
                         .clamp(0.0, 1.0);
                     let ease = ease_in_out_cubic(zoom_t);
-                    let (built_img, mc, md, me, cox, coy) = build_zoomed_stage(
+                    let (built_img, mc, md, mh, cox, coy) = build_zoomed_stage(
                         src,
                         step,
                         ease,
@@ -256,7 +256,7 @@ pub fn render_mp4_frames(
                         &mut zoom_scratch,
                     );
                     stage_scratch = built_img;
-                    (mc, md, me, cox, coy)
+                    (mc, md, mh, cox, coy)
                 };
 
                 draw_step_annotations(
@@ -265,7 +265,7 @@ pub fn render_mp4_frames(
                     step_num,
                     mapped_click,
                     mapped_drag_to,
-                    mapped_elem,
+                    &mapped_highlights,
                     &project.branding,
                     fonts,
                     ripple_phase,
@@ -1118,7 +1118,7 @@ type ZoomedStageFrame = (
     RgbaImage,
     Option<(f32, f32)>,
     Option<(f32, f32)>,
-    Option<NormRect>,
+    Vec<NormRect>,
     u32,
     u32,
 );
@@ -1408,13 +1408,14 @@ fn build_zoomed_stage(
     let mapped_drag_to = step
         .drag_to_pos
         .map(|(nx, ny)| map_point_float(nx, ny, orig_wf, orig_hf, fx, fy, fw, fh));
-    let mapped_elem = step
-        .ui_info
-        .element_rect
-        .and_then(|r| map_rect_float(r, orig_wf, orig_hf, fx, fy, fw, fh));
+    let mapped_highlights: Vec<NormRect> = step
+        .effective_highlight_rects()
+        .into_iter()
+        .filter_map(|r| map_rect_float(r, orig_wf, orig_hf, fx, fy, fw, fh))
+        .collect();
     let ox = video_w.saturating_sub(resized.width()) / 2;
     let oy = stage_h.saturating_sub(resized.height()) / 2;
-    (resized, mapped_click, mapped_drag_to, mapped_elem, ox, oy)
+    (resized, mapped_click, mapped_drag_to, mapped_highlights, ox, oy)
 }
 
 fn fit_text_width(fonts: &FontSet, bold: bool, size: f32, text: &str, max_w: f32) -> String {

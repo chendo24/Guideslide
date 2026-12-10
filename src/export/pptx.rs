@@ -262,7 +262,7 @@ fn export_pptx_to_file(
         w: u32,
         h: u32,
         click_pos: Option<(f32, f32)>,
-        elem_rect: Option<NormRect>,
+        highlight_rects: Vec<NormRect>,
     }
 
     let step_count = project.steps.len();
@@ -308,7 +308,7 @@ fn export_pptx_to_file(
                 w: rendered.image.width(),
                 h: rendered.image.height(),
                 click_pos: rendered.click_pos,
-                elem_rect: rendered.element_rect,
+                highlight_rects: rendered.highlight_rects,
             }))
         };
         if step_count <= 2 || workers <= 1 {
@@ -350,13 +350,13 @@ fn export_pptx_to_file(
         let step_num = idx + 1;
         let prep_opt = img_res?;
 
-        let mut img_info: Option<(u32, u32, Option<(f32, f32)>, Option<NormRect>)> = None;
+        let mut img_info: Option<(u32, u32, Option<(f32, f32)>, Vec<NormRect>)> = None;
         if let Some(prep) = prep_opt {
             let media_path = format!("ppt/media/step_{step_num}.png");
             zip.start_file(&media_path, opts_stored)
                 .map_err(|e| e.to_string())?;
             zip.write_all(&prep.png_bytes).map_err(|e| e.to_string())?;
-            img_info = Some((prep.w, prep.h, prep.click_pos, prep.elem_rect));
+            img_info = Some((prep.w, prep.h, prep.click_pos, prep.highlight_rects));
         }
 
         let slide_xml = build_step_slide_xml(
@@ -365,7 +365,7 @@ fn export_pptx_to_file(
             step_num,
             project.steps.len(),
             &accent_hex,
-            img_info,
+            img_info.as_ref(),
             logo_meta,
         );
         write_zip_str(
@@ -567,7 +567,7 @@ fn build_step_slide_xml(
     step_num: usize,
     total_steps: usize,
     accent: &str,
-    img_info: Option<(u32, u32, Option<(f32, f32)>, Option<crate::model::NormRect>)>,
+    img_info: Option<&(u32, u32, Option<(f32, f32)>, Vec<crate::model::NormRect>)>,
     logo_meta: Option<(u32, u32, bool, bool)>,
 ) -> String {
     let mut shapes = String::new();
@@ -674,7 +674,7 @@ fn build_step_slide_xml(
     let area_w: i64 = 8_160_000;
     let area_h: i64 = 5_160_000;
 
-    if let Some((iw, ih, click_pos, elem_rect)) = img_info {
+    if let Some(&(iw, ih, click_pos, ref highlight_rects)) = img_info {
         let img_aspect = iw as f64 / ih.max(1) as f64;
         let box_aspect = area_w as f64 / area_h as f64;
         let (pic_w, pic_h) = if img_aspect > box_aspect {
@@ -718,25 +718,22 @@ fn build_step_slide_xml(
         let baked_drag =
             step.show_click_indicator && click_pos.is_some() && step.drag_to_pos.is_some();
 
-        // Native editable rounded field highlight (`Kader`) + step number badge!
+        // Native editable rounded highlight frames (`Kaders`) + step number badges!
         if !baked_drag && step.should_show_field_highlight() {
-            let box_rect = elem_rect.or_else(|| {
-                if step.kind == StepKind::TypeText {
-                    click_pos.map(|(cx, cy)| {
-                        let rw = 0.26f32;
-                        let rh = 0.062f32;
-                        NormRect {
-                            x: (cx - rw * 0.5).clamp(0.015, 1.0 - rw - 0.015),
-                            y: (cy - rh * 0.5).clamp(0.015, 1.0 - rh - 0.015),
-                            w: rw,
-                            h: rh,
-                        }
-                    })
-                } else {
-                    None
+            let mut box_rects = highlight_rects.clone();
+            if box_rects.is_empty() && step.kind == StepKind::TypeText {
+                if let Some((cx, cy)) = click_pos {
+                    let rw = 0.26f32;
+                    let rh = 0.062f32;
+                    box_rects.push(NormRect {
+                        x: (cx - rw * 0.5).clamp(0.015, 1.0 - rw - 0.015),
+                        y: (cy - rh * 0.5).clamp(0.015, 1.0 - rh - 0.015),
+                        w: rw,
+                        h: rh,
+                    });
                 }
-            });
-            if let Some(er) = box_rect {
+            }
+            for er in box_rects {
                 let pad_x = (pic_w as f64 * 0.005).round() as i64;
                 let pad_y = (pic_h as f64 * 0.008).round() as i64;
                 let fx_min = pic_x + 15_000;
@@ -774,7 +771,7 @@ fn build_step_slide_xml(
                 ));
                 next_id += 1;
 
-                if project.branding.show_step_numbers && !step.show_click_indicator {
+                if project.branding.show_step_numbers {
                     let badge_d = 230_000i64;
                     let bx = (fx + fw - badge_d / 2)
                         .clamp(pic_x + 20_000, (pic_x + pic_w - badge_d - 20_000).max(pic_x + 20_000));

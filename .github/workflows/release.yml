@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to publish (e.g. v0.9.2)"
+        description: "Release tag to publish (e.g. v0.9.3)"
         required: true
-        default: "v0.9.2"
+        default: "v0.9.3"
 
 permissions:
   contents: write
@@ -370,7 +370,7 @@ jobs:
             "version": "${VER}",
             "tag": "${TAG}",
             "published_at": "${PUBLISHED_AT}",
-            "notes": "GuideSlide ${TAG} voor Windows 10/11: rotsvast behoud van sjablonen, kleuren en logo's bij Microsoft Store MSIX-updates (WinRT LocalState + automatische portabele spiegelkopie in Guideslide-Projecten), vloeiende haarscherpe MP4-zoom zonder bitrate-artefacten (H.264 High Profile + Quality-VBR + sub-pixel resampling) en automatische privacy-vervaging voor zichtbare wachtwoorden (ook na 'Show password' / 'Wachtwoord tonen' en klikken op 'Next' / 'Inloggen').",
+            "notes": "GuideSlide ${TAG} voor Windows 10/11: slimme leesbare knop-kaders bij duidelijke knoppen (met automatische terugval op focuspunt), meerdere kaders per dia met stapnummer en ×-verwijderknop op tegenoverliggende hoeken, direct verslepen en schalen van kaders, opgeschoonde werkbalk zonder dubbele wisknoppen en soepel dia's verslepen in de linkerzijbalk.",
             "release_url": "https://github.com/${REPO}/releases/tag/${TAG}",
             "msix": {
               "name": "${MSIX_FILE}",
@@ -416,16 +416,18 @@ jobs:
           - **Windows Portable:** \`Guideslide.exe\` — losse single-file executable zonder installatie
 
           ### Nieuw in ${TAG}
-          - **Rotsvast behoud van instellingen, sjabloonkleuren en logo's na MSIX-updates**:
-            - Slaat instellingen en huisstijlbestanden nu op in de officiële Microsoft MSIX-opslagmap (\`ApplicationData.Current.LocalFolder\` / \`LocalState\`, zonder VFS-omleiding) én houdt automatisch een portabele spiegelkopie bij in \`Documenten\\Guideslide-Projecten\\.guideslide-profile\`.
-            - Migreert bestaande instellingen, sjabloonprofielen, accentkleuren, logo's en Word/PowerPoint-sjablonen automatisch en schadevrij over bij updates, herinstallaties of wisselen tussen Microsoft Store en Standalone.
-            - Verbeterde atomische bestandsopslag voor MSIX (\`MOVEFILE_COPY_ALLOWED\` + veilige directe terugval) met foutmelding als opslaan ooit geblokkeerd wordt.
-          - **Haarscherpe, vloeiende MP4-video's zonder bitrate-artefacten tijdens het inzoomen**:
-            - Schakelt Windows Media Foundation over op **H.264 High Profile** met **Quality-based VBR** (\`CODECAPI_AVEncCommonRateControlMode_Quality\`) zodat de encoder tijdens volledige schermzooms direct extra bitrate inzet in plaats van te blokken.
-            - Nieuwe continue **sub-pixel floating-point zoom-resampler** (geschaalde Catmull-Rom / bilineair) + vloeiende \`ease-in-out\` animatie ná de korte fade-in: geen 1px kader-jitter of teksttrilling meer.
-          - **Automatische privacy-vervaging voor zichtbare wachtwoorden**:
-            - Onthoudt het wachtwoordveld binnen hetzelfde inlogvenster zodat vervolgstappen zoals klikken op **Show password / Wachtwoord tonen** of **Next / Volgende / Inloggen** het zichtbare wachtwoord automatisch blijven afschermen (en stopt direct zodra je naar een andere pagina navigeert).
-            - Proactieve Windows UI Automation + Windows OCR wachtwoorddetectie herkent óók reeds zichtbaar gemaakte wachtwoorden (zoals onder \`Enter your password\` / boven \`Show password\`), zowel tijdens het opnemen als via 1-klik **Foto-controle**.
+          - **Slimme knop-kaders met leesbare knoptekst (en automatische focuspunt-terugval)**:
+            - Bij het klikken op een duidelijke knop of besturingselement tekent GuideSlide nu automatisch een strak kader om de knop in plaats van een cirkel eroverheen, zodat de knoptekst altijd 100% leesbaar blijft.
+            - Is er geen duidelijke knop onder de muisklik (zoals een open canvas, afbeelding of te breed paneel), dan valt GuideSlide automatisch terug op het klassieke focuspunt (cirkel).
+          - **Meerdere kaders per dia, hoekknoppen & direct aanpassen**:
+            - Voeg nu één of meerdere kaders toe op dezelfde dia; elk kader toont het stapnummer op de ene hoek (rechtsboven) en een duidelijke \`×\` verwijderknop op de tegenoverliggende hoek (linksboven), zonder elkaar ooit te overlappen.
+            - De \`×\` verwijderknop is direct zichtbaar in \`Kader\`-modus én verschijnt bij aanwijzen/focus in \`Focus\`-modus — een kader verwijderen laat de klikcirkel netjes met rust.
+            - Versleep en schaal bestaande kaders direct in \`Kader\`-modus; \`Kader\` en \`Cirkel\` zijn nu onafhankelijk naast elkaar aan of uit te zetten.
+            - Alle 6 exportformaten (Word, PDF, PowerPoint, HTML, MP4-video en \`.guideslide\`) ondersteunen volledige multi-kader weergave met stapnummers.
+          - **Opgeschoonde werkbalk zonder dubbele functies**:
+            - Overbodige dubbele knop \`Wis kader\` verwijderd: een enkel kader of vervagingsvak verwijder je direct via de eigen \`×\` op de hoek; bulk-knoppen \`Wis kaders (N)\` en \`Wis vervaging (N)\` verschijnen pas zodra er 2 of meer vakken op de dia staan.
+          - **Dia's direct verslepen in de linkerzijbalk**:
+            - Verplaats dia's nu vloeiend door ze aan de linkerkant (met zichtbare sleepgreep) direct naar de gewenste positie te slepen, met live invoeglijn, zwevende voorvertoning en automatisch scrollen (werkt betrouwbaar in Windows WebView2 zonder elke keer op pijltjes te hoeven klikken).
           EOF
           )
 

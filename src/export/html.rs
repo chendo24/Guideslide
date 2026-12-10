@@ -22,7 +22,7 @@ struct HtmlStepPayload {
     click_x: Option<f32>,
     click_y: Option<f32>,
     show_click: bool,
-    field_box: Option<NormRect>,
+    field_boxes: Vec<NormRect>,
     show_field: bool,
 }
 
@@ -40,7 +40,7 @@ fn prepare_html_step(
     let mut img_h = None;
     let mut click_x = None;
     let mut click_y = None;
-    let mut field_box = None;
+    let mut field_boxes: Vec<NormRect> = Vec::new();
     let bake_drag =
         step.show_click_indicator && step.click_pos.is_some() && step.drag_to_pos.is_some();
 
@@ -61,22 +61,19 @@ fn prepare_html_step(
                 click_y = Some(cy);
             }
             if !bake_drag && step.should_show_field_highlight() {
-                field_box = rendered.element_rect.or_else(|| {
-                    if step.kind == StepKind::TypeText {
-                        rendered.click_pos.map(|(cx, cy)| {
-                            let rw = 0.26f32;
-                            let rh = 0.062f32;
-                            NormRect {
-                                x: (cx - rw * 0.5).clamp(0.015, 1.0 - rw - 0.015),
-                                y: (cy - rh * 0.5).clamp(0.015, 1.0 - rh - 0.015),
-                                w: rw,
-                                h: rh,
-                            }
-                        })
-                    } else {
-                        None
+                field_boxes = rendered.highlight_rects;
+                if field_boxes.is_empty() && step.kind == StepKind::TypeText {
+                    if let Some((cx, cy)) = rendered.click_pos {
+                        let rw = 0.26f32;
+                        let rh = 0.062f32;
+                        field_boxes.push(NormRect {
+                            x: (cx - rw * 0.5).clamp(0.015, 1.0 - rw - 0.015),
+                            y: (cy - rh * 0.5).clamp(0.015, 1.0 - rh - 0.015),
+                            w: rw,
+                            h: rh,
+                        });
                     }
-                });
+                }
             }
         }
     }
@@ -94,8 +91,8 @@ fn prepare_html_step(
         click_x,
         click_y,
         show_click: step.show_click_indicator && !bake_drag,
-        show_field: !bake_drag && step.should_show_field_highlight() && field_box.is_some(),
-        field_box,
+        show_field: !bake_drag && step.should_show_field_highlight() && !field_boxes.is_empty(),
+        field_boxes,
     })
 }
 
@@ -900,6 +897,11 @@ pub fn export_interactive_html(
   }}
   .click-badge.flip-bottom, .field-highlight-badge.flip-bottom {{ top: auto; bottom: -11px; }}
   .click-badge.flip-left, .field-highlight-badge.flip-left {{ right: auto; left: -11px; }}
+  .field-highlights-layer {{
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }}
   .field-highlight {{
     position: absolute;
     border-radius: 9px;
@@ -907,6 +909,7 @@ pub fn export_interactive_html(
     background: rgba({ar}, {ag}, {ab}, 0.10);
     box-shadow: 0 0 0 2.5px rgba(255, 255, 255, 0.94), 0 4px 14px rgba(0, 0, 0, 0.28);
     pointer-events: none;
+    box-sizing: border-box;
   }}
 
   /* WARM AMBER TIP CALLOUT */
@@ -1251,9 +1254,7 @@ pub fn export_interactive_html(
           <div class="shot-stage" id="slideShotStage" hidden>
             <div class="shot-wrap" id="slideShotWrap">
               <img id="stepImg" alt="Screenshot">
-              <div class="field-highlight" id="fieldHighlight" hidden>
-                <span class="field-highlight-badge" id="fieldBadge">1</span>
-              </div>
+              <div class="field-highlights-layer" id="fieldHighlightsLayer"></div>
               <div class="click-marker" id="clickMarker" hidden>
                 <span class="click-badge" id="clickBadge">1</span>
               </div>
@@ -1318,7 +1319,7 @@ pub fn export_interactive_html(
     </div>
     <div class="lightbox-stage">
       <img id="lbImg" alt="">
-      <div class="field-highlight" id="lbField" hidden><span class="field-highlight-badge" id="lbFieldBadge"></span></div>
+      <div class="field-highlights-layer" id="lbFieldLayer"></div>
       <div class="click-marker" id="lbMarker" hidden><span class="click-badge" id="lbBadge"></span></div>
     </div>
   </div>
@@ -1352,30 +1353,32 @@ function toggleTheme() {{
   document.getElementById('icoMoon').hidden = nextDark;
 }}
 
-function applyMarker(markerEl, badgeEl, fieldEl, fieldBadgeEl, s) {{
-  if (fieldEl && s.show_field && s.field_box) {{
-    const r = s.field_box;
+function applyMarker(markerEl, badgeEl, fieldLayerEl, s) {{
+  if (fieldLayerEl) {{
+    fieldLayerEl.innerHTML = '';
+    const boxes = s.show_field && Array.isArray(s.field_boxes) ? s.field_boxes : [];
     const padX = 0.005, padY = 0.008;
-    const bx = Math.min(0.98, Math.max(0.005, r.x - padX));
-    const by = Math.min(0.98, Math.max(0.006, r.y - padY));
-    const bw = Math.max(0.01, Math.min(0.995 - bx, r.w + padX * 2));
-    const bh = Math.max(0.01, Math.min(0.994 - by, r.h + padY * 2));
-    fieldEl.hidden = false;
-    fieldEl.style.left = (bx * 100) + '%';
-    fieldEl.style.top = (by * 100) + '%';
-    fieldEl.style.width = (bw * 100) + '%';
-    fieldEl.style.height = (bh * 100) + '%';
-    if (fieldBadgeEl) {{
-      const showB = SHOW_STEP_NUMBERS && !s.show_click;
-      fieldBadgeEl.hidden = !showB;
-      if (showB) {{
-        fieldBadgeEl.textContent = s.num;
-        fieldBadgeEl.classList.toggle('flip-bottom', by < 0.08);
-        fieldBadgeEl.classList.toggle('flip-left', bx + bw > 0.94);
+    boxes.forEach((r) => {{
+      const bx = Math.min(0.98, Math.max(0.005, r.x - padX));
+      const by = Math.min(0.98, Math.max(0.006, r.y - padY));
+      const bw = Math.max(0.01, Math.min(0.995 - bx, r.w + padX * 2));
+      const bh = Math.max(0.01, Math.min(0.994 - by, r.h + padY * 2));
+      const box = document.createElement('div');
+      box.className = 'field-highlight';
+      box.style.left = (bx * 100) + '%';
+      box.style.top = (by * 100) + '%';
+      box.style.width = (bw * 100) + '%';
+      box.style.height = (bh * 100) + '%';
+      if (SHOW_STEP_NUMBERS) {{
+        const b = document.createElement('span');
+        b.className = 'field-highlight-badge';
+        if (by < 0.08) b.classList.add('flip-bottom');
+        if (bx + bw > 0.94) b.classList.add('flip-left');
+        b.textContent = s.num;
+        box.appendChild(b);
       }}
-    }}
-  }} else if (fieldEl) {{
-    fieldEl.hidden = true;
+      fieldLayerEl.appendChild(box);
+    }});
   }}
 
   if (markerEl && s.show_click && s.click_x !== null && s.click_y !== null) {{
@@ -1410,8 +1413,7 @@ function openLightbox(s) {{
   applyMarker(
     document.getElementById('lbMarker'),
     document.getElementById('lbBadge'),
-    document.getElementById('lbField'),
-    document.getElementById('lbFieldBadge'),
+    document.getElementById('lbFieldLayer'),
     s
   );
   dlg.returnValue = '';
@@ -1486,8 +1488,7 @@ function renderSlide() {{
     applyMarker(
       document.getElementById('clickMarker'),
       document.getElementById('clickBadge'),
-      document.getElementById('fieldHighlight'),
-      document.getElementById('fieldBadge'),
+      document.getElementById('fieldHighlightsLayer'),
       s
     );
   }} else {{
@@ -1540,7 +1541,7 @@ function renderList(filterQuery = '') {{
       </div>
       <h2 class="step-title"></h2>
       <p class="step-desc"></p>
-      ${{s.image_data_uri ? '<div class="shot-wrap"><img loading="lazy" alt="Screenshot"><div class="field-highlight" hidden><span class="field-highlight-badge"></span></div><div class="click-marker" hidden><span class="click-badge"></span></div><span class="shot-zoom-hint">Zoom</span></div>' : ''}}
+      ${{s.image_data_uri ? '<div class="shot-wrap"><img loading="lazy" alt="Screenshot"><div class="field-highlights-layer"></div><div class="click-marker" hidden><span class="click-badge"></span></div><span class="shot-zoom-hint">Zoom</span></div>' : ''}}
       ${{s.tip && s.tip.trim() ? '<div class="tip-callout"><svg class="tip-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg><span class="doc-tip-text"></span></div>' : ''}}
     `;
     card.querySelector('.step-title').textContent = s.title;
@@ -1563,8 +1564,7 @@ function renderList(filterQuery = '') {{
       applyMarker(
         wrap.querySelector('.click-marker'),
         wrap.querySelector('.click-badge'),
-        wrap.querySelector('.field-highlight'),
-        wrap.querySelector('.field-highlight-badge'),
+        wrap.querySelector('.field-highlights-layer'),
         s
       );
     }}

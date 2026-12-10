@@ -18,7 +18,7 @@ const state = {
   canUndo: false,
   canRedo: false,
   forceSyncInputs: false,
-  appVersion: '0.9.2',
+  appVersion: '0.9.3',
   installModeLabel: '',
   isMsix: false,
   isElevated: false,
@@ -48,10 +48,13 @@ const state = {
   logoRev: 1,
   lastLogoSig: '',
   draggingStepId: null,
+  stepReorderDrag: null,
+  suppressStepClickUntil: 0,
   draggingZoom: false,
   recognizingStepId: null,
   blurDrag: null,
   boxDrag: null,
+  boxEditDrag: null,
   panDrag: null,
   arrowDrag: null,
   userPannedSteps: new Set(),
@@ -1323,12 +1326,39 @@ function computeCoverDotCoords(step) {
   return [Math.min(0.95, Math.max(0.05, u)), Math.min(0.95, Math.max(0.05, v))];
 }
 
-function syncOutlineClickDot(step) {
-  if (!step) return;
-  const thumb = document.querySelector(`.outline-step[data-id="${CSS.escape(step.id)}"] .outline-thumb`);
-  if (!thumb) return;
+function computeCoverRectCoords(step, r) {
+  if (!r) return null;
+  const iw = step.image_width || 16;
+  const ih = step.image_height || 9;
+  const imgAspect = iw / Math.max(1, ih);
+  const boxAspect = 46 / 30;
+  let x0 = r.x;
+  let y0 = r.y;
+  let x1 = r.x + r.w;
+  let y1 = r.y + r.h;
+  if (imgAspect > boxAspect) {
+    const scale = imgAspect / boxAspect;
+    x0 = (x0 - 0.5) * scale + 0.5;
+    x1 = (x1 - 0.5) * scale + 0.5;
+  } else if (imgAspect < boxAspect) {
+    const scale = boxAspect / imgAspect;
+    y0 = (y0 - 0.5) * scale + 0.5;
+    y1 = (y1 - 0.5) * scale + 0.5;
+  }
+  const cx0 = Math.min(0.96, Math.max(0.02, x0));
+  const cy0 = Math.min(0.96, Math.max(0.02, y0));
+  const cx1 = Math.min(0.98, Math.max(cx0 + 0.08, x1));
+  const cy1 = Math.min(0.98, Math.max(cy0 + 0.12, y1));
+  return { x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 };
+}
+
+function updateOutlineThumbIndicator(thumb, step) {
+  if (!thumb || !step) return;
+  const hasShot = Boolean(step.screenshot_file);
   let dot = thumb.querySelector('.outline-thumb-dot');
-  const pt = step.show_click_indicator ? computeCoverDotCoords(step) : null;
+  let miniBox = thumb.querySelector('.outline-thumb-box');
+  const pt = hasShot && step.show_click_indicator ? computeCoverDotCoords(step) : null;
+  const rects = hasShot ? getStepHighlightRects(step) : [];
   if (pt) {
     if (!dot) {
       dot = document.createElement('span');
@@ -1340,6 +1370,26 @@ function syncOutlineClickDot(step) {
   } else if (dot) {
     dot.remove();
   }
+  const mb = rects.length > 0 ? computeCoverRectCoords(step, rects[0]) : null;
+  if (mb) {
+    if (!miniBox) {
+      miniBox = document.createElement('span');
+      miniBox.className = 'outline-thumb-box';
+      thumb.appendChild(miniBox);
+    }
+    miniBox.style.left = `${mb.x * 100}%`;
+    miniBox.style.top = `${mb.y * 100}%`;
+    miniBox.style.width = `${mb.w * 100}%`;
+    miniBox.style.height = `${mb.h * 100}%`;
+  } else if (miniBox) {
+    miniBox.remove();
+  }
+}
+
+function syncOutlineClickDot(step) {
+  if (!step) return;
+  const thumb = document.querySelector(`.outline-step[data-id="${CSS.escape(step.id)}"] .outline-thumb`);
+  updateOutlineThumbIndicator(thumb, step);
 }
 
 function renderEditor() {
@@ -1399,15 +1449,138 @@ function renderEditor() {
   renderOutlineList(steps);
 }
 
+function clearStepReorderMarkers() {
+  document.querySelectorAll('#stepList .outline-step').forEach((c) => {
+    c.classList.remove('drag-over-before', 'drag-over-after');
+  });
+}
+
+function updateStepReorderDropTarget(d, clientY) {
+  const listEl = document.getElementById('stepList');
+  if (!listEl) return;
+  const rows = Array.from(listEl.querySelectorAll('.outline-step'));
+  const n = rows.length;
+  if (n < 2) return;
+  let insertPos = n;
+  for (let i = 0; i < n; i++) {
+    const r = rows[i].getBoundingClientRect();
+    if (clientY < r.top + r.height * 0.5) {
+      insertPos = i;
+      break;
+    }
+  }
+  clearStepReorderMarkers();
+  if (insertPos === d.fromIdx || insertPos === d.fromIdx + 1) {
+    d.toIdx = d.fromIdx;
+    return;
+  }
+  if (insertPos < n) {
+    rows[insertPos].classList.add('drag-over-before');
+  } else {
+    rows[n - 1].classList.add('drag-over-after');
+  }
+  d.toIdx = insertPos > d.fromIdx ? insertPos - 1 : insertPos;
+}
+
+function runStepReorderAutoScroll() {
+  const d = state.stepReorderDrag;
+  if (!d || !d.active) return;
+  const listEl = document.getElementById('stepList');
+  if (listEl) {
+    const lr = listEl.getBoundingClientRect();
+    const edge = 36;
+    if (d.lastClientY < lr.top + edge && listEl.scrollTop > 0) {
+      listEl.scrollTop -= 7;
+      updateStepReorderDropTarget(d, d.lastClientY);
+    } else if (d.lastClientY > lr.bottom - edge && listEl.scrollTop + listEl.clientHeight < listEl.scrollHeight) {
+      listEl.scrollTop += 7;
+      updateStepReorderDropTarget(d, d.lastClientY);
+    }
+  }
+  d.scrollRaf = requestAnimationFrame(runStepReorderAutoScroll);
+}
+
+function stopStepReorder(commit) {
+  const d = state.stepReorderDrag;
+  if (!d) return;
+  state.stepReorderDrag = null;
+  state.draggingStepId = null;
+  if (d.scrollRaf) cancelAnimationFrame(d.scrollRaf);
+  try { d.item.releasePointerCapture(d.pointerId); } catch (_) {}
+  d.item.classList.remove('dragging');
+  document.body.classList.remove('is-reordering-steps');
+  clearStepReorderMarkers();
+  if (d.ghost) {
+    d.ghost.remove();
+    d.ghost = null;
+  }
+  if (d.active) {
+    state.suppressStepClickUntil = Date.now() + 260;
+    if (commit && d.toIdx !== d.fromIdx) {
+      moveStep(d.fromIdx, d.toIdx);
+    }
+  }
+}
+
+window.addEventListener('pointermove', (ev) => {
+  const d = state.stepReorderDrag;
+  if (!d || d.pointerId !== ev.pointerId) return;
+  if (ev.pointerType === 'mouse' && ev.buttons === 0) {
+    stopStepReorder(true);
+    return;
+  }
+  d.lastClientY = ev.clientY;
+  if (!d.active) {
+    if (Math.hypot(ev.clientX - d.startX, ev.clientY - d.startY) < 5) return;
+    d.active = true;
+    state.draggingStepId = d.stepId;
+    try { d.item.setPointerCapture(ev.pointerId); } catch (_) {}
+    d.item.classList.add('dragging');
+    document.body.classList.add('is-reordering-steps');
+    const ghost = d.item.cloneNode(true);
+    ghost.classList.remove('dragging', 'drag-over-before', 'drag-over-after');
+    ghost.classList.add('outline-drag-ghost');
+    ghost.style.left = `${d.itemLeft}px`;
+    ghost.style.width = `${d.itemWidth}px`;
+    ghost.style.top = `${ev.clientY - d.offsetY}px`;
+    document.body.appendChild(ghost);
+    d.ghost = ghost;
+    d.scrollRaf = requestAnimationFrame(runStepReorderAutoScroll);
+  }
+  if (d.ghost) {
+    d.ghost.style.top = `${ev.clientY - d.offsetY}px`;
+  }
+  updateStepReorderDropTarget(d, ev.clientY);
+});
+
+window.addEventListener('pointerup', (ev) => {
+  const d = state.stepReorderDrag;
+  if (!d || d.pointerId !== ev.pointerId) return;
+  stopStepReorder(true);
+});
+
+window.addEventListener('pointercancel', (ev) => {
+  const d = state.stepReorderDrag;
+  if (!d || d.pointerId !== ev.pointerId) return;
+  stopStepReorder(false);
+});
+
+window.addEventListener('blur', () => {
+  if (state.stepReorderDrag) stopStepReorder(false);
+});
+
 function createOutlineStepElement(step, idx) {
   const item = document.createElement('div');
   item.className = 'outline-step';
-  item.draggable = true;
   item.tabIndex = 0;
   item.setAttribute('role', 'listitem');
   item.dataset.id = step.id;
 
+  const dragTip = escapeHtml(t('step_drag_tip', 'Sleep om deze dia te verplaatsen'));
   item.innerHTML = `
+    <span class="outline-grip" aria-hidden="true" title="${dragTip}">
+      <svg width="11" height="14" viewBox="0 0 12 16" fill="currentColor"><circle cx="3.5" cy="3" r="1.25"/><circle cx="8.5" cy="3" r="1.25"/><circle cx="3.5" cy="8" r="1.25"/><circle cx="8.5" cy="8" r="1.25"/><circle cx="3.5" cy="13" r="1.25"/><circle cx="8.5" cy="13" r="1.25"/></svg>
+    </span>
     <div class="outline-thumb">
       <span class="outline-num"></span>
     </div>
@@ -1437,7 +1610,10 @@ function createOutlineStepElement(step, idx) {
     }
   };
 
-  item.addEventListener('click', selectThisStep);
+  item.addEventListener('click', () => {
+    if (Date.now() < state.suppressStepClickUntil) return;
+    selectThisStep();
+  });
   item.addEventListener('keydown', (e) => {
     const steps = state.project?.steps || [];
     const curIdx = steps.findIndex((s) => s.id === item.dataset.id);
@@ -1459,44 +1635,30 @@ function createOutlineStepElement(step, idx) {
     }
   });
 
-  item.addEventListener('dragstart', (e) => {
-    state.draggingStepId = item.dataset.id;
-    item.classList.add('dragging');
-    e.dataTransfer.effectAllowed = 'move';
-    try { e.dataTransfer.setData('text/plain', item.dataset.id); } catch (_) {}
-  });
-  item.addEventListener('dragend', () => {
-    state.draggingStepId = null;
-    document.querySelectorAll('#stepList .outline-step').forEach((c) => {
-      c.classList.remove('dragging', 'drag-over-before', 'drag-over-after');
-    });
-  });
-  item.addEventListener('dragover', (e) => {
-    if (!state.draggingStepId) return;
-    e.preventDefault();
-    if (state.draggingStepId !== item.dataset.id) {
-      const steps = state.project?.steps || [];
-      const fromIdx = steps.findIndex((s) => s.id === state.draggingStepId);
-      const toIdx = steps.findIndex((s) => s.id === item.dataset.id);
-      const dropAfter = fromIdx >= 0 && fromIdx < toIdx;
-      item.classList.toggle('drag-over-after', dropAfter);
-      item.classList.toggle('drag-over-before', !dropAfter);
-    }
-  });
-  item.addEventListener('dragleave', (e) => {
-    if (item.contains(e.relatedTarget)) return;
-    item.classList.remove('drag-over-before', 'drag-over-after');
-  });
-  item.addEventListener('drop', (e) => {
-    if (!state.draggingStepId) return;
-    e.preventDefault();
-    item.classList.remove('drag-over-before', 'drag-over-after');
-    if (state.draggingStepId === item.dataset.id) return;
+  // WebView2-safe Pointer Events drag-to-reorder (tracked globally on window, never blocked by native OS file drop!)
+  item.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
     const steps = state.project?.steps || [];
-    const fromIdx = steps.findIndex((s) => s.id === state.draggingStepId);
-    const toIdx = steps.findIndex((s) => s.id === item.dataset.id);
-    state.draggingStepId = null;
-    if (fromIdx >= 0 && toIdx >= 0) moveStep(fromIdx, toIdx);
+    if (steps.length < 2) return;
+    const fromIdx = steps.findIndex((s) => s.id === item.dataset.id);
+    if (fromIdx < 0) return;
+    const rect = item.getBoundingClientRect();
+    state.stepReorderDrag = {
+      stepId: item.dataset.id,
+      fromIdx,
+      toIdx: fromIdx,
+      pointerId: ev.pointerId,
+      item,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      lastClientY: ev.clientY,
+      offsetY: ev.clientY - rect.top,
+      itemLeft: rect.left,
+      itemWidth: rect.width,
+      active: false,
+      ghost: null,
+      scrollRaf: 0,
+    };
   });
 
   patchOutlineStepElement(item, step, idx);
@@ -1509,7 +1671,13 @@ function patchOutlineStepElement(item, step, idx) {
     !state.editingOverview &&
     step.id === state.selectedStepId;
   item.classList.toggle('active', isActive);
+  item.classList.toggle('single-step', (state.project?.steps?.length || 0) < 2);
   item.setAttribute('aria-current', isActive ? 'step' : 'false');
+
+  const gripEl = item.querySelector('.outline-grip');
+  if (gripEl) {
+    gripEl.title = t('step_drag_tip', 'Sleep om deze dia te verplaatsen');
+  }
 
   const numEl = item.querySelector('.outline-num');
   if (numEl) numEl.textContent = String(idx + 1);
@@ -1542,6 +1710,7 @@ function patchOutlineStepElement(item, step, idx) {
       if (existingSvg) existingSvg.remove();
       const img = existingImg || document.createElement('img');
       img.alt = '';
+      img.draggable = false;
       img.loading = 'lazy';
       img.decoding = 'async';
       img.src = nextUrl;
@@ -1559,22 +1728,8 @@ function patchOutlineStepElement(item, step, idx) {
     }
   }
 
-  // Update accurate cover-projected click dot
-  if (thumb) {
-    let dot = thumb.querySelector('.outline-thumb-dot');
-    const pt = hasShot && step.show_click_indicator ? computeCoverDotCoords(step) : null;
-    if (pt) {
-      if (!dot) {
-        dot = document.createElement('span');
-        dot.className = 'outline-thumb-dot';
-        thumb.appendChild(dot);
-      }
-      dot.style.left = `${pt[0] * 100}%`;
-      dot.style.top = `${pt[1] * 100}%`;
-    } else if (dot) {
-      dot.remove();
-    }
-  }
+  // Update accurate cover-projected click dot & highlight mini-box
+  updateOutlineThumbIndicator(thumb, step);
 }
 
 function renderOutlineList(steps) {
@@ -1590,10 +1745,12 @@ function renderOutlineList(steps) {
   const sig =
     `${activeLang}\n` +
     steps
-      .map(
-        (s) =>
-          `${s.id}|${s.title}|${s.kind}|${s.flagged_misclick ? 1 : 0}|${s.check_note ? 1 : 0}|${stepShotKey(s)}|${s.show_click_indicator ? 1 : 0}|${s.click_pos ? `${s.click_pos[0].toFixed(2)},${s.click_pos[1].toFixed(2)}` : ''}`
-      )
+      .map((s) => {
+        const boxes = getStepHighlightRects(s)
+          .map((r) => `${r.x.toFixed(2)},${r.y.toFixed(2)},${r.w.toFixed(2)},${r.h.toFixed(2)}`)
+          .join(';');
+        return `${s.id}|${s.title}|${s.kind}|${s.flagged_misclick ? 1 : 0}|${s.check_note ? 1 : 0}|${stepShotKey(s)}|${s.show_click_indicator ? 1 : 0}|${s.click_pos ? `${s.click_pos[0].toFixed(2)},${s.click_pos[1].toFixed(2)}` : ''}|${s.blur_rects?.length || 0}|${boxes}`;
+      })
       .join('\n');
 
   if (sig === state.outlineSignature && listEl.querySelectorAll('.outline-step').length === steps.length) {
@@ -1643,11 +1800,12 @@ function syncOutlineSelection() {
 
 function moveStep(fromIdx, toIdx) {
   const steps = state.project?.steps || [];
-  if (toIdx < 0 || toIdx >= steps.length) return;
+  if (fromIdx < 0 || toIdx < 0 || fromIdx >= steps.length || toIdx >= steps.length || fromIdx === toIdx) return;
   flushAllPendingSaves();
+  const [movedStep] = steps.splice(fromIdx, 1);
+  steps.splice(toIdx, 0, movedStep);
   const ids = steps.map((s) => s.id);
-  const [moved] = ids.splice(fromIdx, 1);
-  ids.splice(toIdx, 0, moved);
+  renderEditor();
   sendIpc('reorder_steps', { ids });
 }
 
@@ -1847,7 +2005,8 @@ function renderFocusStage(steps) {
   document.getElementById('zoomVal').textContent = `${zoomVal.toFixed(2)}×`;
 
   const blurCount = (step.blur_rects || []).length;
-  document.getElementById('btnClearBlurs').hidden = blurCount === 0;
+  // Bulk clear button only appears when 2+ blurs exist (a single blur already has its own × button)
+  document.getElementById('btnClearBlurs').hidden = blurCount < 2;
   document.getElementById('blurCount').textContent = blurCount;
 
   const blurBadge = document.getElementById('stageBlurBadge');
@@ -1859,9 +2018,12 @@ function renderFocusStage(steps) {
     }
   }
 
-  const hasCustomBox = step.kind !== 'TypeText' && shouldShowFieldHighlight(step) && Boolean(effectiveFieldRect(step));
-  const clearBoxBtn = document.getElementById('btnClearBox');
-  if (clearBoxBtn) clearBoxBtn.hidden = !hasCustomBox;
+  // Bulk clear frames button only appears when 2+ frames exist (1 frame already has its own × corner button!)
+  const boxCount = getStepHighlightRects(step).length;
+  const clearBoxesBtn = document.getElementById('btnClearBoxes');
+  const boxCountEl = document.getElementById('boxCount');
+  if (clearBoxesBtn) clearBoxesBtn.hidden = boxCount < 2;
+  if (boxCountEl) boxCountEl.textContent = boxCount;
 
   const moveLbl = document.getElementById('toolMoveClickLabel');
   if (moveLbl) {
@@ -1958,6 +2120,9 @@ function renderFocusStage(steps) {
 
 function shouldShowFieldHighlight(step) {
   if (!step) return false;
+  if (Array.isArray(step.highlight_rects) && step.highlight_rects.length > 0) {
+    return step.show_field_highlight !== false;
+  }
   if (step.show_field_highlight !== null && step.show_field_highlight !== undefined) {
     return Boolean(step.show_field_highlight);
   }
@@ -1966,6 +2131,9 @@ function shouldShowFieldHighlight(step) {
 
 function effectiveFieldRect(step) {
   if (!step) return null;
+  if (Array.isArray(step.highlight_rects) && step.highlight_rects.length > 0) {
+    return step.highlight_rects[0];
+  }
   if (step.ui_info?.element_rect) return step.ui_info.element_rect;
   if (step.kind === 'TypeText' && step.click_pos) {
     const rw = 0.26;
@@ -1980,21 +2148,24 @@ function effectiveFieldRect(step) {
   return null;
 }
 
+function getStepHighlightRects(step) {
+  if (!step || !shouldShowFieldHighlight(step)) return [];
+  if (Array.isArray(step.highlight_rects) && step.highlight_rects.length > 0) {
+    return step.highlight_rects;
+  }
+  const single = effectiveFieldRect(step);
+  return single ? [single] : [];
+}
+
 function syncClickDotToggle(step) {
   const btn = document.getElementById('btnToggleClickDot');
   const lbl = document.getElementById('btnToggleClickDotLabel');
   if (!btn || !lbl) return;
-  if (step.kind === 'TypeText') {
-    const on = shouldShowFieldHighlight(step);
-    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    btn.title = t('toggle_box_tip', 'Kader rond het invoerveld tonen of verbergen');
-    lbl.textContent = on ? t('box_on', 'Kader aan') : t('box_off', 'Kader uit');
-  } else {
-    const on = Boolean(step.show_click_indicator);
-    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    btn.title = t('toggle_circle_tip', 'Klik-cirkel op deze dia tonen of verbergen');
-    lbl.textContent = on ? t('circle_on', 'Cirkel aan') : t('circle_off', 'Cirkel uit');
-  }
+  const on = Boolean(step.show_click_indicator);
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  btn.title = t('toggle_circle_tip', 'Focuspunt (klikcirkel) op deze dia tonen of verbergen');
+  // Keep toggle label stable across pressed states (WAI-ARIA toolbar guideline)
+  lbl.textContent = t('circle_toggle', 'Cirkel');
 }
 
 function buildDragOverlaySvg(sxNorm, syNorm, txNorm, tyNorm, cropAspect) {
@@ -2121,38 +2292,106 @@ function applyStageOverlays(step, stepNum, frozenCrop = null) {
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   };
 
-  // Rounded input-field / region outline
-  const fieldBox = document.getElementById('fieldHighlight');
-  const fieldBadge = document.getElementById('fieldHighlightBadge');
-  const fieldDel = document.getElementById('btnRemoveFieldHighlight');
-  if (fieldBox) {
-    const rawRect = shouldShowFieldHighlight(step) ? effectiveFieldRect(step) : null;
-    const mappedBox = rawRect ? mapRect(rawRect) : null;
-    if (mappedBox) {
-      fieldBox.hidden = false;
-      const padX = 0.005;
-      const padY = 0.008;
+  // Rounded button / input-field / region highlight frames (`Kaders`) — supports 0, 1, or multiple!
+  const hlLayer = document.getElementById('highlightLayer');
+  if (hlLayer) {
+    const rawRects = getStepHighlightRects(step);
+    const showNums = Boolean(state.settings?.branding?.show_step_numbers);
+    const isBoxTool = state.tool === 'box';
+    const hlSig =
+      rawRects.length === 0
+        ? ''
+        : `${step.id}|${stepNum}|${showNums ? 1 : 0}|${isBoxTool ? 1 : 0}|${crop.x.toFixed(3)},${crop.y.toFixed(3)},${crop.w.toFixed(3)},${crop.h.toFixed(3)}|` +
+          rawRects.map((r) => `${r.x.toFixed(4)},${r.y.toFixed(4)},${r.w.toFixed(4)},${r.h.toFixed(4)}`).join(';');
+
+    const padX = 0.005;
+    const padY = 0.008;
+    const applyBoxGeometry = (boxEl, mappedBox) => {
       const bx = Math.max(0.005, mappedBox.x - padX);
       const by = Math.max(0.006, mappedBox.y - padY);
       const bw = Math.min(0.99 - bx, mappedBox.w + padX * 2);
       const bh = Math.min(0.988 - by, mappedBox.h + padY * 2);
-      fieldBox.style.left = `${bx * 100}%`;
-      fieldBox.style.top = `${by * 100}%`;
-      fieldBox.style.width = `${bw * 100}%`;
-      fieldBox.style.height = `${bh * 100}%`;
-      if (fieldBadge) {
-        const showBadge = Boolean(state.settings?.branding?.show_step_numbers) && !step.show_click_indicator;
-        fieldBadge.hidden = !showBadge;
-        fieldBadge.textContent = stepNum;
-        fieldBadge.classList.toggle('flip-bottom', by < 0.08);
-        fieldBadge.classList.toggle('flip-left', bx + bw > 0.94);
+      boxEl.style.left = `${bx * 100}%`;
+      boxEl.style.top = `${by * 100}%`;
+      boxEl.style.width = `${bw * 100}%`;
+      boxEl.style.height = `${bh * 100}%`;
+      const bdg = boxEl.querySelector('.field-highlight-badge');
+      if (bdg) {
+        bdg.classList.toggle('flip-bottom', by < 0.08);
+        // Never flip the number onto the top-left corner where × sits; tuck cleanly inward instead!
+        bdg.classList.toggle('tuck-right', bx + bw > 0.94);
       }
-      if (fieldDel) {
-        fieldDel.hidden = state.tool !== 'box';
-        fieldDel.classList.toggle('flip-inside', by < 0.06 || bx < 0.06);
+      const del = boxEl.querySelector('.field-highlight-del');
+      if (del) {
+        del.classList.toggle('flip-inside', by < 0.06 || bx < 0.06);
       }
-    } else {
-      fieldBox.hidden = true;
+    };
+
+    // Fast path during live move/resize drag: mutate geometry directly without rebuilding DOM!
+    if (state.boxEditDrag && state.boxEditDrag.stepId === step.id) {
+      const idx = state.boxEditDrag.idx;
+      const boxEl = hlLayer.querySelector(`.field-highlight[data-hl-idx="${idx}"]`);
+      const mr = rawRects[idx] ? mapRect(rawRects[idx]) : null;
+      if (boxEl && mr) {
+        applyBoxGeometry(boxEl, mr);
+      }
+      hlLayer.dataset.sig = hlSig;
+    } else if (hlLayer.dataset.sig !== hlSig) {
+      hlLayer.dataset.sig = hlSig;
+      hlLayer.innerHTML = '';
+      rawRects.forEach((rr, hi) => {
+        const mappedBox = mapRect(rr);
+        if (!mappedBox) return;
+        const box = document.createElement('div');
+        box.className = `field-highlight${isBoxTool ? ' is-editable' : ''}`;
+        box.dataset.hlIdx = String(hi);
+
+        if (showNums) {
+          const bdg = document.createElement('span');
+          bdg.className = 'field-highlight-badge';
+          bdg.textContent = String(stepNum);
+          box.appendChild(bdg);
+        }
+
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'field-highlight-del';
+        del.textContent = '×';
+        const delLabel = t('hide_box', 'Kader verwijderen');
+        del.title = delLabel;
+        del.setAttribute('aria-label', delLabel);
+        del.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          flushAllPendingSaves();
+          const current = getStepHighlightRects(step);
+          const next = current.filter((_, i) => i !== hi);
+          step.highlight_rects = next;
+          step.show_field_highlight = next.length > 0;
+          if (!step.ui_info) step.ui_info = {};
+          step.ui_info.element_rect = next[0] || null;
+          renderFocusStage(state.project.steps);
+          syncOutlineClickDot(step);
+          sendIpc('update_step', {
+            id: step.id,
+            highlight_rects: next,
+            element_rect: next[0] || null,
+            show_field_highlight: next.length > 0,
+          });
+        });
+        box.appendChild(del);
+
+        // Edge + bottom corner resize handles (nw=×, ne=number badge stay 100% unobstructed!)
+        for (const hName of ['n', 's', 'w', 'e', 'sw', 'se']) {
+          const hEl = document.createElement('span');
+          hEl.className = `field-highlight-handle h-${hName}`;
+          hEl.dataset.hlIdx = String(hi);
+          hEl.dataset.handle = hName;
+          box.appendChild(hEl);
+        }
+
+        applyBoxGeometry(box, mappedBox);
+        hlLayer.appendChild(box);
+      });
     }
   }
 
@@ -2371,8 +2610,8 @@ function renderDocumentView(steps) {
       const imgStyle = `position:absolute;left:${(-crop.x / crop.w) * 100}%;top:${(-crop.y / crop.h) * 100}%;width:${(1 / crop.w) * 100}%;height:${(1 / crop.h) * 100}%;max-width:none;`;
 
       let fieldBoxHtml = '';
-      const docRawRect = shouldShowFieldHighlight(step) ? effectiveFieldRect(step) : null;
-      if (docRawRect) {
+      const docRawRects = getStepHighlightRects(step);
+      docRawRects.forEach((docRawRect) => {
         const x0 = Math.max(0, Math.min(1, (docRawRect.x - crop.x) / crop.w));
         const y0 = Math.max(0, Math.min(1, (docRawRect.y - crop.y) / crop.h));
         const x1 = Math.max(0, Math.min(1, (docRawRect.x + docRawRect.w - crop.x) / crop.w));
@@ -2383,14 +2622,13 @@ function renderDocumentView(steps) {
           const bw = Math.min(0.99 - bx, (x1 - x0) + 0.01);
           const bh = Math.min(0.988 - by, (y1 - y0) + 0.016);
           const fB = by < 0.08 ? ' flip-bottom' : '';
-          const fL = bx + bw > 0.94 ? ' flip-left' : '';
-          const badgeHtml =
-            showStepNumbers && !step.show_click_indicator
-              ? `<span class="field-highlight-badge${fB}${fL}">${idx + 1}</span>`
-              : '';
-          fieldBoxHtml = `<div class="field-highlight" style="left:${bx * 100}%;top:${by * 100}%;width:${bw * 100}%;height:${bh * 100}%">${badgeHtml}</div>`;
+          const fL = bx + bw > 0.94 ? ' tuck-right' : '';
+          const badgeHtml = showStepNumbers
+            ? `<span class="field-highlight-badge${fB}${fL}">${idx + 1}</span>`
+            : '';
+          fieldBoxHtml += `<div class="field-highlight" style="left:${bx * 100}%;top:${by * 100}%;width:${bw * 100}%;height:${bh * 100}%">${badgeHtml}</div>`;
         }
-      }
+      });
 
       let dragSvgHtml = '';
       let markerHtml = '';
@@ -3721,19 +3959,30 @@ function wireEvents() {
       sel.step.show_field_highlight = true;
       payload.show_click_indicator = false;
       payload.show_field_highlight = true;
-    } else if (
-      sel.step.kind === 'LeftClick' ||
-      sel.step.kind === 'RightClick' ||
-      sel.step.kind === 'DoubleClick' ||
-      sel.step.kind === 'DragDrop'
-    ) {
+    } else if (sel.step.kind === 'DragDrop') {
       sel.step.show_click_indicator = true;
       sel.step.show_field_highlight = false;
+      sel.step.highlight_rects = [];
       payload.show_click_indicator = true;
       payload.show_field_highlight = false;
+      payload.highlight_rects = [];
       if (!sel.step.click_pos) {
         sel.step.click_pos = [0.5, 0.5];
         payload.click_pos = [0.5, 0.5];
+      }
+    } else if (
+      sel.step.kind === 'LeftClick' ||
+      sel.step.kind === 'RightClick' ||
+      sel.step.kind === 'DoubleClick'
+    ) {
+      const hasFrames = getStepHighlightRects(sel.step).length > 0;
+      if (!hasFrames) {
+        sel.step.show_click_indicator = true;
+        payload.show_click_indicator = true;
+        if (!sel.step.click_pos) {
+          sel.step.click_pos = [0.5, 0.5];
+          payload.click_pos = [0.5, 0.5];
+        }
       }
     }
     sendIpc('update_step', payload);
@@ -3749,9 +3998,18 @@ function wireEvents() {
     renderEditor();
   });
 
-  // WAI-ARIA Docked Media Toolbar + Roving Arrow Key Navigation
+  // WAI-ARIA Docked Media Toolbar: use native `focusgroup="toolbar wrap"`, fallback only when unsupported
   const stageToolbar = document.getElementById('stageToolbar');
-  if (stageToolbar) {
+  if (stageToolbar && !('focusGroup' in HTMLElement.prototype)) {
+    const syncToolbarTabStops = (activeBtn) => {
+      const items = Array.from(stageToolbar.querySelectorAll('button:not([hidden]):not(:disabled)'));
+      const chosen = activeBtn && items.includes(activeBtn) ? activeBtn : items[0];
+      items.forEach((b) => { b.tabIndex = b === chosen ? 0 : -1; });
+    };
+    syncToolbarTabStops(null);
+    stageToolbar.addEventListener('focusin', ({ target }) => {
+      if (target && target.tagName === 'BUTTON') syncToolbarTabStops(target);
+    });
     stageToolbar.addEventListener('keydown', (e) => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
       if (e.target.tagName === 'INPUT') return;
@@ -3759,11 +4017,13 @@ function wireEvents() {
       const curIdx = items.indexOf(document.activeElement);
       if (curIdx < 0 || items.length < 2) return;
       e.preventDefault();
+      const rtl = getComputedStyle(stageToolbar).direction === 'rtl';
       let nextIdx = curIdx;
-      if (e.key === 'ArrowRight') nextIdx = (curIdx + 1) % items.length;
-      else if (e.key === 'ArrowLeft') nextIdx = (curIdx - 1 + items.length) % items.length;
+      if (e.key === 'ArrowRight') nextIdx = (curIdx + (rtl ? -1 : 1) + items.length) % items.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (curIdx + (rtl ? 1 : -1) + items.length) % items.length;
       else if (e.key === 'Home') nextIdx = 0;
       else if (e.key === 'End') nextIdx = items.length - 1;
+      syncToolbarTabStops(items[nextIdx]);
       items[nextIdx]?.focus();
     });
   }
@@ -3798,31 +4058,18 @@ function wireEvents() {
   document.getElementById('btnToggleClickDot').addEventListener('click', () => {
     const sel = getSelectedStep();
     if (!sel) return;
-    if (sel.step.kind === 'TypeText') {
-      const nextOn = !shouldShowFieldHighlight(sel.step);
-      sel.step.show_field_highlight = nextOn;
-      sel.step.show_click_indicator = false;
-      syncClickDotToggle(sel.step);
-      applyStageOverlays(sel.step, sel.idx + 1);
-      sendIpc('update_step', {
-        id: sel.step.id,
-        show_field_highlight: nextOn,
-        show_click_indicator: false,
-      });
-    } else {
-      sel.step.show_click_indicator = !sel.step.show_click_indicator;
-      const payload = {
-        id: sel.step.id,
-        show_click_indicator: sel.step.show_click_indicator,
-      };
-      if (sel.step.show_click_indicator && !sel.step.click_pos) {
-        sel.step.click_pos = [0.5, 0.5];
-        payload.click_pos = [0.5, 0.5];
-      }
-      renderFocusStage(state.project.steps);
-      syncOutlineClickDot(sel.step);
-      sendIpc('update_step', payload);
+    sel.step.show_click_indicator = !sel.step.show_click_indicator;
+    const payload = {
+      id: sel.step.id,
+      show_click_indicator: sel.step.show_click_indicator,
+    };
+    if (sel.step.show_click_indicator && !sel.step.click_pos) {
+      sel.step.click_pos = [0.5, 0.5];
+      payload.click_pos = [0.5, 0.5];
     }
+    renderFocusStage(state.project.steps);
+    syncOutlineClickDot(sel.step);
+    sendIpc('update_step', payload);
   });
 
   const replaceCurrentStepImage = () => {
@@ -3834,25 +4081,22 @@ function wireEvents() {
   document.getElementById('btnReplaceShot')?.addEventListener('click', replaceCurrentStepImage);
   document.getElementById('emptyShotCard')?.addEventListener('click', replaceCurrentStepImage);
 
-  const clearFieldHighlight = () => {
+  document.getElementById('btnClearBoxes')?.addEventListener('click', () => {
+    flushAllPendingSaves();
     const sel = getSelectedStep();
     if (!sel) return;
+    sel.step.highlight_rects = [];
     sel.step.show_field_highlight = false;
-    const payload = {
-      id: sel.step.id,
-      show_field_highlight: false,
-    };
-    if (sel.step.kind !== 'TypeText') {
-      if (sel.step.ui_info) sel.step.ui_info.element_rect = null;
-      payload.element_rect = null;
-    }
+    if (!sel.step.ui_info) sel.step.ui_info = {};
+    sel.step.ui_info.element_rect = null;
     renderFocusStage(state.project.steps);
-    sendIpc('update_step', payload);
-  };
-  document.getElementById('btnClearBox')?.addEventListener('click', clearFieldHighlight);
-  document.getElementById('btnRemoveFieldHighlight')?.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    clearFieldHighlight();
+    syncOutlineClickDot(sel.step);
+    sendIpc('update_step', {
+      id: sel.step.id,
+      highlight_rects: [],
+      element_rect: null,
+      show_field_highlight: false,
+    });
   });
 
   document.querySelectorAll('#cropGroup [data-crop]').forEach((btn) => {
@@ -4010,6 +4254,30 @@ function wireEvents() {
         });
       }
     } else if (state.tool === 'box') {
+      const handleEl = ev.target.closest('.field-highlight-handle');
+      const boxEl = ev.target.closest('.field-highlight.is-editable');
+      const existingRects = getStepHighlightRects(sel.step);
+      if (handleEl || boxEl) {
+        const idx = Number((handleEl || boxEl).dataset.hlIdx);
+        if (Number.isInteger(idx) && idx >= 0 && idx < existingRects.length) {
+          const cloned = existingRects.map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h }));
+          sel.step.highlight_rects = cloned;
+          sel.step.show_field_highlight = true;
+          state.boxEditDrag = {
+            stepId: sel.step.id,
+            pointerId: ev.pointerId,
+            idx,
+            mode: handleEl ? handleEl.dataset.handle : 'move',
+            origRect: { ...cloned[idx] },
+            startOrig: [pt.ox, pt.oy],
+            startClient: [ev.clientX, ev.clientY],
+            crop,
+            moved: false,
+          };
+          try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
+          return;
+        }
+      }
       state.boxDrag = { stepId: sel.step.id, pointerId: ev.pointerId, start: pt, cur: pt, crop };
       try { mask.setPointerCapture(ev.pointerId); } catch (_) {}
       if (dragHighlightBox) {
@@ -4063,6 +4331,55 @@ function wireEvents() {
       const ny = Math.min(1, Math.max(0, startCenter[1] - (dyPx / Math.max(1, rect.height)) * startCrop.h));
       sel.step.click_pos = [nx, ny];
       scheduleStageOverlays(sel.step, sel.idx + 1);
+      return;
+    }
+
+    if (state.boxEditDrag && state.boxEditDrag.pointerId === ev.pointerId) {
+      const ed = state.boxEditDrag;
+      const sel = getSelectedStep();
+      if (!sel || sel.step.id !== ed.stepId || !Array.isArray(sel.step.highlight_rects) || !sel.step.highlight_rects[ed.idx]) {
+        cancelAllDrags();
+        return;
+      }
+      if (!ed.moved && Math.hypot(ev.clientX - ed.startClient[0], ev.clientY - ed.startClient[1]) < 3) {
+        return;
+      }
+      ed.moved = true;
+      const pt = screenToOrigWithCrop(ev.clientX, ev.clientY, ed.crop);
+      const dx = pt.ox - ed.startOrig[0];
+      const dy = pt.oy - ed.startOrig[1];
+      const o = ed.origRect;
+      const minW = 0.014;
+      const minH = 0.012;
+      let x = o.x;
+      let y = o.y;
+      let w = o.w;
+      let h = o.h;
+      if (ed.mode === 'move') {
+        x = Math.min(1 - o.w, Math.max(0, o.x + dx));
+        y = Math.min(1 - o.h, Math.max(0, o.y + dy));
+      } else {
+        if (ed.mode.includes('w')) {
+          const right = o.x + o.w;
+          x = Math.min(right - minW, Math.max(0, o.x + dx));
+          w = right - x;
+        }
+        if (ed.mode.includes('e')) {
+          w = Math.min(1 - o.x, Math.max(minW, o.w + dx));
+        }
+        if (ed.mode.includes('n')) {
+          const bottom = o.y + o.h;
+          y = Math.min(bottom - minH, Math.max(0, o.y + dy));
+          h = bottom - y;
+        }
+        if (ed.mode.includes('s')) {
+          h = Math.min(1 - o.y, Math.max(minH, o.h + dy));
+        }
+      }
+      sel.step.highlight_rects[ed.idx] = { x, y, w, h };
+      if (!sel.step.ui_info) sel.step.ui_info = {};
+      sel.step.ui_info.element_rect = sel.step.highlight_rects[0] || null;
+      scheduleStageOverlays(sel.step, sel.idx + 1, ed.crop);
       return;
     }
 
@@ -4135,6 +4452,28 @@ function wireEvents() {
       return;
     }
 
+    if (state.boxEditDrag && state.boxEditDrag.pointerId === ev.pointerId) {
+      const ed = state.boxEditDrag;
+      state.boxEditDrag = null;
+      try { mask.releasePointerCapture(ed.pointerId); } catch (_) {}
+      const sel = getSelectedStep();
+      if (!sel || sel.step.id !== ed.stepId || !ed.moved) return;
+      const nextRects = getStepHighlightRects(sel.step);
+      sel.step.highlight_rects = nextRects;
+      sel.step.show_field_highlight = nextRects.length > 0;
+      if (!sel.step.ui_info) sel.step.ui_info = {};
+      sel.step.ui_info.element_rect = nextRects[0] || null;
+      renderFocusStage(state.project.steps);
+      syncOutlineClickDot(sel.step);
+      sendIpc('update_step', {
+        id: sel.step.id,
+        highlight_rects: nextRects,
+        element_rect: nextRects[0] || null,
+        show_field_highlight: nextRects.length > 0,
+      });
+      return;
+    }
+
     if (state.boxDrag && state.boxDrag.pointerId === ev.pointerId) {
       const { stepId, start, cur, pointerId } = state.boxDrag;
       state.boxDrag = null;
@@ -4154,13 +4493,17 @@ function wireEvents() {
         y = Math.min(1 - h - 0.015, Math.max(0.015, start.oy - h * 0.5));
       }
       const box = { x, y, w, h };
+      const existing = getStepHighlightRects(sel.step).map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h }));
+      const nextRects = [...existing, box];
       if (!sel.step.ui_info) sel.step.ui_info = {};
-      sel.step.ui_info.element_rect = box;
+      sel.step.highlight_rects = nextRects;
+      sel.step.ui_info.element_rect = nextRects[0];
       sel.step.show_field_highlight = true;
       state.userPannedSteps.delete(sel.step.id);
       const payload = {
         id: sel.step.id,
-        element_rect: box,
+        highlight_rects: nextRects,
+        element_rect: nextRects[0],
         show_field_highlight: true,
       };
       if (!sel.step.click_pos) {
@@ -4168,6 +4511,7 @@ function wireEvents() {
         payload.click_pos = sel.step.click_pos;
       }
       renderFocusStage(state.project.steps);
+      syncOutlineClickDot(sel.step);
       sendIpc('update_step', payload);
       return;
     }
@@ -4202,6 +4546,10 @@ function wireEvents() {
       try { mask.releasePointerCapture(state.panDrag.pointerId); } catch (_) {}
       state.panDrag = null;
       mask.classList.remove('panning');
+    }
+    if (state.boxEditDrag) {
+      try { mask.releasePointerCapture(state.boxEditDrag.pointerId); } catch (_) {}
+      state.boxEditDrag = null;
     }
     if (state.boxDrag) {
       try { mask.releasePointerCapture(state.boxDrag.pointerId); } catch (_) {}
@@ -4546,6 +4894,8 @@ function wireEvents() {
     } else if (mod && e.key === '\\') {
       e.preventDefault();
       toggleRail();
+    } else if (e.key === 'Escape' && state.stepReorderDrag) {
+      stopStepReorder(false);
     } else if (e.key === 'Escape' && state.railOverlayOpen) {
       closeRailOverlayIfNarrow();
     } else if (state.view === 'editor' && e.altKey && e.key === 'ArrowLeft') {

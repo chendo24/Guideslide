@@ -1,6 +1,6 @@
 [package]
 name = "guideslide"
-version = "0.9.2"
+version = "0.9.3"
 edition = "2021"
 description = "Open-source, 100% lokale Windows desktop-app (Microsoft Store MSIX & Standalone) om razendsnel stap-voor-stap handleidingen te maken met klik- en Windows-herkenning en te exporteren naar Word, PDF, PowerPoint, video, webpagina en .guideslide."
 

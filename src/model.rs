@@ -239,10 +239,15 @@ pub struct Step {
     pub zoom_level: f32,
     #[serde(default = "default_show_click_indicator")]
     pub show_click_indicator: bool,
-    /// Optional explicit toggle for the rounded input-field highlight frame (`Kader`).
+    /// Optional explicit toggle for the rounded highlight frame (`Kader`).
     /// `None` defaults to `true` for `TypeText` steps (backwards-compatible!) and `false` otherwise.
     #[serde(default)]
     pub show_field_highlight: Option<bool>,
+    /// Optional list of highlighted frames (`Kaders`) on this slide (supports 0, 1, or multiple!).
+    /// When empty and `should_show_field_highlight()` is true, falls back cleanly to
+    /// `ui_info.element_rect` (or the legacy TypeText default box) for full backwards compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlight_rects: Vec<NormRect>,
     #[serde(default)]
     pub blur_rects: Vec<NormRect>,
 
@@ -269,6 +274,56 @@ fn default_crop_mode() -> CropMode {
 
 fn default_zoom_level() -> f32 {
     1.55
+}
+
+/// Validates whether a bounding box is a crisp, readable UI control (button, link, menu item,
+/// tab, checkbox, input) surrounding the click point — never a gigantic page container or tiny speck.
+pub fn is_clear_click_frame_rect(rect: NormRect, click_pos: (f32, f32)) -> bool {
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.w.is_finite() || !rect.h.is_finite() {
+        return false;
+    }
+    if rect.w < 0.010 || rect.h < 0.012 || rect.w > 0.48 || rect.h > 0.20 {
+        return false;
+    }
+    if rect.w * rect.h > 0.065 {
+        return false;
+    }
+    let (cx, cy) = click_pos;
+    let tol_x = 0.020;
+    let tol_y = 0.025;
+    cx >= rect.x - tol_x
+        && cx <= rect.x + rect.w + tol_x
+        && cy >= rect.y - tol_y
+        && cy <= rect.y + rect.h + tol_y
+}
+
+/// Returns true when Windows UI Automation (or OCR) detected a clear clickable button/control
+/// whose text should remain 100% readable inside a rounded highlight frame (`Kader`),
+/// rather than being covered by a click circle. Falls back to `false` (focus point circle)
+/// for raw panes/documents/images/canvases or oversized/missing rects.
+pub fn is_clear_click_frame_target(ui: &UiElementInfo, click_pos: (f32, f32)) -> bool {
+    let Some(rect) = ui.element_rect else {
+        return false;
+    };
+    if !is_clear_click_frame_rect(rect, click_pos) {
+        return false;
+    }
+    match ui.control_type.trim() {
+        "Button"
+        | "Hyperlink"
+        | "MenuItem"
+        | "TabItem"
+        | "CheckBox"
+        | "RadioButton"
+        | "ComboBox"
+        | "Edit"
+        | "SplitButton"
+        | "ListItem"
+        | "TreeItem"
+        | "DataItem" => true,
+        "" | "Text" => !ui.name.trim().is_empty(),
+        _ => false,
+    }
 }
 
 fn default_show_click_indicator() -> bool {
@@ -301,6 +356,7 @@ impl Step {
             zoom_level: 1.55,
             show_click_indicator: false,
             show_field_highlight: Some(false),
+            highlight_rects: Vec::new(),
             blur_rects: Vec::new(),
             duration_secs: 4.0,
             flagged_misclick: false,
@@ -1256,10 +1312,43 @@ impl Step {
     }
 
     /// Returns whether this step should display a rounded accent outline box (`Kader`) around
-    /// its input field or marked region. Backwards-compatible with older project files!
+    /// its input field, button, or marked region. Backwards-compatible with older project files!
     pub fn should_show_field_highlight(&self) -> bool {
+        if !self.highlight_rects.is_empty() {
+            return self.show_field_highlight != Some(false);
+        }
         self.show_field_highlight
             .unwrap_or(self.kind == StepKind::TypeText)
+    }
+
+    /// Returns all active highlight frames (`Kaders`) for this slide across the desktop editor,
+    /// Document View, PDF, Word, PowerPoint, HTML, and MP4 exports.
+    pub fn effective_highlight_rects(&self) -> Vec<NormRect> {
+        if !self.highlight_rects.is_empty() {
+            if self.show_field_highlight == Some(false) {
+                return Vec::new();
+            }
+            return self.highlight_rects.clone();
+        }
+        if !self.should_show_field_highlight() {
+            return Vec::new();
+        }
+        if let Some(er) = self.ui_info.element_rect {
+            return vec![er];
+        }
+        if self.kind == StepKind::TypeText {
+            if let Some((cx, cy)) = self.click_pos {
+                let rw = 0.26f32;
+                let rh = 0.062f32;
+                return vec![NormRect::new(
+                    (cx - rw * 0.5).clamp(0.015, 1.0 - rw - 0.015),
+                    (cy - rh * 0.5).clamp(0.015, 1.0 - rh - 0.015),
+                    rw,
+                    rh,
+                )];
+            }
+        }
+        Vec::new()
     }
 
     /// Generates rich, human-friendly Dutch text for keyboard shortcuts — specifically showing
@@ -2807,5 +2896,46 @@ mod tests {
         assert_eq!(parsed_proj.id, "legacy-123");
         assert_eq!(parsed_proj.title, "Oude Handleiding");
         assert_eq!(parsed_proj.effective_language(), "nl");
+    }
+
+    #[test]
+    fn clear_click_frame_target_frames_buttons_and_falls_back_on_containers() {
+        let next_btn = UiElementInfo {
+            name: "Next".to_string(),
+            control_type: "Button".to_string(),
+            element_rect: Some(NormRect::new(0.76, 0.56, 0.06, 0.04)),
+            ..Default::default()
+        };
+        assert!(is_clear_click_frame_target(&next_btn, (0.79, 0.58)));
+        // Click far away from stale rect -> reject and fall back to focus circle
+        assert!(!is_clear_click_frame_target(&next_btn, (0.20, 0.20)));
+
+        // Giant browser Pane / Document container -> never frame, use focus circle!
+        let giant_pane = UiElementInfo {
+            name: "Webpagina".to_string(),
+            control_type: "Pane".to_string(),
+            element_rect: Some(NormRect::new(0.05, 0.05, 0.85, 0.80)),
+            ..Default::default()
+        };
+        assert!(!is_clear_click_frame_target(&giant_pane, (0.40, 0.40)));
+
+        // Image/canvas with no control name -> fall back to focus circle
+        let bare_img = UiElementInfo {
+            name: String::new(),
+            control_type: "Image".to_string(),
+            element_rect: Some(NormRect::new(0.30, 0.30, 0.10, 0.10)),
+            ..Default::default()
+        };
+        assert!(!is_clear_click_frame_target(&bare_img, (0.35, 0.35)));
+
+        // Multi-frame `highlight_rects` & backwards compatibility
+        let mut s = Step::new_manual("Test", "Desc");
+        let r1 = NormRect::new(0.10, 0.20, 0.12, 0.05);
+        let r2 = NormRect::new(0.60, 0.70, 0.14, 0.05);
+        s.highlight_rects = vec![r1, r2];
+        s.show_field_highlight = Some(true);
+        assert_eq!(s.effective_highlight_rects(), vec![r1, r2]);
+        s.show_field_highlight = Some(false);
+        assert!(s.effective_highlight_rects().is_empty());
     }
 }
